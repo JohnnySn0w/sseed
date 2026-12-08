@@ -1181,6 +1181,88 @@ class BusyAfterStartTests(Base):
         self.assertTrue(_wait_for(lambda: not c.busy))
 
 
+class ReusedTurnIdStartTests(Base):
+    """T-6788: turn/start itself returns a turn id that already finished."""
+
+    def _prime_stale(self, c, srv, tid):
+        srv.notify("turn/completed", {"threadId": THREAD, "turn": {
+            "id": tid, "status": "failed", "items": [],
+            "error": {"codexErrorInfo": "usageLimitExceeded"}}})
+        self.assertTrue(_wait_for(
+            lambda: c._turn_outcome.get(tid, {}).get("status") == "failed"))
+
+        def reuse(s, m):
+            s.respond(m["id"], {"turn": {"id": tid, "status": "inProgress", "items": []}})
+            s.state_text = s._text(m)
+        srv.on["turn/start"] = reuse
+
+    def test_reused_finished_turn_id_waits_for_its_own_completion(self):
+        c, srv, _ = self.client()
+        self._prime_stale(c, srv, "reused-start")
+        result = {}
+        finished = threading.Event()
+
+        def deliver():
+            result["value"] = c.deliver("dm", "tg-reuse", "operator_dm", timeout=3)
+            finished.set()
+        worker = threading.Thread(target=deliver)
+        worker.start()
+        self.addCleanup(worker.join, 4)
+        self.assertTrue(_wait_for(lambda: srv.requests("turn/start")))
+        self.assertTrue(_wait_for(lambda: c._carrier.get("tg-reuse") == "reused-start"))
+        self.assertFalse(finished.wait(0.2),
+                         "stale failed outcome settled the delivery")
+        text = srv._text(srv.requests("turn/start")[0])
+        srv.user_message("reused-start", text)
+        srv.telegram_reply("reused-start")
+        srv.complete("reused-start", text="done")
+        self.assertTrue(finished.wait(2))
+        res = result["value"]
+        self.assertEqual(res.state, cd.DELIVERED, res.evidence)
+        self.assertEqual(res.turn_id, "reused-start")
+        self.assertNotIn("turn_error", res.evidence)
+
+    def test_reused_finished_turn_id_without_new_terminal_times_out(self):
+        c, srv, _ = self.client()
+        self._prime_stale(c, srv, "reused-start-timeout")
+        res = c.deliver("dm", "tg-reuse-timeout", "operator_dm", timeout=0.1)
+        self.assertEqual(res.state, cd.AMBIGUOUS, res.evidence)
+        self.assertEqual(res.evidence.get("reason"), "timeout waiting for turn/completed")
+        self.assertNotIn("turn_error", res.evidence)
+
+    def test_fresh_turn_completing_before_start_response_is_not_floored(self):
+        c, srv, _ = self.client()
+
+        def fast(s, m):
+            tid = s.new_turn_id()
+            text = s._text(m)
+            s.answer(tid, text)           # completes before the response
+            s.respond(m["id"], {"turn": {"id": tid, "status": "inProgress", "items": []}})
+        srv.on["turn/start"] = fast
+        res = c.deliver("dm", "tg-fast", "operator_dm", timeout=3)
+        self.assertEqual(res.state, cd.DELIVERED, res.evidence)
+
+    def test_reused_finished_turn_id_marks_client_busy_and_active(self):
+        c, srv, _ = self.client()
+        self._prime_stale(c, srv, "reused-busy")
+        res = c.deliver("dm", "tg-reuse-busy", "operator_dm", timeout=0.1)
+        self.assertEqual(res.state, cd.AMBIGUOUS)
+        with c._cv:
+            self.assertTrue(c._busy)
+            self.assertEqual(c._active_turn, "reused-busy")
+
+    def test_reused_start_without_delivery_tag_warns_and_marks_busy(self):
+        c, srv, _ = self.client()
+        self._prime_stale(c, srv, "reused-notag")
+        with c._cv:
+            gen0 = c._completion_generation       # outcome predates this "request"
+            c._floor_reused_start("reused-notag", "no tag here", gen0)
+            self.assertTrue(c._busy)
+            self.assertEqual(c._active_turn, "reused-notag")
+        self.assertTrue(any(r.get("event") == "reused_start_without_delivery_tag"
+                            and r.get("level") == "warn" for r in self.records()))
+
+
 class FoldedStartTests(Base):
     """codex 0.147.0, observed live (T-4988 evidence/busy_turnstart.log): a
     turn/start sent while another turn is active succeeds with a fresh turn id,

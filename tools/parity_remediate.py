@@ -206,10 +206,11 @@ def main(argv: list[str] | None = None) -> int:
         # (repair_vetoed); vetoes_repair() covers both and is False for an unknown reader.
         ss = _seat_state_mod()
         held_by = ss.safe_effective_for(repair.seat)
-        if ss.vetoes_repair(held_by):
+        if ss.vetoes_repair(held_by, repair.axis_id):
             why = ("remediation_vetoed" if held_by.remediation_vetoed
                    else "repair_vetoed: HALTED mid-pause, roll back first" if held_by.alertable is True
-                   else "repair_vetoed: a run_state pause")
+                   else "repair_vetoed: a run_state pause" if held_by.repair_vetoed
+                   else "repair_vetoed: operator pause (L1), intake/poke axis")
             _log(f"SKIP {repair.seat}/{repair.axis_id}: seat-state {held_by.state} ({why}) vetoes repair.")
             continue
         account = resolve_account(repair.seat, seats)

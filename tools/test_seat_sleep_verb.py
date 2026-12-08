@@ -116,14 +116,73 @@ def test_dry_run_writes_nothing(rig):
 
 # --- refusals, in order, before any side effect ----------------------------------------------
 
-# T-5698: mason moved to the control plane (runtime controller + persona-consume, like artisan),
-# so codex is the remaining not-control-plane seat; mason is now covered by the allowed case below.
+# T-5698: mason moved to the control plane; T-6621 Commit B moved codex (consultant) too, so no live
+# seat is bespoke any more. The refusal is exercised on a synthetic bespoke codex binding.
+@pytest.fixture
+def bespoke_codex(monkeypatch):
+    real = agent_role_map.instance_binding
+    monkeypatch.setattr(agent_role_map, "instance_binding",
+                        lambda p: {"account": "codex"} if p == "codex" else real(p))
+
+
 @pytest.mark.parametrize("persona", ["codex"])
-def test_a_seat_that_is_not_control_plane_is_refused(rig, persona):
+def test_a_seat_that_is_not_control_plane_is_refused(rig, persona, bespoke_codex):
     assert agent_role_map.instance_binding(persona).get("supervisor") != "control-plane"
     code, _out, err = run(rig, persona, "--reason", "x", "--telegram-dark-ok")
     assert code == 2 and "control plane" in err
     assert record(rig, persona) is None and list(rig.hold.iterdir()) == []
+
+
+def test_control_plane_codex_can_sleep_now_its_launchers_are_gated(rig):
+    # T-7449: consultant's launchers are gated (chokepoint lint rows), so the verb no longer refuses.
+    assert agent_role_map.instance_binding("codex").get("supervisor") == "control-plane"
+    code, _out, err = run(rig, "codex", "--reason", "x", "--telegram-dark-ok")
+    assert code == 0, err
+    rec = record(rig, "codex")
+    assert rec is not None and (rec["state"], rec["persona"]) == ("deep-sleep", "codex")
+
+
+def test_the_supervisors_launch_key_is_the_persona_harness_sleep_records(rig, tmp_path, monkeypatch):
+    """T-7449 must-verify: the controller launches the supervisor with `--persona <binding.persona>
+    --seat consultant`. The gate asks launch_block with the PERSONA, so it must be `codex` (the key
+    `harness codex sleep` writes under), read from the same personas root. Built through the real
+    controller adapter + real supervisor arg parser: if the key drifted to the seat id the gate
+    would be vacuous and this fails."""
+    import json as _json
+    import sys
+
+    from tools.harness_adapter.integration import CodexIntegration
+    from tools.persona_bringup import DEFAULT_MANIFEST, load_binding
+
+    sys.path.insert(0, str(Path(harness.__file__).resolve().parent.parent / "harness" / "codex"))
+    import appserver_supervise as sup
+
+    assert run(rig, "codex", "--reason", "x", "--telegram-dark-ok")[0] == 0
+    assert hs.load_seat_state("codex", root=rig.root) is not None
+    assert hs.load_seat_state("consultant", root=rig.root) is None  # the seat id is not a persona key
+
+    binding = load_binding(DEFAULT_MANIFEST, "codex")
+    home = tmp_path / "codex"  # the account name is derived from the home dir
+    route = home / ".config/pantheon/codex-appserver-route.json"
+    route.parent.mkdir(parents=True)
+    state = home / ".local/state/pantheon/codex-appserver"
+    state.mkdir(parents=True)
+    (state / "thread.json").write_text(_json.dumps({"thread_id": "t"}))
+    route.write_text(_json.dumps({
+        "enabled": True, "seat": "consultant", "state_dir": "~/.local/state/pantheon/codex-appserver",
+        "socket": str(tmp_path / "run/codex-appserver/as.sock")}))
+    adapter = CodexIntegration().build_adapter(binding, harness_home=home)
+    argv = adapter.build_interactive_launch(binding.controller.tmux, cwd=binding.launch_cwd).argv
+    assert argv[argv.index("--persona") + 1] == "codex"
+    assert argv[argv.index("--seat") + 1] == "consultant"  # the two differ: the persona is what counts
+
+    args = sup.parse_args([a for a in argv[2:]])  # argv[0:2] = interpreter + supervisor path
+    assert args.persona == "codex"
+    monkeypatch.setenv("PANTHEON_PERSONA_STATE_DIR", str(rig.root / "personas"))
+    assert sup.Supervisor(args)._launch_blocked().sleeping is True
+    # control: another persona's state root is not blocked by codex's record
+    args.persona = "mason"
+    assert sup.Supervisor(args)._launch_blocked().sleeping is False
 
 
 def test_mason_control_plane_seat_can_sleep(rig):
@@ -134,7 +193,7 @@ def test_mason_control_plane_seat_can_sleep(rig):
     assert record(rig, "mason") is not None
 
 
-def test_non_control_plane_is_refused_before_the_telegram_check(rig):
+def test_non_control_plane_is_refused_before_the_telegram_check(rig, bespoke_codex):
     code, _out, err = run(rig, "codex", "--reason", "x")  # also a long sleep, no ack
     assert code == 2 and "control plane" in err and "Telegram" not in err
 
@@ -167,7 +226,7 @@ def test_the_ack_flag_on_a_non_receiver_seat_records_false(rig):
 def test_the_telegram_receiver_set_is_pinned_from_the_real_manifest():
     personas = sorted(set(agent_role_map.account_persona_map().values()))
     receivers = {p for p in personas if seat_sleep.is_telegram_receiver(p)}
-    assert receivers == {"specialist", "codex", "archivist", "orchestrator", "recovery"}
+    assert receivers == {"specialist", "codex", "herald", "archivist", "orchestrator", "recovery"}  # T-7577: herald
     # All Telegram receiver seats now have a Codex bridge. Archivist joined in
     # T-5744 so a Claude cap swap preserves her direct communications surface.
     from tools import persona_bringup

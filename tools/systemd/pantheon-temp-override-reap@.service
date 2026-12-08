@@ -1,0 +1,18 @@
+[Unit]
+# T-7696: removes an EXPIRED temporary fleet-override drop-in (fleet/temporary-overrides.yaml) from
+# this seat, only when the file is byte-identical to the registry content; a differing or symlinked
+# file is reported (exit 1, OnFailure pages Recovery), never removed. Runs as the seat's own account.
+# Installer-owned (persona_installer).
+Description=Pantheon temporary-override reaper for seat %i
+Documentation=file:///home/%u/pantheon-config/tools/temp_overrides.py
+OnFailure=pantheon-unit-failure-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pantheon-config
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/pantheon-config/tools/temp_overrides.py reap --persona %i
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=2min
+Nice=10

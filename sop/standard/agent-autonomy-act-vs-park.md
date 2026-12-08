@@ -69,7 +69,7 @@ Producing the artifact does **not** obligate immediately surfacing it. Batch lea
 - **Mis-classifying reversible as reserved** (the opposite error): a Proposed draft / pre-drafted text / recommendation is reversible — the draft may proceed even though ADR adoption stays structurally with the human reviewer. Don't freeze on producible drafts or use their reversibility to bypass adoption review.
 - **Cross-domain proceed.** A deferred judgment about *another orchestrator's* domain is a route-through-queue, not a proceed (ORG-027 §Per-domain lateral P5 boundary), recovery-domain exception aside.
 - **Self-certified "adversarially reasonable."** Without a written counter-case + a confidence check, "I reasoned a defensible direction" is just "I argued myself into it." Hedge → reserved.
-- **Manufacturing churn.** Proceed-reversibly applies to *real in-scope work*; it is not license to invent marginal activity. When the queue is genuinely gated/reserved, holding minimally is correct (`feedback_idle_nudge_loop_discipline`).
+- **Manufacturing churn.** Proceed-reversibly applies to *real in-scope work*; it is not license to invent marginal activity. When the queue is genuinely gated/reserved, holding minimally is correct.
 
 ## Standing-rule proposals (the meta-lesson)
 A proposal that would become a **standing rule** (directive, policy amendment, principle, fleet-wide norm) gets a **mandatory adversarial review** before it's surfaced for ratification — independent reviewer(s) told to refute, hunting edge cases / conflicts with existing rules / loopholes. Self-review is insufficient: the 2026-06-10 review of *this very norm* caught 4 blockers self-review missed. Attach the findings to the ratification ask.
@@ -85,7 +85,7 @@ A proposal that would become a **standing rule** (directive, policy amendment, p
 - `notes/2026-06-10-fleet-autonomy-norm-proposal.md` (proposal + rationale) · `notes/2026-06-10-autonomy-norm-adversarial-review-findings.md` (the review this survived).
 - `architecture/adr/ORG-027-orchestrator-tier-with-domains-reclass.md` (the per-domain / cross-domain boundary referenced in Step 2c).
 - `CLAUDE.md` §1 (Recovery) — the pinned 3-prong test this generalizes; `tools/hooks/act-vs-ask-gate.py` — the gate.
-- Memory: `feedback_act_dont_ask_when_in_scope_and_reversible`, `feedback_explicit_request_is_authorization`, `feedback_cheap_action_just_try`, `feedback_idle_nudge_loop_discipline`. The confirm-health step after touching a live seat is now an SOP: `confirm-health-after-touching-a-live-session.md`.
+- Rules this SOP rests on: in-scope and reversible means act, don't ask; an explicit request is itself the authorization for that action; don't manufacture churn when the queue is gated (above); P7 cheap action over deliberation (`../../rulebook/principles.md`); D3 autonomy bar (`../../rulebook/directives.md`). The confirm-health step after touching a live seat is now an SOP: `confirm-health-after-touching-a-live-session.md`.
 - T-1065 (this norm's ratification ticket).
 - **Clarifying diagnostic:** `knowledge/episodic/2026-09-12-problem-shape-identification/README.md` §Orientation — the "does this connect to my goals? fill gaps w/ abstract questions not hard rulings" lens is a near-restatement of the surface-a-lean posture; use as a self-check when uncertainty is on goal-alignment rather than reversibility (T-3656).
 

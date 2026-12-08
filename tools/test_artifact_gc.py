@@ -144,6 +144,54 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(d.action, "keep")
 
 
+class TestReferencedDirsAreKept(unittest.TestCase):
+    """T-7799: the 12-06 sweep removed screenshots/T-6172, which tools/test_codex172_dialogs.py read
+    as a fixture (built as REPO / "screenshots" / "T-6172" / ...), and main CI went red."""
+
+    def setUp(self) -> None:
+        self._tmp = __import__("tempfile").TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        _write_ticket(self.repo, "done", "T-6172", "2026-05-01T00:00:00Z")  # done, past grace
+        self.art = _make_artifact_dir(self.repo, "T-6172")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, rel: str, text: str) -> None:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_a_dir_a_test_reads_via_path_joins_is_kept_by_sweep(self) -> None:
+        self._write("tools/test_x.py", 'FIX = REPO / "screenshots" / "T-6172" / "pre.txt"\n')
+        res = gc.sweep(self.repo, timedelta(days=30), NOW, dry_run=False, do_commit=False)
+        self.assertEqual(res.removed, [])
+        self.assertTrue(self.art.exists())
+        (decision,) = res.decisions
+        self.assertEqual(decision.action, "keep")
+        self.assertIn("referenced by tools/test_x.py", decision.reason)
+
+    def test_a_literal_path_reference_in_a_shell_script_is_kept(self) -> None:
+        self._write("tools/run.sh", "cat screenshots/T-6172/pre.txt\n")
+        self.assertEqual(gc.referenced_artifact_ids(self.repo), {"T-6172": "tools/run.sh"})
+
+    def test_an_unreferenced_stale_dir_is_still_removed(self) -> None:
+        self._write("tools/test_x.py", 'FIX = REPO / "screenshots" / "T-9999" / "pre.txt"\n')
+        res = gc.sweep(self.repo, timedelta(days=30), NOW, dry_run=False, do_commit=False)
+        self.assertEqual([d.ticket_id for d in res.removed], ["T-6172"])
+
+    def test_mentions_in_tickets_ledger_screenshots_and_the_publication_manifest_do_not_count(self) -> None:
+        self._write("tickets/done/T-1.md.json", '"screenshots/T-6172"\n')
+        self._write("ledger/x.json", '"screenshots/T-6172"\n')
+        self._write("screenshots/T-6172/meta.json", '"screenshots/T-6172"\n')
+        self._write("seed/publication-boundary/v1.yaml", 'source: "screenshots/T-6172/a.png"\n')
+        self.assertEqual(gc.referenced_artifact_ids(self.repo), {})
+
+    def test_the_id_and_the_word_must_share_a_line(self) -> None:
+        self._write("tools/a.py", "# screenshots live elsewhere\nTICKET = 'T-6172'\n")
+        self.assertEqual(gc.referenced_artifact_ids(self.repo), {})
+
+
 class TestSweep(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = __import__("tempfile").TemporaryDirectory()

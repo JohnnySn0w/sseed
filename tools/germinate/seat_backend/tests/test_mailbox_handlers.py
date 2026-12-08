@@ -226,10 +226,6 @@ def test_configure_live_converges_new_persona_and_wake_allowlist_idempotently(tm
     assert store.load() == state and store.writes == writes
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
 def test_live_acl_convergence_and_receipt_rollback_use_exact_manifest_paths(tmp_path):
     from tools.germinate.seat_backend import mailbox_handlers as L
 
@@ -291,10 +287,6 @@ def test_live_acl_convergence_and_receipt_rollback_use_exact_manifest_paths(tmp_
     assert any(call[:1] == ("/usr/bin/setfacl",) and call[1].startswith("--restore=") for call in runner.calls)
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
 def test_live_acl_kill_after_first_path_restores_from_the_durable_declared_inverse(tmp_path):
     """Recovery D15: the WAL-ready inverse alone restores a partially applied three-path ACL."""
 
@@ -361,10 +353,6 @@ def test_live_acl_kill_after_first_path_restores_from_the_durable_declared_inver
     assert restored == before_raw
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
 def test_live_acl_second_path_failure_compensates_and_hostile_paths_refuse(tmp_path, monkeypatch):
     from tools.germinate.seat_backend import mailbox_handlers as L
 

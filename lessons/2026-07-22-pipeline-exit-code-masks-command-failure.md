@@ -36,4 +36,4 @@ This is the shell-exit-status face of the same pattern as `lessons/2026-07-21-wr
 
 - `bugs/pipe-through-tail-head-swallows-exit-code.md`, `bugs/pipes-on-background-commands-eat-exit-codes-and-evidence.md`, `bugs/pipeline-exit-code-masks-suite-failure.md`, `bugs/trailing-command-after-subshell-masks-inner-exit-code.md` — the catalogued instances.
 - `lessons/2026-07-21-wrong-layer-green-liveness-checks.md` — the proxy-vs-defining-surface sibling (liveness layer).
-- T-1948 (this promotion); the smoke-discipline "grep ALL result lines" rule (`feedback_smoke_grep_all_test_result_lines`).
+- T-1948 (this promotion); the smoke-discipline "grep ALL result lines" rule (`../bugs/smoke-grep-all-test-result-lines-per-binary.md`).

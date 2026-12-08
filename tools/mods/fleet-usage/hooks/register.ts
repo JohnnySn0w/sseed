@@ -30,15 +30,24 @@
 //     at the path means no write). The mod DELETES NOTHING; retention is
 //     `tools/fleet_usage_ledger.py prune` (dry-run unless --commit), scheduled separately.
 //   - Dirs: the top-level dir is still never created (provisioned 2775 pantheon-shared).
-//     Since T-5986 persona_installer plans turns/ root:pantheon-shared 3775 and turns/<seat>
-//     account:pantheon-shared 2755 before enabling usage timers. The mod keeps its mkdir path as
-//     a compatibility fallback for pre-contract installs; sticky turns/ prevents one seat from
-//     renaming/removing another's dir and setgid supplies the group. A lost mkdir race
-//     (EEXIST) is ignored. turns/ and turns/<seat> must be real directories, never symlinks,
+//     Since T-5986 persona_installer plans turns/ root:pantheon-shared and turns/<seat>
+//     account:pantheon-shared 2755 before enabling usage timers (T-7743: turns/ is 2755 too, not
+//     group-writable). The mod NEVER creates either: a missing turns/ or turns/<seat> drops the
+//     row and writes one debug-log line naming the installer step (fleet-usage.turns /
+//     fleet-usage.seat). A root-owned turns/ means no seat can create, rename or remove another
+//     seat's dir. turns/ and turns/<seat> must be real directories, never symlinks,
 //     or the row is dropped. A seat name of `.` or `..` is refused. The gate and every other reader of
 //     the dir look only at top-level *.json, so nothing here is visible to them.
 //   - Not built (heavier documented alternative): Claude Code's OpenTelemetry export
 //     (CLAUDE_CODE_ENABLE_TELEMETRY plus an exporter and a collector).
+//
+// T-7807 (reading history, read-only observability): after the gate file is written, the same
+// valid reading is also appended as ONE compact row to
+// <fleet-usage-dir>/turns/<seat>/readings-<YYYY-MM-DD>.jsonl (the seat's own provisioned dir;
+// never created here, same real-dir / 16 MiB / `tee -a` rules as the turn rows), so
+// tools/fleet_usage_ledger.py idle-drain can see a percentage that rose while no turn ran.
+// A history failure of any kind is swallowed: it can never break the gate-file write or the
+// session. Row schema pantheon-fleet-usage-reading/v1, see tools/fleet_usage_readings.py.
 //
 // Configuration (process env, which CLAUDE_CODE_PLUGIN_DIRS' own settings.json env block can
 // carry; the same variable names the Python gate uses):
@@ -137,6 +146,110 @@ async function writeRecord($: Engine, dir: string, record: FleetUsageRecord): Pr
   }
 }
 
+// ---------------------------------------------------------------------------------------
+// T-7807: the reading history.
+
+export const READING_SCHEMA = 'pantheon-fleet-usage-reading/v1'
+export const MAX_READING_BYTES = 512
+// An unchanged reading is re-appended at most this often (a size bound, not gate logic); the
+// same constant and rule as tools/fleet_usage_readings.py HEARTBEAT_SECONDS.
+export const READING_HEARTBEAT_SECONDS = 600
+
+export type ReadingRow = {
+  schema: string
+  ts: number
+  seat: string
+  seven_day: number | null
+  five_hour: number | null
+  seven_day_resets_at: number | null
+  five_hour_resets_at: number | null
+  source: 'claude-mod'
+}
+
+// The history row for a gate record, or null when no window is usable: a window counts only
+// while its reset time is still in the future (the gate's own validity rule).
+export function buildReadingRow(record: FleetUsageRecord): ReadingRow | null {
+  const live = (r: Reading | null): Reading | null =>
+    r !== null && r.resets_at > record.ts ? r : null
+  const seven = live(record.seven_day)
+  const five = live(record.five_hour)
+  if (seven === null && five === null) return null
+  return {
+    schema: READING_SCHEMA,
+    ts: record.ts,
+    seat: record.seat,
+    seven_day: seven === null ? null : seven.used_percentage,
+    five_hour: five === null ? null : five.used_percentage,
+    seven_day_resets_at: seven === null ? null : seven.resets_at,
+    five_hour_resets_at: five === null ? null : five.resets_at,
+    source: 'claude-mod',
+  }
+}
+
+// The last row this process appended: dedup state (a fresh process appends once, then dedups).
+let lastReading: { key: string; ts: number } | null = null
+
+// Test hook: forget the dedup state.
+export function resetReadingDedup(): void {
+  lastReading = null
+  readingInFlight = false
+}
+
+function readingKey(row: ReadingRow): string {
+  return JSON.stringify([
+    row.seven_day,
+    row.five_hour,
+    row.seven_day_resets_at,
+    row.five_hour_resets_at,
+  ])
+}
+
+// Never throws and never creates a dir. Called after writeRecord, so a failure here cannot
+// affect the gate file.
+async function appendReading($: Engine, dir: string, record: FleetUsageRecord): Promise<void> {
+  try {
+    const row = buildReadingRow(record)
+    if (row === null) return
+    const line = JSON.stringify(row) + '\n'
+    if (line.length > MAX_READING_BYTES || !ASCII_LINE_RE.test(line)) return
+    const key = readingKey(row)
+    if (
+      lastReading !== null &&
+      lastReading.key === key &&
+      row.ts - lastReading.ts >= 0 &&
+      row.ts - lastReading.ts < READING_HEARTBEAT_SECONDS
+    ) {
+      return
+    }
+    const turns = `${dir}/turns`
+    if (!(await requireDir($, turns, 'fleet-usage.turns')) || !(await isRealDir($, turns))) return
+    const seatDir = `${turns}/${record.seat}`
+    if (!(await requireDir($, seatDir, 'fleet-usage.seat')) || !(await isRealDir($, seatDir))) {
+      return
+    }
+    const file = `${seatDir}/readings-${utcDay(row.ts)}.jsonl`
+    if (!(await roomFor($, file, line.length))) return
+    await $.process.run(['tee', '-a', file], { stdin: line, timeoutMs: LEDGER_RUN_TIMEOUT_MS })
+    lastReading = { key, ts: row.ts }
+  } catch {
+    // history is best effort
+  }
+}
+
+// At most one append in flight: a hung $.fs call has no timeout of its own, so a second
+// reading is dropped rather than piling up behind it (history is best effort).
+let readingInFlight = false
+
+function startReadingAppend($: Engine, dir: string, record: FleetUsageRecord): void {
+  if (readingInFlight) return
+  readingInFlight = true
+  appendReading($, dir, record)
+    .catch(() => undefined)
+    .finally(() => {
+      readingInFlight = false
+    })
+}
+
 async function observe($: Engine, rateLimits: readonly RateLimit[]): Promise<void> {
   const flag = ((await $.env.get('PANTHEON_FLEET_USAGE_STATUS')) ?? '').toLowerCase()
   if (['1', 'true', 'yes', 'on'].includes(flag)) {
@@ -147,7 +260,11 @@ async function observe($: Engine, rateLimits: readonly RateLimit[]): Promise<voi
   const dir = await resolveDir($)
   if (seat === null || dir === null) return
   const record = buildRecord(rateLimits, seat, await $.clock.now())
-  if (record !== null) await writeRecord($, dir, record)
+  if (record !== null) {
+    await writeRecord($, dir, record)
+    // UNAWAITED, like startTurnRecord: the history adds nothing to the session.measure path.
+    startReadingAppend($, dir, record)
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -334,14 +451,19 @@ async function runChild(
   }
 }
 
-async function ensureDir($: Engine, state: TaskState, path: string, mode: string): Promise<boolean> {
+// T-7743: provisioned by persona_installer, never created here. A missing dir drops the row;
+// the one debug-log line (never thrown into the session) names the installer step.
+async function requireDir($: Engine, path: string, step: string): Promise<boolean> {
   if (await $.fs.exists(path)) return true
   try {
-    if (!(await runChild($, state, ['mkdir', '-m', mode, path]))) return false
+    $.ui.log(
+      `fleet-usage: ${path} does not exist: fleet-usage dirs are provisioned by persona_installer (${step}, T-5986); never created here`,
+      { to: 'debug' },
+    )
   } catch {
-    // no process: re-checked below (EEXIST from a racing seat is a non-zero exit, also fine)
+    // logging is best effort
   }
-  return $.fs.exists(path)
+  return false
 }
 
 // True when the day file may take `bytes` more: absent, or a plain file under the cap.
@@ -366,7 +488,7 @@ async function isRealDir($: Engine, path: string): Promise<boolean> {
   }
 }
 
-// The background half: every I/O the row needs (env, session id, clock, stat, mkdir, tee)
+// The background half: every I/O the row needs (env, session id, clock, stat, tee)
 // happens here, never on the turn's path. Once the task's deadline has passed (state.expired)
 // it makes no further change: the row is dropped.
 async function recordTurn(
@@ -385,12 +507,11 @@ async function recordTurn(
   const line = serializeRow(row)
   if (line === null) return
   const turns = `${dir}/turns`
-  // 3775: setgid (group inherits) + sticky, so group members cannot rename or remove each
-  // other's seat dirs (review F2).
-  if (state.expired || !(await ensureDir($, state, turns, '3775'))) return
+  // T-7743: turns/ is root:pantheon-shared 2755 (not group-writable): the installer creates it.
+  if (state.expired || !(await requireDir($, turns, 'fleet-usage.turns'))) return
   if (!(await isRealDir($, turns))) return
   const seatDir = `${turns}/${seat}`
-  if (state.expired || !(await ensureDir($, state, seatDir, '2755'))) return
+  if (state.expired || !(await requireDir($, seatDir, 'fleet-usage.seat'))) return
   if (!(await isRealDir($, seatDir))) return
   const file = `${seatDir}/${utcDay(row.ts)}.jsonl`
   if (!(await roomFor($, file, line.length))) return

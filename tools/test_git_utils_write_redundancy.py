@@ -526,6 +526,14 @@ class RealHooksTest(_Base):
         self.assertTrue(ok, msg)
         self.assertEqual(_head(self.mirror), sha)
 
+    def test_real_hook_accepts_sha_main_push(self):
+        """T-7936: the real pre-push hook accepts a pinned `<sha>:main` push, on both legs."""
+        sha = self.new_commit("ours")
+        ok, msg = push_with_retry(self.repo, refspec="HEAD:main", mirror_url=str(self.mirror))
+        self.assertTrue(ok, msg)
+        self.assertEqual(_head(self.origin), sha)
+        self.assertEqual(_head(self.mirror), sha)
+
     def test_hermes_trigger_commit_cannot_exist_to_reach_either_leg(self):
         # The byte-sequence guard lives at commit time (commit-msg / pre-commit), not in
         # pre-push, so it gates BOTH legs structurally: a trigger-bearing commit is
@@ -573,6 +581,128 @@ class MirrorPushAfterOriginTest(_Base):
         with unittest.mock.patch.object(_git_utils, "_resolve_write_mirror", return_value=None) as r:
             self.assertIsNone(_git_utils.mirror_push_after_origin(self.repo, "HEAD:main"))
         r.assert_called_once_with(self.repo)
+
+
+class _HeadMovesBetweenLegs:
+    """T-7936: wrap mirror_push_after_origin so HEAD moves to a fresh branch commit
+    AFTER origin accepted but BEFORE the mirror leg (the 2026-12-08 incident)."""
+
+    def __init__(self, test):
+        self.test = test
+        self.branch_sha = None
+        self.real = _git_utils.mirror_push_after_origin
+
+    def __call__(self, cwd, refspec, **kw):
+        _run(["git", "checkout", "-q", "-b", "agent/x"], cwd)
+        self.branch_sha = _commit(Path(cwd), "branch-only")
+        return self.real(cwd, refspec, **kw)
+
+
+class PinnedMirrorLegTest(_Base):
+    def test_mirror_gets_the_sha_origin_accepted_when_head_moves(self):
+        sha = self.new_commit()
+        mover = _HeadMovesBetweenLegs(self)
+        with unittest.mock.patch.object(_git_utils, "mirror_push_after_origin", mover):
+            ok, msg = self.push(mirror_url=str(self.mirror))
+        self.assertTrue(ok, msg)
+        self.assertNotEqual(mover.branch_sha, sha)
+        self.assertEqual(_head(self.origin), sha)
+        self.assertEqual(_head(self.mirror), _head(self.origin))
+
+    def test_standalone_mirror_leg_pins_before_pushing(self):
+        sha = self.new_commit()
+        real_push = _git_utils._push_to_mirror
+        seen = []
+
+        def spy(cwd, url, refspec):
+            seen.append(refspec)
+            return real_push(cwd, url, refspec)
+
+        with unittest.mock.patch.object(_git_utils, "_push_to_mirror", spy):
+            note = _git_utils.mirror_push_after_origin(self.repo, "HEAD:main", mirror_url=str(self.mirror))
+        self.assertEqual(note, "mirror pushed")
+        self.assertEqual(seen, [f"{sha}:main"])
+        self.assertEqual(_head(self.mirror), sha)
+
+    def test_origin_down_fallback_pushes_the_pinned_sha(self):
+        _run(["git", "remote", "set-url", "origin", DEAD_ORIGIN], self.repo)
+        sha = self.new_commit()
+        real = _git_utils._git
+        moved = []
+
+        def fake(*args, cwd=None):
+            if args[:1] == ("push",) and args[1] != "origin" and not moved:
+                _run(["git", "checkout", "-q", "-b", "agent/x"], self.repo)
+                moved.append(_commit(self.repo, "branch-only"))
+            return real(*args, cwd=cwd) if cwd is not None else real(*args)
+
+        with unittest.mock.patch.object(_git_utils, "_git", side_effect=fake):
+            ok, msg = self.push(mirror_url=str(self.mirror))
+        self.assertTrue(ok, msg)
+        self.assertEqual(_head(self.mirror), sha)
+
+    def test_new_short_dst_from_attached_branch_creates_branch_on_both(self):
+        _run(["git", "checkout", "-q", "-b", "feat"], self.repo)
+        sha = self.new_commit()
+        ok, msg = push_with_retry(self.repo, refspec="HEAD:newbranch", mirror_url=str(self.mirror))
+        self.assertTrue(ok, msg)
+        self.assertEqual(_head(self.origin, "refs/heads/newbranch"), sha)
+        self.assertEqual(_head(self.mirror, "refs/heads/newbranch"), sha)
+
+    def test_symbolic_refspec_kept_in_message(self):
+        self.new_commit()
+        ok, msg = self.push(mirror_url=None)
+        self.assertTrue(ok, msg)
+        self.assertIn("pushed HEAD:main (attempt 1)", msg)
+
+
+class PinRefspecTest(_Base):
+    def test_table(self):
+        sha = self.new_commit()
+        pin = _git_utils._pin_refspec
+        self.assertEqual(pin(self.repo, "HEAD:main"), f"{sha}:main")
+        self.assertEqual(pin(self.repo, "HEAD:refs/heads/main"), f"{sha}:refs/heads/main")
+        # T-7936 rebound: a branch source keeps git's refs/heads/ inference for the dst.
+        self.assertEqual(pin(self.repo, "main"), f"{self.baseline}:refs/heads/main")
+        self.assertEqual(pin(self.repo, "main:main"), f"{self.baseline}:refs/heads/main")
+        self.assertEqual(pin(self.repo, "main:refs/heads/main"), f"{self.baseline}:refs/heads/main")
+        self.assertEqual(pin(self.repo, f"{sha}:main"), f"{sha}:main")
+        _run(["git", "branch", "x"], self.repo)
+        self.assertEqual(pin(self.repo, "refs/heads/x:refs/heads/main"), f"{sha}:refs/heads/main")
+
+    def test_attached_branch_and_tag_sources_infer_the_full_dst(self):
+        _run(["git", "checkout", "-q", "-b", "feat"], self.repo)
+        sha = self.new_commit()
+        pin = _git_utils._pin_refspec
+        self.assertEqual(pin(self.repo, "HEAD:newb"), f"{sha}:refs/heads/newb")
+        self.assertEqual(pin(self.repo, "HEAD:main"), f"{sha}:refs/heads/main")
+        # T-7942: tag sources pass through (an annotated tag must not become lightweight).
+        _run(["git", "tag", "v1"], self.repo)
+        _run(["git", "tag", "-a", "-m", "ann", "v2"], self.repo)
+        for spec in ("v1:rel", "v2:rel", "refs/tags/v2:refs/tags/v2", "v2"):
+            self.assertEqual(pin(self.repo, spec), spec)
+        _run(["git", "checkout", "-q", "--detach"], self.repo)
+        self.assertEqual(pin(self.repo, "HEAD:newb"), f"{sha}:newb")  # sha source: as-is
+
+    def test_pass_through_unchanged(self):
+        self.new_commit()
+        pin = _git_utils._pin_refspec
+        for spec in (":gone", "+HEAD:main", "refs/heads/*:refs/heads/*", "nonexistent:main"):
+            self.assertEqual(pin(self.repo, spec), spec)
+
+
+class DeliveryRebasePinTest(_Base):
+    def test_push_head_main_sends_same_sha_to_both_remotes(self):
+        from tools import delivery_rebase_controller as drc
+
+        sha = self.new_commit()
+        mover = _HeadMovesBetweenLegs(self)
+        with unittest.mock.patch.object(_git_utils, "mirror_push_after_origin", mover), \
+                unittest.mock.patch.object(_git_utils, "_resolve_write_mirror", return_value=str(self.mirror)):
+            ok, detail, _ = drc._push_head_main(self.repo)
+        self.assertTrue(ok, detail)
+        self.assertEqual(_head(self.origin), sha)
+        self.assertEqual(_head(self.mirror), sha)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import multiprocessing
 import os
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +30,10 @@ OLD_UNIT = (
     "ExecStart=/usr/bin/python3 /home/codex/codex-telegram/run_poller.py\n"
     "Restart=always\n\n[Install]\nWantedBy=default.target\n"
 ).encode()
+OLD_UNIT_PERCENT_H = OLD_UNIT.replace(
+    b"/home/codex/codex-telegram/run_poller.py",
+    b"%h/codex-telegram/run_poller.py",
+)
 
 
 _SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
@@ -74,6 +79,7 @@ class FakeRuntime:
         self, live_unit: Path, *, account: str = "codex",
         now_values: list[datetime] | None = None,
         candidate_unit_drift_on_start: str | None = None,
+        materialize_bytecode_on_start: bool = False,
     ) -> None:
         self.live_unit = live_unit
         self.account = account
@@ -97,6 +103,8 @@ class FakeRuntime:
             str(live_unit.parents[3] / ".local/lib/codex-telegram/current/run_poller.py"),
         )
         self.candidate_unit_drift_on_start = candidate_unit_drift_on_start
+        self.materialize_bytecode_on_start = materialize_bytecode_on_start
+        self.candidate_release: Path | None = None
         # Pre-exec window: number of candidate probes that still see the bridge
         # wrapper (MainPID argv) before it execs into the pinned poller.
         self.preexec_probes = 0
@@ -162,6 +170,20 @@ class FakeRuntime:
                 self.live_unit.write_bytes(self.live_unit.read_bytes() + b"# drift\n")
             elif candidate and self.candidate_unit_drift_on_start == "mode":
                 self.live_unit.chmod(0o600)
+            if candidate and self.materialize_bytecode_on_start:
+                assert self.candidate_release is not None
+                environment = os.environ.copy()
+                environment.pop("PYTHONDONTWRITEBYTECODE", None)
+                environment["PYTHONPATH"] = str(self.candidate_release)
+                if b"Environment=PYTHONDONTWRITEBYTECODE=1" in self.live_unit.read_bytes():
+                    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+                subprocess.run(
+                    (sys.executable, "-c", "import codex_telegram"),
+                    cwd=self.candidate_release,
+                    env=environment,
+                    check=True,
+                    capture_output=True,
+                )
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv == (
             "systemctl", "--user", "show", "codex-telegram-poller.service",
@@ -304,6 +326,7 @@ def _rig(tmp_path: Path, handover, **runtime_options):
     d15_path = receipts / "d15.json"
     _write_json(d15_path, d15)
     runtime = FakeRuntime(live_unit, **runtime_options)
+    runtime.candidate_release = release
     runtime.candidate_argv = (
         "/usr/bin/python3", str(binding.current_release / "run_poller.py"),
     )
@@ -834,6 +857,61 @@ def test_preflight_refuses_unknown_execstart_or_existing_conflict_before_stop(
     assert ("systemctl", "--user", "stop", "codex-telegram-poller.service") not in rig["runtime"].events
 
 
+def test_preflight_accepts_exact_legacy_percent_h_with_expanded_runtime_owner(tmp_path, capsys):
+    handover = _module()
+    rig = _rig(tmp_path, handover)
+    rig["live"].write_bytes(OLD_UNIT_PERCENT_H)
+
+    code, pending = _run_execute(handover, rig, capsys)
+
+    assert code == 0
+    assert pending["outcome"] == "pending-external-acceptance"
+    assert ("systemctl", "--user", "stop", "codex-telegram-poller.service") in rig["runtime"].events
+
+
+@pytest.mark.parametrize(
+    "execstart",
+    [
+        "/usr/bin/python3 %u/codex-telegram/run_poller.py",
+        "/usr/bin/python3 %H/codex-telegram/run_poller.py",
+        "/usr/bin/python3 $HOME/codex-telegram/run_poller.py",
+        "/usr/bin/python3 %h/codex-telegram/other.py",
+        "/usr/bin/python3 %h/../codex-telegram/run_poller.py",
+        "/usr/bin/python3 /home/codex/other/run_poller.py",
+    ],
+)
+def test_preflight_rejects_other_legacy_specifiers_and_paths_before_stop(
+    tmp_path, capsys, execstart,
+):
+    handover = _module()
+    rig = _rig(tmp_path, handover)
+    rig["live"].write_bytes(OLD_UNIT.replace(
+        b"/usr/bin/python3 /home/codex/codex-telegram/run_poller.py",
+        execstart.encode(),
+    ))
+
+    code, rejected = _run_execute(handover, rig, capsys)
+
+    assert code != 0
+    assert rejected["code"] == "old-unit"
+    assert ("systemctl", "--user", "stop", "codex-telegram-poller.service") not in rig["runtime"].events
+
+
+def test_percent_h_unit_still_requires_exact_expanded_runtime_owner(tmp_path, capsys):
+    handover = _module()
+    rig = _rig(tmp_path, handover)
+    rig["live"].write_bytes(OLD_UNIT_PERCENT_H)
+    rig["runtime"].process_override = (
+        "4242 1 /usr/bin/python3 /home/codex/other/run_poller.py\n"
+    )
+
+    code, rejected = _run_execute(handover, rig, capsys)
+
+    assert code != 0
+    assert rejected["code"] == "poller-owner-conflict"
+    assert ("systemctl", "--user", "stop", "codex-telegram-poller.service") not in rig["runtime"].events
+
+
 def test_handover_stops_old_and_proves_absence_before_install_or_start(tmp_path, capsys):
     handover = _module()
     rig = _rig(tmp_path, handover)
@@ -868,6 +946,48 @@ def test_handover_stops_old_and_proves_absence_before_install_or_start(tmp_path,
         ("write-pending-receipt",),
     ]
     assert rig["live"].read_bytes() == rig["candidate_bytes"]
+
+
+def test_candidate_start_rollback_and_repreflight_preserve_exact_release_path_set(
+    tmp_path, capsys,
+):
+    handover = _module()
+    rig = _rig(tmp_path, handover, materialize_bytecode_on_start=True)
+    release = rig["binding"].release_root / "releases" / rig["binding"].source.revision
+    expected_paths = set(rig["binding"].source.paths)
+
+    code, pending = _run_execute(handover, rig, capsys)
+    assert code == 0
+    assert {
+        path.relative_to(release).as_posix()
+        for path in release.rglob("*")
+        if path.is_file()
+    } == expected_paths
+
+    rollback_code = handover.main(
+        [
+            "--execute", "--action", "rollback-pending",
+            "--pending-receipt", pending["receipt_path"],
+        ],
+        manifest_path=INSTANCE,
+        repo_root=REPO_ROOT,
+        filesystem_root=rig["root"],
+        runtime_factory=lambda: rig["runtime"],
+    )
+    rolled_back = json.loads(capsys.readouterr().out)
+    assert rollback_code == 0, rolled_back
+    assert rolled_back["rollback"]["ok"] is True
+    assert handover.verify_pinned_current(rig["binding"])["source_revision"] == (
+        rig["binding"].source.revision
+    )
+    retry_code, retry_pending = _run_execute(handover, rig, capsys)
+    assert retry_code == 0, retry_pending
+    assert retry_pending["outcome"] == "pending-external-acceptance"
+    assert {
+        path.relative_to(release).as_posix()
+        for path in release.rglob("*")
+        if path.is_file()
+    } == expected_paths
 
 
 def test_successful_candidate_is_pending_until_external_evidence_finalizes(tmp_path, capsys):

@@ -24,6 +24,10 @@ class RegistryError(ValueError):
 class RegistryServer:
     seats: frozenset[str]
     profiles: tuple[str, ...]
+    # T-7651: bare tool identifiers the seat settings.json permissions mirror (rendered
+    # mcp__<server>__<tool>). Empty = the server contributes no permission entries.
+    tools_allow: tuple[str, ...] = ()
+    tools_deny: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,37 @@ def _fingerprint(raw: Any) -> dict[str, Any]:
     return dict(raw)
 
 
+MAX_TOOLS = 64
+_TOOL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def _unambiguous(name: str) -> bool:
+    """T-7793: a name that sits on either side of the '__' in mcp__<server>__<tool> may not contain '__' or
+    begin or end with '_'. Otherwise row 'mailbox__x' + tool 'y' renders mcp__mailbox__x__y, which Claude
+    reads as tool 'x__y' on mailbox, outside that server's seats list."""
+    return "__" not in name and not name.startswith("_") and not name.endswith("_")
+
+
+def _tools(raw: Any, seats: list[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """`tools: {allow: [...], deny: [...]}`: bare identifiers only (no wildcard, no mcp__ prefix, no
+    separator), no duplicates, allow and deny disjoint; meaningful only on a server with seats."""
+    if not isinstance(raw, Mapping) or not raw or set(raw) - {"allow", "deny"} or not seats:
+        raise RegistryError("server tools are invalid")
+    lists: dict[str, tuple[str, ...]] = {}
+    for key in ("allow", "deny"):
+        items = raw.get(key, [])
+        # type checks BEFORE set(): an unhashable entry is a RegistryError, never a bare TypeError (T-7793)
+        if (not isinstance(items, list) or len(items) > MAX_TOOLS
+                or not all(isinstance(v, str) and _TOOL_RE.fullmatch(v) and not v.startswith("mcp__")
+                           and _unambiguous(v) for v in items)
+                or len(items) != len(set(items))):
+            raise RegistryError("server tool names are invalid")
+        lists[key] = tuple(items)
+    if set(lists["allow"]) & set(lists["deny"]) or not (lists["allow"] or lists["deny"]):
+        raise RegistryError("server tool lists overlap or are empty")
+    return lists["allow"], lists["deny"]
+
+
 def parse_registry(raw: Any) -> Registry:
     if not isinstance(raw, Mapping) or set(raw) != {"schema", "servers", "fingerprints"} or raw.get("schema") != SCHEMA:
         raise RegistryError("registry root is invalid")
@@ -111,14 +146,18 @@ def parse_registry(raw: Any) -> Registry:
     servers: dict[str, RegistryServer] = {}
     referenced: set[str] = set()
     for name, item in servers_raw.items():
-        if not _plain(name) or not isinstance(item, Mapping) or set(item) != {"seats", "profiles"}:
+        if (not _plain(name) or not isinstance(item, Mapping) or not {"seats", "profiles"} <= set(item)
+                or set(item) - {"seats", "profiles", "tools"}):
             raise RegistryError("server row is invalid")
         seats, profiles = item["seats"], item["profiles"]
         if (not isinstance(seats, list) or not all(_plain(v) for v in seats) or len(seats) != len(set(seats))
                 or not isinstance(profiles, list) or not profiles or not all(_plain(v) for v in profiles)
                 or len(profiles) != len(set(profiles)) or any(v not in fingerprints for v in profiles)):
             raise RegistryError("server membership or profiles are invalid")
-        servers[name] = RegistryServer(frozenset(seats), tuple(profiles))
+        if "tools" in item and not _unambiguous(name):
+            raise RegistryError("a server carrying tools needs a name without '__' or an edge '_'")
+        tools_allow, tools_deny = _tools(item["tools"], seats) if "tools" in item else ((), ())
+        servers[name] = RegistryServer(frozenset(seats), tuple(profiles), tools_allow, tools_deny)
         referenced.update(profiles)
     if referenced != set(fingerprints):
         raise RegistryError("unreferenced or missing fingerprint")

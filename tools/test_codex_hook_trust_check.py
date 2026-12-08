@@ -21,6 +21,10 @@ GUARD_V1_I_CMD = "/usr/bin/python3 -I /home/codex/pantheon-config/tools/hooks/wo
 SHELLBOX_CMD = "/usr/bin/python3 -I /home/codex/pantheon-config/tools/oom/pantheon-codex-shell-box-hook.py"
 START_CMD = "/usr/bin/python3 /home/codex/codex-telegram/run_codex_session_start_hook.py"
 STOP_CMD = "/usr/bin/python3 /home/codex/codex-telegram/run_codex_stop_hook.py"
+TICKET_GATE_CMD = (
+    "/usr/bin/python3 /home/codex/pantheon-config/tools/hooks/"
+    "ticket-claim-gate.py --runtime codex"
+)
 
 
 def _hook(event, command, *, trust="trusted", matcher=None, enabled=True, key=None):
@@ -313,6 +317,34 @@ def _instance(tmp: str, roles: dict, default: str | None = "claude-code") -> Pat
     return path
 
 
+def _runtime_instance(
+    tmp: str,
+    *,
+    account: str = "agent-specialist",
+    harness: str = "claude-code",
+    fallback: bool = True,
+    name: str = "instance-runtime.yaml",
+) -> Path:
+    """A seat binding with an optional validated Codex fallback declaration."""
+    import yaml
+
+    document = {
+        "instance": {"harness_default": "claude-code"},
+        "roles": {"specialist": {"account": account, "harness": harness}},
+    }
+    if fallback:
+        document["harness_runtime"] = {
+            "schema": "pantheon-harness-runtime/v1",
+            "harnesses": {
+                "codex": {"profiles": {"interactive-chatgpt": {"model": "gpt-test"}}},
+            },
+            "roles": {"specialist": {"fallbacks": ["codex/interactive-chatgpt"]}},
+        }
+    path = Path(tmp) / name
+    path.write_text(yaml.safe_dump(document, sort_keys=True), encoding="utf-8")
+    return path
+
+
 class SeatHarness(unittest.TestCase):
     """T-4763: the seat type comes from instance.yaml, not from a snippet's presence."""
 
@@ -339,6 +371,9 @@ class SeatHarness(unittest.TestCase):
             "no harness, no default": (_instance(self.tmp, {"r": ("acct", None)}, default=None),
                                        "acct"),
             "missing manifest": (Path(self.tmp) / "absent.yaml", "acct"),
+            "duplicate coherent roles": (_instance(self.tmp, {"a": ("acct", "codex"),
+                                                                  "b": ("acct", "codex")}),
+                                         "acct"),
         }
         for name, (inst, account) in cases.items():
             with self.subTest(name), self.assertRaises(chk.Unavailable):
@@ -349,6 +384,45 @@ class SeatHarness(unittest.TestCase):
         bad.write_text("roles: [unclosed\n", encoding="utf-8")
         with self.assertRaises(chk.Unavailable):
             chk.seat_harness("acct", bad)
+
+    def test_malformed_or_unknown_runtime_fallback_is_unavailable(self):
+        import yaml
+
+        base = yaml.safe_load(_runtime_instance(self.tmp).read_text(encoding="utf-8"))
+        cases = {
+            "fallbacks not a list": "codex/interactive-chatgpt",
+            "malformed fallback": ["codex"],
+            "unknown provider": ["other/profile"],
+            "unknown profile": ["codex/missing"],
+        }
+        for name, fallbacks in cases.items():
+            with self.subTest(name=name):
+                document = yaml.safe_load(yaml.safe_dump(base))
+                document["harness_runtime"]["roles"]["specialist"]["fallbacks"] = fallbacks
+                path = Path(self.tmp) / f"{name.replace(' ', '-')}.yaml"
+                path.write_text(yaml.safe_dump(document), encoding="utf-8")
+                with self.assertRaises(chk.Unavailable):
+                    chk.seat_contract("agent-specialist", path)
+
+        for name, schema in (("missing schema", None), ("unknown schema", "runtime/v2")):
+            with self.subTest(name=name):
+                document = yaml.safe_load(yaml.safe_dump(base))
+                if schema is None:
+                    document["harness_runtime"].pop("schema")
+                else:
+                    document["harness_runtime"]["schema"] = schema
+                path = Path(self.tmp) / f"{name.replace(' ', '-')}.yaml"
+                path.write_text(yaml.safe_dump(document), encoding="utf-8")
+                with self.assertRaises(chk.Unavailable):
+                    chk.seat_contract("agent-specialist", path)
+
+        wrong_role = yaml.safe_load(yaml.safe_dump(base))
+        wrong_role["harness_runtime"]["roles"] = {
+            "head-system-orchestrator": {"fallbacks": ["codex/interactive-chatgpt"]},
+        }
+        path = Path(self.tmp) / "wrong-role.yaml"
+        path.write_text(yaml.safe_dump(wrong_role), encoding="utf-8")
+        self.assertFalse(chk.seat_contract("agent-specialist", path).codex_surface)
 
     def test_live_instance_matches_the_axis_seats(self):
         # Every codex-primary role and every role carrying a codex fallback must be
@@ -424,6 +498,195 @@ class SeatHarness(unittest.TestCase):
                          repo / "harness" / "codex" / "templates" / "config.toml.snippet")
 
 
+class TicketGateFallbackVerdicts(unittest.TestCase):
+    """T-7256: persistent Codex capability comes from the immutable seat manifest."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.home = Path(self.tmp) / "home"
+        rules = self.home / "pantheon-config" / "pinned-rules"
+        rules.mkdir(parents=True)
+        (rules / "specialist-codex.md").write_text("# Specialist\n", encoding="utf-8")
+        self.fallback_instance = _runtime_instance(self.tmp)
+        self.pure_instance = _runtime_instance(
+            self.tmp, fallback=False, name="instance-pure-claude.yaml",
+        )
+
+    @property
+    def gate_command(self):
+        return (
+            f"/usr/bin/python3 {self.home}/pantheon-config/tools/hooks/"
+            "ticket-claim-gate.py --runtime codex"
+        )
+
+    def _base_hooks(self):
+        h = self.home
+        return [
+            _hook(
+                "preToolUse",
+                f"/usr/bin/python3 -I {h}/pantheon-config/tools/hooks/worker-guard-v2.py",
+                matcher="Bash|apply_patch",
+                key=f"{h}/.codex/config.toml:pre_tool_use:0:0",
+            ),
+            _hook(
+                "preToolUse",
+                f"/usr/bin/python3 -I {h}/pantheon-config/tools/oom/"
+                "pantheon-codex-shell-box-hook.py",
+                matcher="Bash",
+                key=f"{h}/.codex/config.toml:pre_tool_use:1:0",
+            ),
+            _hook(
+                "sessionStart",
+                f"/usr/bin/python3 {h}/pantheon-config/harness/codex/"
+                "run_codex_session_start_hook.py --source "
+                f"{h}/pantheon-config/pinned-rules/specialist-codex.md",
+                matcher="startup|resume|clear|compact",
+            ),
+            _hook(
+                "stop",
+                f"/usr/bin/python3 {h}/pantheon-config/harness/codex/"
+                "run_codex_stop_hook.py",
+            ),
+        ]
+
+    def _gate(self, **changes):
+        gate = _hook(
+            "stop",
+            self.gate_command,
+            key=f"{self.home}/.codex/config.toml:stop:1:0",
+        )
+        return gate | changes
+
+    def _run(self, hooks, *, instance=None, mode=(), snippet=None):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--instance", str(instance or self.fallback_instance), *mode]
+        if snippet is not None:
+            argv += ["--snippet", str(snippet)]
+        with mock.patch.object(chk.Path, "home", return_value=self.home), \
+             mock.patch.object(chk, "_account", return_value="agent-specialist"), \
+             mock.patch.object(chk, "_codex_bin", return_value="codex"), \
+             mock.patch.object(chk, "list_hooks", return_value=hooks), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = chk.main(argv)
+        return rc, out.getvalue().strip(), err.getvalue()
+
+    def _snippet(self, name, command=None):
+        path = Path(self.tmp) / name
+        text = "# no hooks\n"
+        if command is not None:
+            text = (
+                "[[hooks.Stop]]\n"
+                "[[hooks.Stop.hooks]]\n"
+                f'command = "{command}"\n'
+                "timeout = 5\n"
+            )
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_specialist_claude_primary_codex_fallback_canonical_ticket_gate_passes_full_check(self):
+        rc, out, err = self._run(self._base_hooks() + [self._gate()])
+        self.assertEqual((rc, out), (0, "true"), err)
+
+    def test_specialist_fallback_missing_untrusted_disabled_modified_wrong_event_or_duplicate_ticket_gate_fails_full_check(self):
+        cases = {
+            "missing": ([], "expected exactly one ticket-claim gate"),
+            "untrusted": ([self._gate(trustStatus="untrusted")], "not live"),
+            "disabled": ([self._gate(enabled=False)], "not live"),
+            "modified": ([self._gate(command=self.gate_command + " --wrong-seat")],
+                         "non-canonical"),
+            "wrong event": ([self._gate(eventName="preToolUse")], "event is"),
+            "duplicate": ([self._gate(), self._gate(key="duplicate")],
+                          "expected exactly one ticket-claim gate"),
+            "timeout": ([self._gate(timeoutSec=6)], "timeout is"),
+            "matcher": ([self._gate(matcher="Bash")], "matcher is"),
+        }
+        for name, (gates, reason) in cases.items():
+            with self.subTest(name=name):
+                rc, out, err = self._run(self._base_hooks() + gates)
+                self.assertEqual((rc, out), (0, "false"), err)
+                self.assertIn(reason, err)
+
+    def test_specialist_fallback_undeclared_arbitrary_trusted_hook_still_fails(self):
+        hooks = self._base_hooks() + [
+            self._gate(),
+            _hook("stop", "/usr/bin/python3 /tmp/undeclared.py", key="stray"),
+        ]
+        rc, out, err = self._run(hooks)
+        self.assertEqual((rc, out), (0, "false"), err)
+        self.assertIn("hook not declared", err)
+
+    def test_pure_claude_without_codex_fallback_does_not_declare_ticket_gate(self):
+        rc, out, err = self._run(self._base_hooks(), instance=self.pure_instance)
+        self.assertEqual((rc, out), (0, "true"), err)
+        rc, out, err = self._run(
+            self._base_hooks() + [self._gate()], instance=self.pure_instance,
+        )
+        self.assertEqual((rc, out), (0, "false"), err)
+        self.assertIn("hook not declared", err)
+
+    def test_manifest_codex_fallback_declares_gate_without_live_runtime_state(self):
+        runtime = self.home / ".local/state/pantheon/personas/specialist/runtime-controller/runtime.json"
+        for observed in (None, "{}", '{"harness": "claude-code"}',
+                         '{"harness": "codex"}'):
+            with self.subTest(observed=observed):
+                if observed is None:
+                    runtime.unlink(missing_ok=True)
+                else:
+                    runtime.parent.mkdir(parents=True, exist_ok=True)
+                    runtime.write_text(observed, encoding="utf-8")
+                rc, out, err = self._run(self._base_hooks() + [self._gate()])
+                self.assertEqual((rc, out), (0, "true"), err)
+
+    def test_explicit_snippet_cannot_omit_or_modify_required_gate_or_authorize_it_for_pure_claude(self):
+        empty = self._snippet("empty.toml")
+        modified = self._snippet("modified.toml", self.gate_command + " --wrong-seat")
+        canonical = self._snippet("canonical.toml", self.gate_command)
+        codex_primary = _runtime_instance(
+            self.tmp,
+            harness="codex",
+            fallback=False,
+            name="instance-codex-primary.yaml",
+        )
+        rc, out, err = self._run(
+            self._base_hooks() + [self._gate()], instance=codex_primary, snippet=empty,
+        )
+        self.assertEqual((rc, out), (0, "true"), err)
+        rc, out, err = self._run(
+            self._base_hooks() + [self._gate(command=self.gate_command + " --wrong-seat")],
+            instance=codex_primary,
+            snippet=modified,
+        )
+        self.assertEqual((rc, out), (0, "false"), err)
+        self.assertIn("non-canonical", err)
+        rc, out, err = self._run(self._base_hooks() + [self._gate()], snippet=empty)
+        self.assertEqual((rc, out), (0, "true"), err)
+        rc, out, err = self._run(
+            self._base_hooks() + [self._gate(command=self.gate_command + " --wrong-seat")],
+            snippet=modified,
+        )
+        self.assertEqual((rc, out), (0, "false"), err)
+        self.assertIn("non-canonical", err)
+        rc, out, err = self._run(
+            self._base_hooks() + [self._gate()],
+            instance=self.pure_instance,
+            snippet=canonical,
+        )
+        self.assertEqual((rc, out), (0, "false"), err)
+        self.assertIn("hook not declared", err)
+
+    def test_ticket_gate_requirement_does_not_change_lifecycle_worker_guard_or_head_parity_modes(self):
+        missing = self._base_hooks()
+        self.assertEqual(self._run(missing)[:2], (0, "false"))
+        for mode in ("--lifecycle-only", "--worker-guard-only", "--head-parity-only"):
+            with self.subTest(mode=mode, gate="missing"):
+                rc, out, err = self._run(missing, mode=(mode,))
+                self.assertEqual((rc, out), (0, "true"), err)
+            with self.subTest(mode=mode, gate="present"):
+                rc, out, err = self._run(missing + [self._gate()], mode=(mode,))
+                self.assertEqual((rc, out), (0, "true"), err)
+
+
 class SeatTypeVerdicts(unittest.TestCase):
     """T-4763: main()'s verdict per seat type, with no --snippet (the axis invocation).
     Every seat runs with a fake home that DOES hold a ~/codex-config snippet, so the
@@ -466,6 +729,14 @@ class SeatTypeVerdicts(unittest.TestCase):
                            "run_codex_stop_hook.py")),
         ]
 
+    def _ticket_gate(self):
+        return _hook(
+            "stop",
+            f"/usr/bin/python3 {self.home}/pantheon-config/tools/hooks/"
+            "ticket-claim-gate.py --runtime codex",
+            key=f"{self.home}/.codex/config.toml:stop:1:0",
+        )
+
     def _run(self, account, hooks, *, snippet=None, unavailable=None, instance=None,
              lifecycle_only=False, mode=()):
         out, err = io.StringIO(), io.StringIO()
@@ -487,17 +758,21 @@ class SeatTypeVerdicts(unittest.TestCase):
 
     def test_live_consultant_shape_passes_with_no_ticket_failure_lines(self):
         # T-6122: v2 -I guard + shell-box + start/stop, the real in-repo snippet.
-        rc, out, err = self._run("codex", self._seat())
+        rc, out, err = self._run("codex", self._seat() + [self._ticket_gate()])
         self.assertEqual((rc, out), (0, "true"), err)
         for line in ("no PreToolUse worker-guard hook configured", "hook not declared"):
             self.assertNotIn(line, err)
 
     def test_codex_primary_seat_declares_the_in_repo_snippet(self):
         # Live codex seat shape (guard + codex-telegram start/stop hooks) passes.
-        self.assertEqual(self._run("codex", self._seat())[:2], (0, "true"))
+        self.assertEqual(
+            self._run("codex", self._seat() + [self._ticket_gate()])[:2], (0, "true")
+        )
         self.assertEqual(self._run("codex", self._seat()[:2])[:2], (0, "false"))
         # ~/codex-config's snippet is no longer consulted: its hook is a stray now.
-        rc, out, err = self._run("codex", self._seat() + [_hook("stop", "/tmp/stale.py")])
+        rc, out, err = self._run(
+            "codex", self._seat() + [self._ticket_gate(), _hook("stop", "/tmp/stale.py")]
+        )
         self.assertEqual((rc, out), (0, "false"))
         self.assertIn("/tmp/stale.py", err)
         self.assertEqual(self._verdict(rc, out, err), "FAIL")
@@ -597,7 +872,7 @@ class SeatTypeVerdicts(unittest.TestCase):
 
     def test_other_seats_do_not_require_parity_hooks_t6445(self):
         for account in ("codex",):
-            rc, out, err = self._run(account, self._seat())
+            rc, out, err = self._run(account, self._seat() + [self._ticket_gate()])
             self.assertEqual((rc, out), (0, "true"), err)
 
     def test_mode_flags_split_the_head_parity_verdict_t6445(self):
@@ -635,9 +910,10 @@ class SeatTypeVerdicts(unittest.TestCase):
                     chk.main(list(pair))
                 self.assertEqual(caught.exception.code, 2)
 
-    def test_check_contract_unchanged_by_narrowing_worker_guard_only_t6445(self):
-        # Axis gate is `CHECK_CONTRACT = [4-9]`; narrowing --worker-guard-only is not a break.
-        self.assertEqual(chk.CHECK_CONTRACT, 4)
+    def test_check_contract_five_keeps_split_mode_ownership_t7256(self):
+        # Contract 5 adds the default combined ticket-gate requirement while split
+        # modes keep their prior ownership.
+        self.assertEqual(chk.CHECK_CONTRACT, 5)
 
     def test_other_codex_seat_does_not_accept_parity_hooks_t6445(self):
         rc, out, err = self._run("codex", self._seat() + self._parity_hooks())
@@ -681,6 +957,10 @@ class MainContract(unittest.TestCase):
     def _main(self, *, hooks=None, unavailable=None, mode=()):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(chk.Path, "home", return_value=Path("/home/codex")), \
+             mock.patch.object(
+                 chk, "seat_contract",
+                 return_value=chk.SeatHookContract("peer-daemon-codex", "codex", True),
+             ), \
              mock.patch.object(chk, "snippet_commands", return_value=EXPECTED), \
              mock.patch.object(chk, "shell_box_commands", return_value={SHELLBOX_CMD}), \
              mock.patch.object(chk, "head_parity_declared", return_value=set()), \
@@ -723,7 +1003,12 @@ class MainContract(unittest.TestCase):
 
     def test_shell_box_import_failure_is_unmeasurable(self):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(chk, "shell_box_commands", side_effect=chk.Unavailable("no shell box")), \
+        with mock.patch.object(chk, "_account", return_value="agent-ci-runner"), \
+             mock.patch.object(
+                 chk, "seat_contract",
+                 return_value=chk.SeatHookContract("ci-fixture", "codex", True),
+             ), \
+             mock.patch.object(chk, "shell_box_commands", side_effect=chk.Unavailable("no shell box")), \
              mock.patch.object(chk, "snippet_commands", return_value=EXPECTED), \
              mock.patch.object(chk, "lifecycle_commands", return_value=({START_CMD}, {STOP_CMD})), \
              mock.patch.object(chk, "_codex_bin", return_value="codex"), \
@@ -733,7 +1018,8 @@ class MainContract(unittest.TestCase):
         self.assertIn("no shell box", err.getvalue())
 
     def test_pass_prints_true(self):
-        self.assertEqual(self._main(hooks=_live_seat())[:2], (0, "true"))
+        hooks = _live_seat() + [_hook("stop", TICKET_GATE_CMD, key="ticket-gate")]
+        self.assertEqual(self._main(hooks=hooks)[:2], (0, "true"))
 
     def test_fail_prints_false_with_reasons_on_stderr(self):
         rc, out, err = self._main(hooks=_live_seat()[1:])
@@ -742,7 +1028,11 @@ class MainContract(unittest.TestCase):
 
     def test_explicit_unreadable_snippet_stays_unmeasurable(self):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(chk, "_codex_bin", return_value="codex"), \
+        with mock.patch.object(
+                 chk, "seat_contract",
+                 return_value=chk.SeatHookContract("peer-daemon-codex", "codex", True),
+             ), \
+             mock.patch.object(chk, "_codex_bin", return_value="codex"), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = chk.main(["--snippet", "/nonexistent/config.toml.snippet"])
         self.assertEqual((rc, out.getvalue().strip()), (chk.EXIT_UNMEASURABLE, ""))
@@ -752,7 +1042,11 @@ class MainContract(unittest.TestCase):
         # not trip parity_render's file_grep "required file absent" -> FAIL branch.
         from tools import parity_render as pr
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(chk, "_codex_bin", return_value="codex"), \
+        with mock.patch.object(
+                 chk, "seat_contract",
+                 return_value=chk.SeatHookContract("peer-daemon-codex", "codex", True),
+             ), \
+             mock.patch.object(chk, "_codex_bin", return_value="codex"), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = chk.main(["--snippet", "/nonexistent/config.toml.snippet"])
         verdict, _ = pr.classify_outcome(
@@ -762,13 +1056,19 @@ class MainContract(unittest.TestCase):
 
     def test_unexpected_crash_is_unmeasurable(self):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(chk, "_codex_bin", side_effect=FileNotFoundError("[Errno 2] No such file or directory: 'x'")), \
+        with mock.patch.object(chk, "_account", return_value="agent-ci-runner"), \
+             mock.patch.object(
+                 chk, "seat_contract",
+                 return_value=chk.SeatHookContract("ci-fixture", "codex", True),
+             ), \
+             mock.patch.object(chk, "_codex_bin", side_effect=FileNotFoundError("[Errno 2] No such file or directory: 'x'")), \
              mock.patch.object(chk, "snippet_commands", return_value=EXPECTED), \
              mock.patch.object(chk, "lifecycle_commands", return_value=({START_CMD}, {STOP_CMD})), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = chk.main(["--snippet", "/patched"])
         self.assertEqual((rc, out.getvalue()), (chk.EXIT_UNMEASURABLE, ""))
         self.assertNotIn("No such file", err.getvalue())
+        self.assertIn("ENOENT", err.getvalue())
 
     def test_axis_check_ref_gates_on_the_contract_marker(self):
         # The axes.yaml check_refs refuse a seat-clone tool without CHECK_CONTRACT >= 4

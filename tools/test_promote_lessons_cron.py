@@ -30,7 +30,7 @@ def _args(tmp: Path, **over):
         lessons_dir=tmp / "lessons", bugs_dir=tmp / "bugs", memory_dir=tmp / "mem",
         candidates_dir=tmp / "cands", ledger=tmp / "ledger.json",
         min_confidence="high", no_commit=False, no_push=False, no_digest=True,
-        dry_run=False,
+        dry_run=False, fleet_exports=[], export_root=tmp / "exports",
     )
     base.update(over)
     return Namespace(**base)
@@ -56,6 +56,82 @@ class BuildDigest(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def test_weekly_run_scans_all_configured_seat_exports(self):
+        with TemporaryDirectory() as t:
+            tmp = Path(t)
+            for directory in (tmp / "lessons", tmp / "bugs"):
+                directory.mkdir()
+            exports = []
+            for persona in ("artisan", "mason"):
+                memory = tmp / f"memory-{persona}"
+                memory.mkdir()
+                (memory / f"feedback_{persona}.md").write_text(
+                    "# Repeated invariant\nNever use `state:` this way; it recurred twice. "
+                    "This should become a lint guard.\n",
+                    encoding="utf-8",
+                )
+                export = pl.SeatExport(
+                    persona, f"account-{persona}", tmp / "exports" / f"{persona}.json",
+                    os.getuid(),
+                )
+                pl.export_memory_candidates(memory, export)
+                exports.append(export)
+
+            rc = cron.run(_args(tmp, no_commit=True, fleet_exports=exports), do_commit=mock.Mock())
+
+            self.assertEqual(rc, 0)
+            pending = pl.list_pending(tmp / "cands")
+            self.assertEqual({p["source"].split("/", 1)[0] for p in pending}, {"artisan", "mason"})
+            # Exports carry no pin body: filed candidates point at the owning seat.
+            for md in (tmp / "cands").glob("*.md"):
+                text = md.read_text(encoding="utf-8")
+                self.assertIn("the owning seat files the pin-promotion ticket", text)
+                self.assertIn("sop/standard/pin-to-structure.md step 1", text)
+                self.assertNotIn("Never use `state:`", text)
+
+    def _seat_run(self, tmp: Path, break_seat):
+        lessons, bugs = tmp / "lessons", tmp / "bugs"
+        lessons.mkdir()
+        bugs.mkdir()
+        (lessons / "l1.md").write_text(
+            "# Ticket files must carry a state field\n\nEvery ticket frontmatter must have a "
+            "`state:` field. This should be a ticket_lint rule / pre-commit check so a "
+            "hand-filed ticket can never omit it.\n", encoding="utf-8")
+        memory = tmp / "mem-ok"
+        memory.mkdir()
+        (memory / "feedback_ok.md").write_text(
+            "# Repeated\nNever use `state:` this way; it recurred twice. "
+            "This should become a lint guard.\n", encoding="utf-8")
+        ok = pl.SeatExport("artisan", "account-artisan", tmp / "exports" / "artisan.json", os.getuid())
+        pl.export_memory_candidates(memory, ok)
+        bad = pl.SeatExport("mason", "account-mason", tmp / "exports" / "mason.json", os.getuid())
+        break_seat(bad)
+        return cron.run(_args(tmp, no_commit=True, fleet_exports=[bad, ok]), do_commit=mock.Mock())
+
+    def test_missing_seat_still_files_lessons_and_valid_seats_then_exits_nonzero(self):
+        with TemporaryDirectory() as t:
+            tmp = Path(t)
+            rc = self._seat_run(tmp, lambda bad: None)  # mason export never written
+            self.assertEqual(rc, cron.EXIT_SEAT_EXPORTS_FAILED)
+            sources = {p["source"] for p in pl.list_pending(tmp / "cands")}
+            self.assertTrue(any(s.startswith("artisan/") for s in sources))
+            self.assertTrue(any("l1.md" in s for s in sources))
+
+    def test_invalid_seat_export_same_as_missing(self):
+        def corrupt(bad):
+            bad.path.parent.mkdir(parents=True, exist_ok=True)
+            bad.path.write_text("{not json", encoding="utf-8")
+        with TemporaryDirectory() as t:
+            tmp = Path(t)
+            rc = self._seat_run(tmp, corrupt)
+            self.assertEqual(rc, cron.EXIT_SEAT_EXPORTS_FAILED)
+            self.assertTrue(pl.list_pending(tmp / "cands"))
+
+    def test_digest_lists_refused_seat(self):
+        text = cron.build_digest(0, 0, [], committed=True,
+                                 seat_problems=["configured pin export missing for mason: /x"])
+        self.assertIn("seat export refused: configured pin export missing for mason", text)
+
     def test_dry_run_touches_nothing(self):
         with TemporaryDirectory() as t:
             tmp = Path(t)

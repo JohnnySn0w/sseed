@@ -129,6 +129,52 @@ class Liveness(Tmp):
         self.assertEqual(self.live(zzz), (False, "no valid record"))
         self.assertTrue(self.live(RECOVERY)[0])
 
+    def test_tristate_down_only_when_evidence_is_fresh_and_seat_says_down(self):  # T-6789
+        down_changes = (dict(pane_state="modal"), dict(consume_unit="failed"),
+                        dict(seat_state="paused-intake"), dict(seat_state="deep-sleep", expected_down=True))
+        for change in down_changes:
+            with self.subTest(change=change):
+                write_export(self.dir)
+                self.edit("watchman", **change)
+                state, _why = ports_mod.liveness_state(WATCHMAN, health_dir=self.dir, clock=lambda: NOW)
+                self.assertEqual(state, ports_mod.DOWN)
+        write_export(self.dir)
+        self.assertEqual(ports_mod.liveness_state(WATCHMAN, health_dir=self.dir, clock=lambda: NOW)[0], ports_mod.LIVE)
+
+    def test_tristate_unknown_for_every_evidence_fault(self):  # T-6789
+        write_export(self.dir)
+        st = lambda cand, now=NOW: ports_mod.liveness_state(cand, health_dir=self.dir, clock=lambda: now)[0]  # noqa: E731
+        self.assertEqual(st(WATCHMAN, NOW + rw.EXPORT_STALE_S + 1), ports_mod.UNKNOWN)       # heartbeat stale
+        self.assertEqual(st(WATCHMAN, NOW - rw.EXPORT_FUTURE_SKEW_S - 1), ports_mod.UNKNOWN)  # future skew
+        zzz = re_.Candidate("zzz", "claude", "agent-recovery")
+        self.assertEqual(st(zzz), ports_mod.UNKNOWN)                                          # record missing
+        he.atomic_write_json(self.dir, he.HEARTBEAT_NAME,
+                             {"schema_version": 1, "exported_at": NOW + 400, "persona_count": 2})
+        self.assertEqual(st(WATCHMAN, NOW + 400), ports_mod.UNKNOWN)                          # record stale
+        (self.dir / "watchman.json").write_text("{not json")
+        self.assertEqual(st(WATCHMAN), ports_mod.UNKNOWN)                                     # invalid record
+        (self.dir / he.HEARTBEAT_NAME).unlink()
+        self.assertEqual(st(RECOVERY), ports_mod.UNKNOWN)                                         # heartbeat missing
+        self.assertEqual(ports_mod.liveness_state(WATCHMAN, health_dir=self.dir / "nope", clock=lambda: NOW)[0],
+                         ports_mod.UNKNOWN)                                                   # dir unreadable
+        write_export(self.dir)
+        with mock.patch.object(rw, "load_health", side_effect=OSError("boom")):
+            self.assertEqual(st(WATCHMAN), ports_mod.UNKNOWN)                                 # any exception
+
+    def test_tristate_port_is_falsy_unless_live_and_bool_port_is_unchanged(self):  # T-6789
+        write_export(self.dir)
+        self.edit("watchman", pane_state="modal")
+        tri = ports_mod.make_liveness_tristate(health_dir=self.dir, clock=lambda: NOW)
+        self.assertIs(tri(RECOVERY), True)
+        self.assertIs(tri(WATCHMAN), False)
+        unknown = ports_mod.make_liveness_tristate(health_dir=self.dir / "nope", clock=lambda: NOW)(RECOVERY)
+        self.assertIsInstance(unknown, re_.Unknown)
+        self.assertEqual(unknown.reason, "export heartbeat missing or invalid")
+        self.assertFalse(unknown)
+        # The bool-returning API every other caller uses still collapses faults to False.
+        plain = ports_mod.make_liveness(health_dir=self.dir / "nope", clock=lambda: NOW)
+        self.assertIs(plain(RECOVERY), False)
+
     def test_unreadable_dir_and_raising_reader_never_raise(self):
         self.assertEqual(ports_mod.liveness_reason(WATCHMAN, health_dir=self.dir / "nope", clock=lambda: NOW)[0], False)
         write_export(self.dir)
@@ -261,7 +307,7 @@ class BuildPorts(base.Rig):
         p = run.build_ports(self.cfg)
         self.assertIsNot(p.page, es._default_page)
         self.assertEqual(p.page.__qualname__.split(".")[0], "make_page")
-        self.assertEqual(p.liveness.__qualname__.split(".")[0], "make_liveness")
+        self.assertEqual(p.liveness.__qualname__.split(".")[0], "make_liveness_tristate")  # T-6789: production reads the tri-state port
         fake_page, fake_live = (lambda s, b: None), (lambda c: True)
         q = run.build_ports(self.cfg, page=fake_page, liveness=fake_live)
         self.assertIs(q.page, fake_page)

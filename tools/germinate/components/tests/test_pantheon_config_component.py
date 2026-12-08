@@ -25,10 +25,15 @@ from tools.germinate.engine.run_state import RunStore
 from tools.germinate.engine.tests import helpers as H
 from tools.germinate.planner_sandbox.admission import coordinator
 from tools.germinate.registry.contract_digest import compute_contract_digest
+from tools.germinate.registry.tests.open_ticket import assert_open_ticket
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 COMPONENTS = REPO_ROOT / "tools" / "germinate" / "components"
 FILES = ("pantheon-config.yaml", "pantheon-config.py", "pantheon-config_handlers.py", "pantheon-config.invariants.yaml")
+ROOT_RESOURCE_FILES = (
+    "tools/systemd/system/pantheon-config-health.service",
+    "tools/dbus/system.d/org.pantheon.PantheonConfig1.conf",
+)
 CID = "pantheon-config"
 CK = "pantheon-config-test"
 A, B, C, D, E = ("a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40)
@@ -69,6 +74,10 @@ def _repo(tmp_path: Path, policy: str = "ff-only") -> Path:
     (repo / "tools" / "germinate" / "components").mkdir(parents=True)
     for name in FILES:
         shutil.copy(COMPONENTS / name, repo / "tools" / "germinate" / "components" / name)
+    for relative in ROOT_RESOURCE_FILES:
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO_ROOT / relative, target)
     (repo / "checkouts").mkdir()
     (repo / "checkouts" / "global.yaml").write_text(_checkouts_yaml(policy), encoding="utf-8")
     digest = compute_contract_digest(repo / "tools" / "germinate" / "components" / "pantheon-config.yaml")
@@ -1015,27 +1024,33 @@ def test_real_registry_row_validates_with_the_pinned_digest():
     [row] = [r for r in doc["systems"] if r.get("id") == CID]
     assert row["contract_adoption"] == "partial"
     assert row["contract"]["digest"] == compute_contract_digest(COMPONENTS / "pantheon-config.yaml")
-    assert (row["legs"]["install"]["status"], row["legs"]["install"]["ticket"]) == ("partial", "T-3936")
+    assert row["legs"]["install"]["status"] == "partial"
+    owners = {assert_open_ticket(REPO_ROOT, row["legs"]["install"]["ticket"])}  # T-6804: property, not a literal id
     legacy = row["legacy_coverage"]["install"]
-    assert legacy["status"] == "partial" and legacy["ticket"] == "T-3936" and "simulated tier" in legacy["gap"]
+    assert legacy["status"] == "partial" and "simulated tier" in legacy["gap"]
+    owners.add(assert_open_ticket(REPO_ROOT, legacy["ticket"]))
     configure = row["legs"]["configure"]
-    assert (configure["status"], configure["ticket"]) == ("partial", "T-3936")
+    assert configure["status"] == "partial"
+    owners.add(assert_open_ticket(REPO_ROOT, configure["ticket"]))
     assert "SIMULATED tier only" in configure["gap"] and "test_configure_applies_verifies_and_converges" in configure["gap"]
     assert "never writes instance.yaml" in configure["gap"] and "roles stanza" in configure["gap"]
     assert "plan_configure" not in row["adoption_gaps"]
     legacy = row["legacy_coverage"]["configure"]
-    assert (legacy["status"], legacy["ticket"]) == ("partial", "T-3936") and "ensure-hooks-active.sh" in legacy["gap"]
+    assert legacy["status"] == "partial" and "ensure-hooks-active.sh" in legacy["gap"]
+    owners.add(assert_open_ticket(REPO_ROOT, legacy["ticket"]))
+    assert len(owners) == 1, owners  # the four install/configure cells share one owner (was one literal)
     assert row["contract"]["digest"] == compute_contract_digest(COMPONENTS / "pantheon-config.yaml")
 
 
 def test_no_registry_row_cites_t5107_any_more():
-    """PR3 closes the arc: the health leg and both adoption gaps moved to T-6096."""
+    """The health leg and adoption gap remain bound to ONE open ticket (the same owner; T-6804: no literal id)."""
 
     text = (REPO_ROOT / "registry" / "systems.yaml").read_text(encoding="utf-8")
     assert "ticket: T-5107" not in text
     doc = yaml.safe_load(text)
     [row] = [r for r in doc["systems"] if r.get("id") == CID]
-    assert row["legs"]["health"]["ticket"] == "T-6096" and row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == "T-6096"
+    owner = assert_open_ticket(REPO_ROOT, row["legs"]["health"]["ticket"])
+    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == owner
 
 
 def test_real_registry_row_fails_without_the_component_files(tmp_path):
@@ -1213,6 +1228,7 @@ def _loc(observed):
 
 def test_real_list_is_current_and_bound_to_the_verify_leg():
     from tools.germinate.engine import invariant_digest as ID
+    from tools import health_subscriptions as HS
 
     text = (COMPONENTS / "pantheon-config.invariants.yaml").read_text(encoding="utf-8")
     doc = yaml.safe_load(text)
@@ -1226,17 +1242,68 @@ def test_real_list_is_current_and_bound_to_the_verify_leg():
     digest, list_id = ID.compute(COMPONENTS / "pantheon-config.yaml")
     assert list_id == LIST_ID == body["invariant_list_id"]
     assert body["invariant_list_digest"] == digest
-    assert body["legs"]["verify"] == {"invariant_list_ref": f"{LIST_ID}@{digest}"}
-    assert "emitter" not in body  # the live collector derives subscriptions from emitter blocks (T-6096, D15)
+    ref = f"{LIST_ID}@{digest}"
+    assert body["legs"]["verify"] == {"invariant_list_ref": ref}
+    emitter = body["emitter"]
+    assert set(emitter) == {
+        "bus", "interface", "collector_attachment", "invariant_list_ref",
+        "endpoints", "root_resources",
+    }
+    assert {key: emitter[key] for key in (
+        "bus", "interface", "collector_attachment", "invariant_list_ref", "endpoints"
+    )} == {
+        "bus": "system",
+        "interface": "org.pantheon.Health1",
+        "collector_attachment": "required",
+        "invariant_list_ref": ref,
+        "endpoints": [{
+            "component_id": CID,
+            "bus_name": "org.pantheon.PantheonConfig1",
+            "object_path": "/org/pantheon/PantheonConfig1/Health",
+        }],
+    }
+    root = emitter["root_resources"]
+    assert root == {
+        "schema": "pantheon-health1-root-resources/v1",
+        "activation": "declaration_only",
+        "resource_owner": CID,
+        "physical_applier": "host-substrate",
+        "receipt_attribution": {"component": "host-substrate", "resource_owner": CID},
+        "lifecycle": {
+            "install": "converge", "configure": "converge",
+            "update": "staged-converge", "remove": "retire",
+        },
+        "fragment": root["fragment"],
+    }
+    fragment = root["fragment"]
+    assert set(fragment) == {"schema", "units", "dbus_policies"}
+    assert fragment["schema"] == "pantheon-host-substrate-manifest/v0"
+    unit = fragment["units"]["pantheon-config-health.service"]
+    policy = fragment["dbus_policies"]["org.pantheon.PantheonConfig1.conf"]
+    assert unit == {
+        "path": "/etc/systemd/system/pantheon-config-health.service",
+        "source": "tools/systemd/system/pantheon-config-health.service",
+        "sha256": hashlib.sha256((REPO_ROOT / "tools/systemd/system/pantheon-config-health.service").read_bytes()).hexdigest(),
+        "enable": False,
+    }
+    assert policy == {
+        "path": "/etc/dbus-1/system.d/org.pantheon.PantheonConfig1.conf",
+        "source": "tools/dbus/system.d/org.pantheon.PantheonConfig1.conf",
+        "sha256": hashlib.sha256((REPO_ROOT / "tools/dbus/system.d/org.pantheon.PantheonConfig1.conf").read_bytes()).hexdigest(),
+    }
+    # declaration-only root resources validate and then disappear from the collector-ready map.
+    assert CID not in HS.declared_emitters(COMPONENTS)
+    assert all(row.component_id != CID for row in HS.derive([], COMPONENTS))
     assert PH.HANDLERS == [PH._REPO, PH._LOCAL]
     reg = yaml.safe_load((REPO_ROOT / "registry" / "systems.yaml").read_text(encoding="utf-8"))
     [row] = [r for r in reg["systems"] if r.get("id") == CID]
     assert "verify_contract" not in row["adoption_gaps"]  # a bound list closes it
     health = row["legs"]["health"]
-    assert health["status"] == "partial" and health["ticket"] == "T-6096"
+    assert health["status"] == "partial"
+    owner = assert_open_ticket(REPO_ROOT, health["ticket"])
     assert "T-6098" in health["gap"] and "PC-4" in health["gap"]
     assert "own .githooks" in health["gap"] and "PENDING_PUSH" in health["gap"] and "24h" in health["gap"]
-    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == "T-6096"
+    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == owner
 
 
 def _hook_files(githooks_dir):
@@ -2475,3 +2542,140 @@ def test_t6765_planner_and_verify_probe_failure_helpers_agree(tmp_path):
     for value in (None, PF, "", 7, True, False, ["x"], {}, "DELETE"):
         raw = {} if value == "DELETE" else {"probe_failure": value}
         assert planner._probe_failure(raw) == PH._probe_failure_of(raw), value
+
+
+
+# --- T-6812: the sim fails closed on a failed probe (the knob reaches every sim consumer, not only planner + VERIFY) ---
+
+
+def _pf_knob(eng, value=PF):
+    _mutate(eng, "repo.clone", lambda s: s["checkouts"][CK].update(probe_failure=value))
+
+
+def test_t6812_repo_view_fails_closed_on_probe_failure():
+    ph = _ph()
+    ph._REPO.load_state(_state(head=B, installed=B))
+    clean = ph._repo_view(CK)
+    assert clean["dirty"] is False and clean["probe_failure"] is None
+    for bad in (PF, "", 7, True, ["x"]):
+        ph._REPO.state["checkouts"][CK]["probe_failure"] = bad
+        view = ph._repo_view(CK)
+        assert view["dirty"] is True, bad  # a failed probe never reads as a clean tree
+        assert view["probe_failure"] and view["probe_failure"] == ph._probe_failure_of({"probe_failure": bad}), bad
+
+
+def test_t6812_bind_observation_fails_closed_on_probe_failure(setup):
+    _repo_, eng = setup
+    _seed(eng.backend, _state(head=B, installed=B))
+    repo = eng.backend.handler("repo.clone")  # its spec is the tmp checkouts fixture, so it observes CK
+    local = _ph().PantheonConfigLocalSim()
+    local.bind_observation(lambda: repo.observe(CID, "system"))
+    assert local._view(CK)["dirty"] is False and local._view(CK)["probe_failure"] is None
+    _pf_knob(eng)
+    view = local._view(CK)
+    assert view["dirty"] is True and view["probe_failure"] == PF
+    for bad in ("DELETE", "", 7, True):  # a missing or mistyped fact in the observation fails closed too
+        obs = repo.observe(CID, "system")
+        _set_pf(obs["checkouts"][CK], bad)
+        local.bind_observation(lambda obs=obs: obs)
+        view = local._view(CK)
+        assert view["dirty"] is True and view["probe_failure"] == "probe_failure fact missing or malformed", bad
+
+
+def test_t6812_sim_probe_carries_the_probe_failure_to_the_reconciler(setup):
+    _repo_, eng = setup
+    _seed(eng.backend, _state(head=B, installed=B))
+    handler = eng.backend.handler("repo.clone")
+    entry = handler._spec().checkouts[CK]
+    probe = handler._reconciler(handler._spec())._probe  # the reconciler's observer seam: _SimProbe
+    probe.observe(entry, SIM_URL)
+    assert probe.last_probe_failure is None
+    for knob, want in ((PF, PF), (7, "probe_failure fact missing or malformed")):  # a mistyped fact fails closed
+        _pf_knob(eng, knob)
+        probe.observe(entry, SIM_URL)
+        assert probe.last_probe_failure == want
+
+
+def _ff_op(eng):
+    _seed(eng.backend, _state())
+    return _op_of(eng.plan("update", "system", CID, source_revs=(A, B)), "repo.ff-advance").to_install_operation()
+
+
+def test_t6812_repo_sim_preflight_refuses_on_probe_failure(setup):
+    _repo_, eng = setup
+    ff = _ff_op(eng)
+    handler = eng.backend.handler("repo.ff-advance")
+    assert handler.preflight(ff).ok
+    _pf_knob(eng)
+    verdict = handler.preflight(ff)
+    assert not verdict.ok and f"checkout state unknown: {PF}" in verdict.detail
+    _pf_knob(eng, 7)  # mistyped fact: fails closed
+    verdict = handler.preflight(ff)
+    assert not verdict.ok and "probe_failure fact missing or malformed" in verdict.detail
+
+
+def test_t6812_repo_sim_verify_operation_fails_closed_on_probe_failure(setup):
+    _repo_, eng = setup
+    ff = _ff_op(eng)
+    handler = eng.backend.handler("repo.ff-advance")
+    handler.execute(ff)
+    assert handler.verify_operation(ff).ok
+    _pf_knob(eng)
+    evidence = handler.verify_operation(ff)
+    assert not evidence.ok and PF in evidence.detail
+
+
+def _local_ops(eng):
+    _seed(eng.backend, _state(head=B))
+    _seed_local(eng.backend, hooks={CK: _hooks_entry()})
+    adopt = _op_of(eng.plan("install", "system", CID), "pantheon-config.adopt-attest").to_install_operation()
+    _seed(eng.backend, _state(head=B, installed=B))
+    _seed_local(eng.backend, hooks={CK: _hooks_entry(engine=True, identity=B)}, manifests={CK: _manifest(identity=B)})
+    manifest = _op_of(eng.plan("configure", "system", CID), "pantheon-config.manifest-attest").to_install_operation()
+    return {"pantheon-config.adopt-attest": adopt, "pantheon-config.manifest-attest": manifest}
+
+
+@pytest.mark.parametrize("kind", ["pantheon-config.adopt-attest", "pantheon-config.manifest-attest"])
+def test_t6812_local_sim_preflight_refuses_on_probe_failure(setup, kind):
+    _repo_, eng = setup
+    op = _local_ops(eng)[kind]
+    handler = eng.backend.handler(kind)
+    assert handler.preflight(op).ok
+    _pf_knob(eng)
+    verdict = handler.preflight(op)
+    assert not verdict.ok and f"checkout state unknown: {PF}" in verdict.detail  # the probe-failure refusal, not the generic dirty one
+
+
+def test_t6812_local_sim_hooks_activate_preflight_refuses_on_probe_failure(setup):
+    _repo_, eng = setup
+    op = _stale_hooks_op(eng)
+    _seed(eng.backend, _state(head=B, installed=B))
+    handler = eng.backend.handler("repo.hooks-activate")
+    assert handler.preflight(op).ok
+    _pf_knob(eng)
+    verdict = handler.preflight(op)
+    assert not verdict.ok and f"checkout state unknown: {PF}" in verdict.detail
+
+
+@pytest.mark.parametrize("kind", ["pantheon-config.adopt-attest", "pantheon-config.manifest-attest"])
+def test_t6812_local_sim_verify_operation_fails_closed_on_probe_failure(setup, kind):
+    _repo_, eng = setup
+    op = _local_ops(eng)[kind]
+    handler = eng.backend.handler(kind)
+    handler.execute(op)
+    assert handler.verify_operation(op).ok
+    _pf_knob(eng)
+    evidence = handler.verify_operation(op)
+    assert not evidence.ok and PF in evidence.detail and "could not evaluate" in evidence.detail
+
+
+def test_t6812_local_sim_hooks_activate_verify_fails_closed_on_probe_failure(setup):
+    _repo_, eng = setup
+    op = _stale_hooks_op(eng)
+    _seed(eng.backend, _state(head=B, installed=B))
+    handler = eng.backend.handler("repo.hooks-activate")
+    handler.execute(op)
+    assert handler.verify_operation(op).ok
+    _pf_knob(eng)
+    evidence = handler.verify_operation(op)
+    assert not evidence.ok and PF in evidence.detail and "could not evaluate" in evidence.detail

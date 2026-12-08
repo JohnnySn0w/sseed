@@ -18,6 +18,7 @@ PIN_TRUST_BASE = (
     "tools/germinate/engine/handlers_digest.py", "tools/germinate/engine/ids.py",
     "tools/germinate/engine/planner_digest.py",
     "tools/germinate/engine/invariant_digest.py", "tools/germinate/op_registry.py",
+    "tools/germinate/health1_root_contract.py",
     "tools/germinate/planner_sandbox/__init__.py",
     "tools/germinate/planner_sandbox/wal/__init__.py",
     "tools/germinate/planner_sandbox/wal/artifacts.py",

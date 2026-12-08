@@ -20,18 +20,20 @@ file_grep):
                   harness.codex-shell-box) is declared by codex_shell_box itself on EVERY
                   seat with a codex runtime, not by the snippet. A Claude seat (its codex
                   runtime is only a fallback) declares those lifecycle hooks, the
-                  guard, and the shell-box hook.
+                  guard, the shell-box hook, and the exact ticket-claim gate.
   stdout "false"  any of that fails. The reasons go to stderr as JSON.
   (no stdout, exit 3)  could not evaluate (app-server, snippet or instance.yaml
                   unreadable, or this account has no harness binding), which parity
                   classifies UNMEASURABLE rather than a false FAIL.
 
 Seat type (T-4763): instance.yaml `roles.<role>.harness` for the role whose `account`
-is this one. `codex` is a codex-primary seat, which declares the snippet's hooks;
-`claude-code` is a Claude seat with a codex fallback, which declares none. Until
-T-4763 the signal was the PRESENCE of ~/codex-config/templates/config.toml.snippet,
-which stops meaning anything once the snippet lives in the in-repo harness every
-seat clones (ORG-091).
+is this one, plus that same role's validated `harness_runtime` fallbacks. `codex` is
+a codex-primary seat, which declares the snippet's hooks. A `claude-code` primary
+declares the canonical ticket gate only when its manifest role carries a Codex
+fallback; a pure Claude role declares no Codex ticket gate. runtime.json is an
+observation, never allowlist authority. Until T-4763 the signal was the PRESENCE of
+~/codex-config/templates/config.toml.snippet, which stops meaning anything once the
+snippet lives in the in-repo harness every seat clones (ORG-091).
 
 The injection direction (a trusted hook nobody declared) compares against the
 codex harness template (harness/codex/templates/config.toml.snippet in the clone
@@ -55,10 +57,13 @@ import subprocess
 import sys
 import time
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 # The only guard: worker-guard v2 (T-5695; v1 retired in step 6).
 GUARD_SUFFIX = "/pantheon-config/tools/hooks/worker-guard-v2.py"
+TICKET_GATE_SUFFIX = "/pantheon-config/tools/hooks/ticket-claim-gate.py"
+HARNESS_RUNTIME_SCHEMA = "pantheon-harness-runtime/v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SNIPPET = REPO_ROOT / "harness" / "codex" / "templates" / "config.toml.snippet"
 DEFAULT_INSTANCE = REPO_ROOT / "instance.yaml"
@@ -68,8 +73,9 @@ GUARDED_TOOLS = ("Bash", "apply_patch")
 EXIT_UNMEASURABLE = 3
 # The ORG-099 axes run this file from each SEAT's clone. Contract 3 adds the
 # T-4990 lifecycle-only verdict; contract 4 adds the T-6216 worker-guard-only
-# verdict. Stale clones remain UNMEASURABLE.
-CHECK_CONTRACT = 4
+# verdict; contract 5 adds the T-7256 default-combined ticket-gate verdict.
+# Stale clones remain UNMEASURABLE.
+CHECK_CONTRACT = 5
 # parity_render's file_grep branch reads these stderr strings as "required file
 # absent" -> HARD FAIL, whatever the exit code. An UNMEASURABLE reason must never
 # carry them (T-4160: an unreadable snippet paged as a missing guard).
@@ -84,6 +90,15 @@ def _parity_safe(text: str) -> str:
 
 class Unavailable(RuntimeError):
     """The check could not be evaluated (not a verdict)."""
+
+
+@dataclass(frozen=True)
+class SeatHookContract:
+    """Immutable hook declaration inputs resolved from one instance manifest."""
+
+    role: str
+    primary_harness: str
+    codex_surface: bool
 
 
 def _codex_bin() -> str:
@@ -157,14 +172,14 @@ def list_hooks(*, codex_bin: str, cwd: Path, timeout: float = 30.0) -> list[dict
     return hooks
 
 
-def seat_harness(account: str, instance: Path) -> str:
-    """This account's primary harness, from instance.yaml `roles.<role>.harness`.
+def seat_contract(account: str, instance: Path) -> SeatHookContract:
+    """Resolve one account's hook contract from one parsed instance manifest.
 
     A role without `harness:` takes `instance.harness_default`. Any doubt (manifest
-    unreadable, no role bound to the account, two roles disagreeing, a harness this
-    check has no expectation for) is Unavailable, never a guess: guessing "Claude
-    seat" on a codex seat would flag its own snippet hooks as injections, and the
-    reverse would let a stray hook on a Claude seat pass."""
+    unreadable, no unique role bound to the account, malformed or unknown fallback,
+    or a harness this check has no expectation for) is Unavailable, never a guess.
+    Persistent hook declarations follow manifest capability, not runtime.json's
+    transient observation."""
     try:
         import yaml  # lazy: a missing PyYAML is "could not evaluate", not a crash
         text = instance.read_text(encoding="utf-8")
@@ -178,18 +193,79 @@ def seat_harness(account: str, instance: Path) -> str:
         raise Unavailable("instance.yaml has no roles mapping")
     instance_block = data.get("instance") if isinstance(data.get("instance"), dict) else {}
     default = instance_block.get("harness_default")
-    found = {binding.get("harness", default)
-             for binding in data["roles"].values()
-             if isinstance(binding, dict) and binding.get("account") == account}
+    found = [(role, binding) for role, binding in data["roles"].items()
+             if isinstance(binding, dict) and binding.get("account") == account]
     if not found:
         raise Unavailable(f"no instance.yaml role binds account {account!r}")
-    if len(found) > 1:
-        raise Unavailable(f"instance.yaml roles disagree on account {account!r}'s harness: "
-                          f"{sorted(map(str, found))}")
-    harness = found.pop()
-    if harness not in _HARNESS_DECLARES_SNIPPET:
-        raise Unavailable(f"account {account!r} harness {harness!r} has no trust-check expectation")
-    return harness
+    if len(found) != 1:
+        raise Unavailable(f"instance.yaml account {account!r} must bind exactly one role; "
+                          f"found {sorted(str(role) for role, _ in found)}")
+    role, binding = found[0]
+    primary = binding.get("harness", default)
+    if primary not in _HARNESS_DECLARES_SNIPPET:
+        raise Unavailable(
+            f"account {account!r} harness {primary!r} has no trust-check expectation"
+        )
+
+    fallback_providers: set[str] = set()
+    runtime = data.get("harness_runtime")
+    if runtime is not None:
+        if not isinstance(runtime, dict):
+            raise Unavailable("instance.yaml harness_runtime is not a mapping")
+        if runtime.get("schema") != HARNESS_RUNTIME_SCHEMA:
+            raise Unavailable(
+                f"instance.yaml harness_runtime schema {runtime.get('schema')!r} is not "
+                f"{HARNESS_RUNTIME_SCHEMA!r}"
+            )
+        runtime_roles = runtime.get("roles", {})
+        harnesses = runtime.get("harnesses", {})
+        if not isinstance(runtime_roles, dict) or not isinstance(harnesses, dict):
+            raise Unavailable("instance.yaml harness_runtime roles/harnesses are not mappings")
+        role_runtime = runtime_roles.get(role, {})
+        if not isinstance(role_runtime, dict):
+            raise Unavailable(f"instance.yaml runtime role {role!r} is not a mapping")
+        fallbacks = role_runtime.get("fallbacks", [])
+        if not isinstance(fallbacks, list):
+            raise Unavailable(f"instance.yaml runtime role {role!r} fallbacks are not a list")
+        for fallback in fallbacks:
+            if not isinstance(fallback, str) or fallback.count("/") != 1:
+                raise Unavailable(f"instance.yaml runtime role {role!r} has malformed fallback "
+                                  f"{fallback!r}")
+            provider, profile = fallback.split("/", 1)
+            provider_spec = harnesses.get(provider)
+            if not provider or not profile or not isinstance(provider_spec, dict):
+                raise Unavailable(f"instance.yaml runtime role {role!r} has unknown fallback "
+                                  f"{fallback!r}")
+            profiles = provider_spec.get("profiles")
+            if (not isinstance(profiles, dict)
+                    or profile not in profiles
+                    or not isinstance(profiles[profile], dict)):
+                raise Unavailable(f"instance.yaml runtime role {role!r} has unknown fallback "
+                                  f"{fallback!r}")
+            fallback_providers.add(provider)
+    return SeatHookContract(
+        role=str(role),
+        primary_harness=primary,
+        codex_surface=primary == "codex" or "codex" in fallback_providers,
+    )
+
+
+def seat_harness(account: str, instance: Path) -> str:
+    """Compatibility accessor for callers that only need the primary harness."""
+    return seat_contract(account, instance).primary_harness
+
+
+def ticket_gate_command(home: Path) -> str:
+    """The one canonical persistent Codex ticket-gate command."""
+    return (
+        f"/usr/bin/python3 {home}/pantheon-config/tools/hooks/"
+        "ticket-claim-gate.py --runtime codex"
+    )
+
+
+def _is_ticket_gate_family(command: object) -> bool:
+    """Whether a command attempts to invoke the ticket-gate entrypoint family."""
+    return TICKET_GATE_SUFFIX in str(command or "")
 
 
 def snippet_commands(snippet: Path, codex_home: Path) -> set[str]:
@@ -399,6 +475,29 @@ def evaluate(hooks: list[dict], expected: set[str]) -> list[str]:
     return problems
 
 
+def evaluate_ticket_gate(hooks: list[dict], canonical: str) -> list[str]:
+    """Problems for the default-combined Codex ticket-gate requirement."""
+    family = [hook for hook in hooks if _is_ticket_gate_family(hook.get("command"))]
+    if len(family) != 1:
+        return [f"expected exactly one ticket-claim gate, found {len(family)}"]
+    hook = family[0]
+    problems: list[str] = []
+    if hook.get("command") != canonical:
+        problems.append(f"ticket-claim gate uses a non-canonical command: {hook.get('command')!r}")
+    if hook.get("eventName") != "stop":
+        problems.append(f"ticket-claim gate event is {hook.get('eventName')!r}, not 'stop'")
+    if hook.get("trustStatus") != "trusted" or not hook.get("enabled", True):
+        problems.append(
+            f"ticket-claim gate not live: trust={hook.get('trustStatus')} "
+            f"enabled={hook.get('enabled')}"
+        )
+    if hook.get("timeoutSec") != 5:
+        problems.append(f"ticket-claim gate timeout is {hook.get('timeoutSec')!r}, not 5")
+    if hook.get("matcher") is not None:
+        problems.append(f"ticket-claim gate matcher is {hook.get('matcher')!r}, not empty")
+    return problems
+
+
 def _account() -> str:
     """The OS account this check runs as (parity runs it AS the seat account)."""
     return pwd.getpwuid(os.geteuid()).pw_name
@@ -407,9 +506,9 @@ def _account() -> str:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--snippet", type=Path, default=None,
-                   help="codex config.toml.snippet to declare, skipping the seat-type lookup "
-                        "(default: by instance.yaml harness; codex seats read "
-                        "harness/codex/templates/config.toml.snippet)")
+                   help="alternate codex-primary config.toml.snippet declaration source; "
+                        "instance capability and the canonical ticket gate remain manifest-"
+                        "governed (default: harness/codex/templates/config.toml.snippet)")
     p.add_argument("--instance", type=Path, default=DEFAULT_INSTANCE,
                    help="instance.yaml to read the seat type from (default: this clone's)")
     p.add_argument("--timeout", type=float, default=30.0)
@@ -427,23 +526,27 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     home = Path.home()
     try:
-        if args.snippet is not None:
-            # An explicit snippet is declared as-is; unreadable is UNMEASURABLE.
-            expected = snippet_commands(args.snippet, home)
-        elif _HARNESS_DECLARES_SNIPPET[seat_harness(_account(), args.instance)]:
-            expected = snippet_commands(DEFAULT_SNIPPET, home)
+        account = _account()
+        contract = seat_contract(account, args.instance)
+        if _HARNESS_DECLARES_SNIPPET[contract.primary_harness]:
+            # --snippet can change the codex-primary declaration source, never the
+            # immutable seat capability or the canonical gate identity.
+            expected = snippet_commands(args.snippet or DEFAULT_SNIPPET, home)
         else:
-            # A Claude seat with a Codex fallback does not declare the primary-seat
-            # snippet wholesale; T-4990's lifecycle pair is added explicitly below.
+            # A Claude-primary seat never declares the primary Codex snippet wholesale.
             expected = set()
-        starts, stops = lifecycle_commands(home, _account())
+        expected = {command for command in expected if not _is_ticket_gate_family(command)}
+        gate = ticket_gate_command(home)
+        if contract.codex_surface:
+            expected.add(gate)
+        starts, stops = lifecycle_commands(home, account)
         expected |= starts | stops
         # Every seat with a codex runtime gets the shell-box hook (installer op
         # harness.codex-shell-box), Claude fallback seats included.
         expected = expected | shell_box_commands(home)
         # T-6445: the head seat's Codex runtime also wires root-env-guard + pin recall
         # (adapter ensure_head_parity_hooks); accepted by exact command, orchestrator only.
-        head_parity = head_parity_declared(home, _account())
+        head_parity = head_parity_declared(home, account)
         expected = expected | head_parity
         hooks = list_hooks(codex_bin=_codex_bin(), cwd=home, timeout=args.timeout)
     except Unavailable as exc:
@@ -466,6 +569,9 @@ def main(argv: list[str] | None = None) -> int:
         # out of --worker-guard-only so the HARD codex-hook-trusted axis cannot read false
         # in the window before the adapter has next wired the hooks.
         problems += evaluate_head_parity(hooks, head_parity)
+    if not (args.lifecycle_only or args.worker_guard_only or args.head_parity_only):
+        if contract.codex_surface:
+            problems += evaluate_ticket_gate(hooks, gate)
     if problems:
         print(json.dumps({"problems": problems}), file=sys.stderr)
     print("false" if problems else "true")

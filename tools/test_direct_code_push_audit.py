@@ -110,6 +110,15 @@ class CodePathTest(unittest.TestCase):
             with self.subTest(path=p):
                 self.assertTrue(dcpa.is_code_path(p))
 
+    def test_sop_is_code_except_the_two_groom_readmes(self) -> None:
+        for p in ("sop/x.md", "sop/standard/x.md", "sop/README.md",
+                  "sop/standard/README.md.bak", "sop/standard/sub/README.md"):
+            with self.subTest(path=p):
+                self.assertTrue(dcpa.is_code_path(p))
+        for p in ("sop/standard/README.md", "sop/remediation/README.md"):
+            with self.subTest(path=p):
+                self.assertFalse(dcpa.is_code_path(p))
+
     def test_non_code_paths(self) -> None:
         for p in ("tickets/active/T-1.md", "ledger/2026-W40/x.jsonl", "notes/x.md", "toolsx/a.py",
                   "pinned-rules/recovery.md", "README.md"):
@@ -631,7 +640,7 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertEqual(set(self.on), {"push"})
         self.assertEqual(self.on["push"]["branches"], ["main"])
         self.assertEqual(set(self.on["push"]["paths"]),
-                         {".github/**", ".githooks/**", "tools/**"})
+                         {".github/**", ".githooks/**", "tools/**", "sop/**"})
 
     def test_token_is_read_only_and_least_privilege(self) -> None:
         self.assertEqual(self.doc["permissions"], {"contents": "read", "pull-requests": "read"})
@@ -641,9 +650,11 @@ class WorkflowStructureTest(unittest.TestCase):
         watermark (T-2344 / T-4182 reasoning), so it must never be cancelled."""
         self.assertNotIn("concurrency", self.doc)
 
-    def test_self_hosted_hvnode_and_bounded(self) -> None:
+    def test_self_hosted_light_lane_and_bounded(self) -> None:
+        # T-7644: a seconds-long scan, so it runs on the light lane, not behind the tools suite
         self.assertIn("self-hosted", self.job["runs-on"])
-        self.assertIn("hvnode", self.job["runs-on"])
+        self.assertIn("light", self.job["runs-on"])
+        self.assertNotIn("hvnode", self.job["runs-on"])
         self.assertIsInstance(self.job["timeout-minutes"], int)
         self.assertLessEqual(self.job["timeout-minutes"], 15)
 

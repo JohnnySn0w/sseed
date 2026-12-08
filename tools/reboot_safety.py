@@ -63,6 +63,7 @@ REPOS = [
     ("mason", "agent_sub1", "/home/agent_sub1/pantheon-config"),
     ("artisan", "agent_sub2", "/home/agent_sub2/pantheon-config"),
     ("watchman", "codex-fallback", "/home/codex-fallback/pantheon-config"),
+    ("herald", "agent_herald", "/home/agent_herald/pantheon-config"),  # T-7517
 ]
 # `/home/codex/codex-config` is intentionally absent: T-4845 retired that
 # checkout. Keeping a nonexistent historical path here would make every reboot
@@ -81,6 +82,7 @@ CONTINUITY = [
     ("mason", "agent_sub1", "agent_sub1-main:0"),
     ("artisan", "agent_sub2", "agent_sub2-main:0"),
     ("watchman", "codex-fallback", "codex-fallback-main:0"),
+    ("herald", "agent_herald", "agent_herald-main:0"),  # T-7517
 ]
 
 _CAP_MARKERS = (

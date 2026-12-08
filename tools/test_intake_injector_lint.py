@@ -134,6 +134,11 @@ REGISTRY: dict[str, tuple[str, str]] = {
     "tools/runtime_controller.py": (
         "operator-direct",
         "lowest runtime transport primitive; typed callers own intake versus repair policy"),
+    "tools/seat_human_gates.py": (
+        "operator-direct",
+        "T-7654 operator human-gate handoff: drives only a SCRATCH tmux session it starts itself "
+        "(claude /login, codex device auth) and refuses when any Telegram plugin or live claude is "
+        "present; never a live seat pane"),
     "tools/s3star_audit_runner.py": (
         "not-a-seat", "isolated audit-session transport, never an HC seat pane"),
     "tools/self_restart.sh": (

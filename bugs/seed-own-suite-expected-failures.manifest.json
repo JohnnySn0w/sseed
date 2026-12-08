@@ -1,0 +1,1276 @@
+{
+  "source": "bugs/seed-own-suite-expected-failures.md",
+  "classes": [
+    {
+      "id": "role-vocab-self-collision",
+      "count": 15,
+      "targets": [
+        {
+          "module": "tools/test_ticket_lint.py",
+          "test_class": "TestReposFieldGate",
+          "count": 12
+        },
+        {
+          "module": "tools/test_ticket_normalization.py",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "id": "clear-set-content-dependent",
+      "count": 13,
+      "targets": [
+        {
+          "module": "tools/test_policy_outflow_sync.py",
+          "count": 2
+        },
+        {
+          "module": "tools/test_s3star_audit_runner.py",
+          "count": 9
+        },
+        {
+          "module": "tools/test_operator_stickers.py",
+          "test_class": "OperatorStickerAssets",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "neutralized-test-inputs",
+      "count": 6,
+      "targets": [
+        {
+          "module": "tools/test_ticket.py",
+          "test_class": "TestCloseNoodleAndAction",
+          "test": "test_close_action_review_still_says_operator_for_a_kino_close",
+          "count": 1
+        },
+        {
+          "module": "tools/test_ticket_grooming.py",
+          "test_class": "TestOperatorActionOnlyHelpers",
+          "test": "test_operator_action_items_filters_target",
+          "count": 1
+        },
+        {
+          "module": "tools/test_ticket_ratify_lift.py",
+          "test_class": "TestRatifyLiftStatusLine",
+          "test": "test_org065_exact_shape_fully_cleaned",
+          "count": 1
+        },
+        {
+          "module": "tools/test_ticket_refusal_exit_codes.py",
+          "test_class": "TestFileTimeInputValidation",
+          "test": "test_persona_target_variants_are_refused_in_any_case",
+          "count": 1
+        },
+        {
+          "module": "tools/test_ticket_refusal_exit_codes.py",
+          "test_class": "TestFileTimeInputValidation",
+          "test": "test_requester_case_and_whitespace_variants_are_stored_as_the_persona",
+          "count": 1
+        },
+        {
+          "module": "tools/test_ticket_refusal_exit_codes.py",
+          "test_class": "TestFileTimeInputValidation",
+          "test": "test_resolve_requester_normalizes_before_lookup",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "credential-locations-redacted",
+      "count": 1,
+      "targets": [
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_remove.py",
+          "test": "test_y_secrets_retained_by_path_only",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "host-account-coupled",
+      "count": 24,
+      "targets": [
+        {
+          "module": "tools/test_account_persona_map.py",
+          "test_class": "TestAgainstTheOperatingSystem",
+          "test": "test_every_mapped_account_is_a_real_unix_account",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_direct_systemctl_commands_use_target_account_env",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_embeds_supplied_expected_revision_in_remediation_and_all_gates",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_generated_python_entrypoints_are_classified_standalone_or_repo_module",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_rerun_gate_is_manual_retry_safe_and_blocks_later_steps_on_pending",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_shell_expansion_surfaces_are_audited_or_expansion_free",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_stops_codex_before_specialist_pane_restage",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_command_sheet_uses_ordered_steps_and_legacy_commands_are_non_authoritative",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_missing_target_source_currency_tool_fails_closed_until_remediation",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_ordered_steps_put_codex_acceptance_gates_before_reverse",
+          "count": 1
+        },
+        {
+          "module": "tools/test_codex_telegram_bridge.py",
+          "test_class": "BridgeCase",
+          "test": "test_restore_acceptance_gates_follow_claude_completion",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "AsEnvBashSafetyTest",
+          "test": "test_env_blob_is_eval_safe_in_a_real_subshell",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "AsEnvBashSafetyTest",
+          "test": "test_no_bare_uid_or_home_keys",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "CliUnreadableUnitFileTest",
+          "test": "test_unit_file_flag_skips_real_cross_account_read",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "CompanionUnitsEncodingTest",
+          "test": "test_multi_entry_round_trips_through_eval_and_shell_split",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ManifestPreconditionAssertionTest",
+          "test": "test_cut_over_target_clone_passes",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ManifestPreconditionAssertionTest",
+          "test": "test_stale_target_clone_error_names_every_gap",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ManifestPreconditionAssertionTest",
+          "test": "test_stale_target_clone_fails_hard",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ManifestPreconditionAssertionTest",
+          "test": "test_tmux_session_mismatch_between_bespoke_and_harness_runtime_fails",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ResolveBespokeIdentityTest",
+          "test": "test_never_calls_load_binding_or_touches_any_manifest",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ResolveBespokeIdentityTest",
+          "test": "test_recovery_bespoke_identity_matches_hardcoded_constants",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ResolveBespokeIdentityTest",
+          "test": "test_specialist_bespoke_identity_matches_live_verified_facts",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ResolvePersonaCorrectnessGateTest",
+          "test": "test_recovery_matches_t2590_hardcoded_constants",
+          "count": 1
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py",
+          "test_class": "ResolvePersonaCorrectnessGateTest",
+          "test": "test_specialist_matches_live_verified_facts",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "rewritten-content-sha-pin",
+      "count": 1,
+      "targets": [
+        {
+          "module": "tools/germinate/components/tests/test_t5844_rundir_units.py",
+          "test": "test_manifest_pins_owner_units_by_sha_and_enables_them",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "instance-capture-excluded",
+      "count": 1,
+      "targets": [
+        {
+          "module": "tools/germinate/engine/tests/test_preflight.py",
+          "test": "test_the_real_rules_capture_parses_fully_and_joins_wrapped_commands",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "boundary-excluded-dependency",
+      "unimportable": true,
+      "note": "imports a file the publication boundary excludes; the seed is a framework snapshot",
+      "count": 333,
+      "targets": [
+        {
+          "module": "tools/germinate/components/tests/test_action_broker_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_boot_rule.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_recovery.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_remove.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_repair.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_germination_engine_update.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_dependencies.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_fixture_manifest.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_install.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_install_coverage.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_preflight.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_record_bound.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_restore.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_root_memberships.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_run_state.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_supervisor.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_harness_manager_update.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_health1_provider.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_health_collector_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_identity_report.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_observation_refusal.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_seat_retire.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_seat_retire_guard.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_host_substrate_seat_unretire.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_kino_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_kino_repair.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_kino_update.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_mailbox_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_pantheon_config_component.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_pantheon_config_git.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_preflight_real_plans.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_t6011_codex_recovery_public.py"
+        },
+        {
+          "module": "tools/germinate/components/tests/test_watch_component.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_backend_selection.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_bootstrap_exemption.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_claim_holder_non_object.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_cli.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_cli_live.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_confinement.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_contract.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_cross_scope_deps.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_dag.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_dependency_freshness.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_engine_kinds.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_escalating_halt.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_executor.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_grants.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_halt_hook.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_handlers_digest.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_invariant_digest.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_invocation_context.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_kill_injection.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_newline_anchors.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_op_registry.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_operation.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_plan_bound.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_preop_failure.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_privilege_check.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_receipts.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_recovery_precheck.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_release_holder_race.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_remove_takeover.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_rollback_leftover.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_rollback_on_halt.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_seam.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_sim_backend.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_verify_invariants.py"
+        },
+        {
+          "module": "tools/germinate/engine/tests/test_verify_walkback.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_gate_acceptance_sandbox.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_host_port_observe.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_leftover_contract.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_owner_mode_create.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_owner_mode_directory_only.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_root_helper.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_seat_identity_observe.py"
+        },
+        {
+          "module": "tools/germinate/host_substrate/tests/test_t7834_newline_anchors.py"
+        },
+        {
+          "module": "tools/germinate/planner_sandbox/tests/test_admission_c1.py"
+        },
+        {
+          "module": "tools/germinate/planner_sandbox/tests/test_launcher_c5_system_transport.py"
+        },
+        {
+          "module": "tools/germinate/registry/tests/test_git_resolver.py"
+        },
+        {
+          "module": "tools/germinate/registry/tests/test_pin_merge.py"
+        },
+        {
+          "module": "tools/germinate/registry/tests/test_repos_revision_pin.py"
+        },
+        {
+          "module": "tools/germinate/registry/tests/test_validate_contracts.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_crash.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_darkness.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_handlers.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_observe.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_port.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_review.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_root.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_structure.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_decommission_support.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_hub_owner_backend.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_install_handlers.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_mailbox_handlers.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_mailbox_wake_handler.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_pantheon_config_handlers.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_seat_child.py"
+        },
+        {
+          "module": "tools/germinate/seat_backend/tests/test_seat_port.py"
+        },
+        {
+          "module": "tools/germinate/tests/test_kino_live.py"
+        },
+        {
+          "module": "tools/germinate/tests/test_kino_live_harness.py"
+        },
+        {
+          "module": "tools/germinate/tests/test_kino_live_real_path.py"
+        },
+        {
+          "module": "tools/germinate/tests/test_kino_operator.py"
+        },
+        {
+          "module": "tools/hooks/test_urgent_mail_inject.py"
+        },
+        {
+          "module": "tools/oom/test_pantheon_shell_box.py"
+        },
+        {
+          "module": "tools/test_ace_carry.py"
+        },
+        {
+          "module": "tools/test_acp_bridge.py"
+        },
+        {
+          "module": "tools/test_acp_bridge_cap.py"
+        },
+        {
+          "module": "tools/test_acp_bridge_fireforget.py"
+        },
+        {
+          "module": "tools/test_acp_bridge_queue_hint.py"
+        },
+        {
+          "module": "tools/test_acp_bridge_recycle.py"
+        },
+        {
+          "module": "tools/test_acp_bridge_seat_routing.py"
+        },
+        {
+          "module": "tools/test_activity_monitor_drift_check.py"
+        },
+        {
+          "module": "tools/test_approval_mcp_adapter_telegram_ingress.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_codex_hermetic_home.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_forced_cap_return.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_harness_codex_rc_ready.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_harness_codex_ready.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_harness_fallback_swap.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_harness_runtime.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_keep_going_kicker.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_mailbox_roundtrip.py"
+        },
+        {
+          "module": "tools/test_bringup_acceptance_runner.py"
+        },
+        {
+          "module": "tools/test_build_gate_argv.py"
+        },
+        {
+          "module": "tools/test_build_gate_bundle.py"
+        },
+        {
+          "module": "tools/test_build_gate_client.py"
+        },
+        {
+          "module": "tools/test_build_gate_env.py"
+        },
+        {
+          "module": "tools/test_build_gate_fetch.py"
+        },
+        {
+          "module": "tools/test_build_gate_jobs.py"
+        },
+        {
+          "module": "tools/test_build_gate_lanes.py"
+        },
+        {
+          "module": "tools/test_build_gate_presets.py"
+        },
+        {
+          "module": "tools/test_build_gate_runsec.py"
+        },
+        {
+          "module": "tools/test_build_gate_source.py"
+        },
+        {
+          "module": "tools/test_build_gate_support.py"
+        },
+        {
+          "module": "tools/test_build_harness_mirror_external.py"
+        },
+        {
+          "module": "tools/test_cap_mute_driver.py"
+        },
+        {
+          "module": "tools/test_channel_liveness_monitor.py"
+        },
+        {
+          "module": "tools/test_chronicle_export_backfill.py"
+        },
+        {
+          "module": "tools/test_chronicle_test_residue.py"
+        },
+        {
+          "module": "tools/test_chronicle_transcript_scrub.py"
+        },
+        {
+          "module": "tools/test_codex_acceptance_config_guard.py"
+        },
+        {
+          "module": "tools/test_codex_adapter_stand_in_route.py"
+        },
+        {
+          "module": "tools/test_codex_appserver_route.py"
+        },
+        {
+          "module": "tools/test_codex_comms_parity.py"
+        },
+        {
+          "module": "tools/test_codex_controller_appserver.py"
+        },
+        {
+          "module": "tools/test_codex_dialog_policy.py"
+        },
+        {
+          "module": "tools/test_codex_hook_trust_check.py"
+        },
+        {
+          "module": "tools/test_codex_modal_monitor.py"
+        },
+        {
+          "module": "tools/test_codex_schema_contract.py"
+        },
+        {
+          "module": "tools/test_codex_shell_box.py"
+        },
+        {
+          "module": "tools/test_codex_telegram_poller_handover.py"
+        },
+        {
+          "module": "tools/test_codex_thread_rotate.py"
+        },
+        {
+          "module": "tools/test_codex_worker_guard_rollout.py"
+        },
+        {
+          "module": "tools/test_consume_onboard.py"
+        },
+        {
+          "module": "tools/test_consumer_liveness_units.py"
+        },
+        {
+          "module": "tools/test_continuation_challenge.py"
+        },
+        {
+          "module": "tools/test_continuity_response_capture.py"
+        },
+        {
+          "module": "tools/test_continuity_switch_coordinator.py"
+        },
+        {
+          "module": "tools/test_controller_start_record_close.py"
+        },
+        {
+          "module": "tools/test_credential_proxy_acquisition_xpid.py"
+        },
+        {
+          "module": "tools/test_deepseek_egress_install.py"
+        },
+        {
+          "module": "tools/test_deepseek_egress_proxy.py"
+        },
+        {
+          "module": "tools/test_deepseek_runtime_install.py"
+        },
+        {
+          "module": "tools/test_deepseek_seat_monitor.py"
+        },
+        {
+          "module": "tools/test_deepseek_seat_watcher.py"
+        },
+        {
+          "module": "tools/test_fleet_usage_agg.py"
+        },
+        {
+          "module": "tools/test_fleet_usage_codex.py"
+        },
+        {
+          "module": "tools/test_fleet_usage_ledger.py"
+        },
+        {
+          "module": "tools/test_germinate_component_health_dbus_driver.py"
+        },
+        {
+          "module": "tools/test_germinate_runtime_effect_adapter.py"
+        },
+        {
+          "module": "tools/test_gh_ci_log.py"
+        },
+        {
+          "module": "tools/test_git_conformance_sweep.py"
+        },
+        {
+          "module": "tools/test_handoff_auto_read_hook.py"
+        },
+        {
+          "module": "tools/test_harness.py"
+        },
+        {
+          "module": "tools/test_harness_adapter.py"
+        },
+        {
+          "module": "tools/test_harness_adapter_hermes.py"
+        },
+        {
+          "module": "tools/test_harness_adapter_injection.py"
+        },
+        {
+          "module": "tools/test_harness_adapter_injection_claude.py"
+        },
+        {
+          "module": "tools/test_harness_adapter_injection_codex.py"
+        },
+        {
+          "module": "tools/test_harness_hermes_render.py"
+        },
+        {
+          "module": "tools/test_harness_integration_successor_ack.py"
+        },
+        {
+          "module": "tools/test_harness_launch_spec.py"
+        },
+        {
+          "module": "tools/test_harness_provider_quota_deepseek.py"
+        },
+        {
+          "module": "tools/test_harness_quota_delivery.py"
+        },
+        {
+          "module": "tools/test_harness_runner_callbacks.py"
+        },
+        {
+          "module": "tools/test_harness_runtime.py"
+        },
+        {
+          "module": "tools/test_head_runtime_parity.py"
+        },
+        {
+          "module": "tools/test_hook_allowlist_lint.py"
+        },
+        {
+          "module": "tools/test_host_broker_install_apply.py"
+        },
+        {
+          "module": "tools/test_host_broker_rehearsal.py"
+        },
+        {
+          "module": "tools/test_host_broker_rehearsal_live.py"
+        },
+        {
+          "module": "tools/test_host_control_approval_get_async.py"
+        },
+        {
+          "module": "tools/test_host_control_compensation.py"
+        },
+        {
+          "module": "tools/test_host_control_core.py"
+        },
+        {
+          "module": "tools/test_host_control_d6_intent.py"
+        },
+        {
+          "module": "tools/test_host_control_dbus.py"
+        },
+        {
+          "module": "tools/test_host_control_dbus_driver.py"
+        },
+        {
+          "module": "tools/test_host_control_driver.py"
+        },
+        {
+          "module": "tools/test_host_control_e29_matrix.py"
+        },
+        {
+          "module": "tools/test_host_control_envelope.py"
+        },
+        {
+          "module": "tools/test_host_control_execution_source.py"
+        },
+        {
+          "module": "tools/test_host_control_executor_activation.py"
+        },
+        {
+          "module": "tools/test_host_control_executor_engine.py"
+        },
+        {
+          "module": "tools/test_host_control_executor_mailbox.py"
+        },
+        {
+          "module": "tools/test_host_control_executor_quarantine.py"
+        },
+        {
+          "module": "tools/test_host_control_executor_service.py"
+        },
+        {
+          "module": "tools/test_host_control_hardening.py"
+        },
+        {
+          "module": "tools/test_host_control_health_dbus.py"
+        },
+        {
+          "module": "tools/test_host_control_health_dbus_driver.py"
+        },
+        {
+          "module": "tools/test_host_control_import_closure.py"
+        },
+        {
+          "module": "tools/test_host_control_launch_routing.py"
+        },
+        {
+          "module": "tools/test_host_control_operations.py"
+        },
+        {
+          "module": "tools/test_host_control_org052_privileged_gates.py"
+        },
+        {
+          "module": "tools/test_host_control_partition.py"
+        },
+        {
+          "module": "tools/test_host_control_ratelimit.py"
+        },
+        {
+          "module": "tools/test_host_control_reconciler.py"
+        },
+        {
+          "module": "tools/test_host_control_registered_plan.py"
+        },
+        {
+          "module": "tools/test_host_control_rollback.py"
+        },
+        {
+          "module": "tools/test_host_control_runtime_table.py"
+        },
+        {
+          "module": "tools/test_host_control_telegram_ingress_async.py"
+        },
+        {
+          "module": "tools/test_host_control_telegram_ingress_dbus.py"
+        },
+        {
+          "module": "tools/test_host_plan_producer.py"
+        },
+        {
+          "module": "tools/test_keep_going.py"
+        },
+        {
+          "module": "tools/test_mailbox_onboard.py"
+        },
+        {
+          "module": "tools/test_memory_lifecycle_ops.py"
+        },
+        {
+          "module": "tools/test_memory_store_repair.py"
+        },
+        {
+          "module": "tools/test_memory_tier_episodic.py"
+        },
+        {
+          "module": "tools/test_memory_tier_episodic_semantic.py"
+        },
+        {
+          "module": "tools/test_memory_tier_semantic.py"
+        },
+        {
+          "module": "tools/test_org060_device_presence_simulator.py"
+        },
+        {
+          "module": "tools/test_org060_presence_contract.py"
+        },
+        {
+          "module": "tools/test_org060_sensory_actuation_contract.py"
+        },
+        {
+          "module": "tools/test_org076_telegram_inbound.py"
+        },
+        {
+          "module": "tools/test_persona_bringup_consume_e2e.py"
+        },
+        {
+          "module": "tools/test_persona_bringup_quota_detector.py"
+        },
+        {
+          "module": "tools/test_persona_bringup_wake_lock.py"
+        },
+        {
+          "module": "tools/test_persona_cutover_resolve.py"
+        },
+        {
+          "module": "tools/test_persona_installer_apply_cli.py"
+        },
+        {
+          "module": "tools/test_persona_installer_apply_only.py"
+        },
+        {
+          "module": "tools/test_persona_installer_chronicle_export.py"
+        },
+        {
+          "module": "tools/test_persona_installer_codex_shell_box.py"
+        },
+        {
+          "module": "tools/test_persona_installer_converge.py"
+        },
+        {
+          "module": "tools/test_persona_installer_credential_gate.py"
+        },
+        {
+          "module": "tools/test_persona_installer_fleet_completeness.py"
+        },
+        {
+          "module": "tools/test_persona_installer_legacy_units.py"
+        },
+        {
+          "module": "tools/test_persona_installer_live_attest.py"
+        },
+        {
+          "module": "tools/test_persona_installer_live_periodics.py"
+        },
+        {
+          "module": "tools/test_persona_installer_newline_anchors.py"
+        },
+        {
+          "module": "tools/test_persona_installer_pane_signal.py"
+        },
+        {
+          "module": "tools/test_persona_installer_periodics.py"
+        },
+        {
+          "module": "tools/test_persona_installer_phase_q.py"
+        },
+        {
+          "module": "tools/test_persona_installer_proxy_refs.py"
+        },
+        {
+          "module": "tools/test_persona_installer_quarantine_predicate.py"
+        },
+        {
+          "module": "tools/test_persona_installer_services.py"
+        },
+        {
+          "module": "tools/test_persona_installer_shell_box.py"
+        },
+        {
+          "module": "tools/test_persona_installer_systemctl_port.py"
+        },
+        {
+          "module": "tools/test_persona_installer_verify_seat.py"
+        },
+        {
+          "module": "tools/test_persona_installer_workflow_fidelity.py"
+        },
+        {
+          "module": "tools/test_pmb1_cli.py"
+        },
+        {
+          "module": "tools/test_pmb1_cli_v2.py"
+        },
+        {
+          "module": "tools/test_pmb1_controls.py"
+        },
+        {
+          "module": "tools/test_pmb1_episodic.py"
+        },
+        {
+          "module": "tools/test_pmb1_fixtures.py"
+        },
+        {
+          "module": "tools/test_pmb1_fixtures_v2.py"
+        },
+        {
+          "module": "tools/test_pmb1_gate.py"
+        },
+        {
+          "module": "tools/test_pmb1_gate_v2.py"
+        },
+        {
+          "module": "tools/test_pmb1_governed.py"
+        },
+        {
+          "module": "tools/test_pmb1_realrun.py"
+        },
+        {
+          "module": "tools/test_pmb1_semantic.py"
+        },
+        {
+          "module": "tools/test_pmb1_semleg.py"
+        },
+        {
+          "module": "tools/test_pmb1_trackb.py"
+        },
+        {
+          "module": "tools/test_pmb1_v2_discrimination.py"
+        },
+        {
+          "module": "tools/test_pmb1_v3.py"
+        },
+        {
+          "module": "tools/test_pmb1_v4.py"
+        },
+        {
+          "module": "tools/test_proactive_swap_init_detach.py"
+        },
+        {
+          "module": "tools/test_promote_lessons.py"
+        },
+        {
+          "module": "tools/test_promote_lessons_cron.py"
+        },
+        {
+          "module": "tools/test_quant_calls_job.py"
+        },
+        {
+          "module": "tools/test_quant_weekly_digest.py"
+        },
+        {
+          "module": "tools/test_recovery_continuity_switch.py"
+        },
+        {
+          "module": "tools/test_repair_lease_wiring.py"
+        },
+        {
+          "module": "tools/test_role_boundary_enforcement.py"
+        },
+        {
+          "module": "tools/test_root_copy_drift_check.py"
+        },
+        {
+          "module": "tools/test_runtime_controller_operator_restart.py"
+        },
+        {
+          "module": "tools/test_runtime_controller_session_chronicle.py"
+        },
+        {
+          "module": "tools/test_runtime_credential_gate.py"
+        },
+        {
+          "module": "tools/test_scheduler_reconcile.py"
+        },
+        {
+          "module": "tools/test_seat_sleep.py"
+        },
+        {
+          "module": "tools/test_seat_sleep_drain.py"
+        },
+        {
+          "module": "tools/test_seat_sleep_verb.py"
+        },
+        {
+          "module": "tools/test_seat_state_halted.py"
+        },
+        {
+          "module": "tools/test_seat_state_lock_isolation.py"
+        },
+        {
+          "module": "tools/test_soak_leg.py"
+        },
+        {
+          "module": "tools/test_subscription_usability.py"
+        },
+        {
+          "module": "tools/test_subscription_usability_wiring.py"
+        },
+        {
+          "module": "tools/test_t2381_live_acceptance.py"
+        },
+        {
+          "module": "tools/test_t2382_live_acceptance.py"
+        },
+        {
+          "module": "tools/test_t2598_live_codex_login_check.py"
+        },
+        {
+          "module": "tools/test_t2611_recovery_persona_apply.py"
+        },
+        {
+          "module": "tools/test_t4531_openrouter_profile.py"
+        },
+        {
+          "module": "tools/test_t4789_cfm_controller_managed_restart.py"
+        },
+        {
+          "module": "tools/test_t4804_codex_cap_failover.py"
+        },
+        {
+          "module": "tools/test_t5011_hermes_generalization.py"
+        },
+        {
+          "module": "tools/test_t5011_render_targets.py"
+        },
+        {
+          "module": "tools/test_t5011_start_runtime_characterization.py"
+        },
+        {
+          "module": "tools/test_t5021_runtime_hold_both_planes.py"
+        },
+        {
+          "module": "tools/test_t5028_holds_fail_closed.py"
+        },
+        {
+          "module": "tools/test_t5028_mr2.py"
+        },
+        {
+          "module": "tools/test_t5028_mr3.py"
+        },
+        {
+          "module": "tools/test_t5028_mr3b.py"
+        },
+        {
+          "module": "tools/test_t5123.py"
+        },
+        {
+          "module": "tools/test_t5282_consume_seat_maintenance.py"
+        },
+        {
+          "module": "tools/test_t5282_receiver_proof_claude_only.py"
+        },
+        {
+          "module": "tools/test_t5451_flip_policy.py"
+        },
+        {
+          "module": "tools/test_t5456_planned_swap_receiver_gate.py"
+        },
+        {
+          "module": "tools/test_t5457_manifest_resolves_in_checkout.py"
+        },
+        {
+          "module": "tools/test_t5475_maintenance_bypass.py"
+        },
+        {
+          "module": "tools/test_t5476_installer_fire_rollback.py"
+        },
+        {
+          "module": "tools/test_t5791_auth_loss.py"
+        },
+        {
+          "module": "tools/test_t6016_receiver_probe_no_wait.py"
+        },
+        {
+          "module": "tools/test_t6118_real_state_guard.py"
+        },
+        {
+          "module": "tools/test_t6118_sessionfinish_contract.py"
+        },
+        {
+          "module": "tools/test_t6494_barrier_live_guard.py"
+        },
+        {
+          "module": "tools/test_t6494_handoff_wait.py"
+        },
+        {
+          "module": "tools/test_t6520_codex_only_persona.py"
+        },
+        {
+          "module": "tools/test_t6532_codex_only_poller.py"
+        },
+        {
+          "module": "tools/test_tui_wedge_runtime_swap.py"
+        },
+        {
+          "module": "tools/test_tui_wedge_sampler.py"
+        },
+        {
+          "module": "tools/test_user_systemd_parity.py"
+        },
+        {
+          "module": "tools/test_welltrod_alltime.py"
+        },
+        {
+          "module": "tools/test_welltrod_stats.py"
+        }
+      ]
+    }
+  ],
+  "excluded": {
+    "id": "claude-config-coupling",
+    "tracked_as": "T-1294",
+    "note": "real coupling to fix, not to skip"
+  }
+}

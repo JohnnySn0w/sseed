@@ -278,5 +278,26 @@ class TestExactTargetArgv(unittest.TestCase):
         self.assertIn("send-keys -t =agent-specialist:0 Escape", argv[-1])
 
 
+class TestHeraldSeatT7635(unittest.TestCase):
+    """T-7635: Herald (persona herald, account agent_herald) is a Claude seat; the reaper covers it.
+    The codex-harness seats (codex, watchman) stay out: the modal classifier reads Claude chrome."""
+
+    def test_herald_is_a_reap_target(self) -> None:
+        self.assertIn("herald", r.FLEET_PERSONAS)
+        self.assertNotIn("herald", r.SELF_EXCLUDED)
+
+    def test_codex_harness_seats_stay_out(self) -> None:
+        for p in ("codex", "watchman"):
+            self.assertNotIn(p, r.FLEET_PERSONAS)
+
+    def test_herald_binding_gives_the_reaper_an_account_and_pane(self) -> None:
+        b = r.instance_binding("herald")
+        self.assertEqual((b.get("account"), b.get("restart_pane")), ("agent_herald", "agent_herald-main:0"))
+
+    def test_herald_modal_state_path_is_the_detector_path(self) -> None:
+        self.assertEqual(r._cap_state_path("herald", "agent_herald"),
+                         "/home/agent_herald/.local/state/pantheon/personas/herald/mid-session-cap.json")
+
+
 if __name__ == "__main__":
     unittest.main()

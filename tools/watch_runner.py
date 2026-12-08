@@ -66,6 +66,7 @@ from tools._git_utils import (  # noqa: E402  — after sys.path bootstrap.
 )
 from tools import agent_role_map  # noqa: E402  — T-4737 ledger identity
 from tools._audit import append_ledger_entries, build_ledger_entry  # noqa: E402
+from tools.ticket import WATCH_DISPATCH_LABEL  # noqa: E402  — T-7182 single label constant
 from tools._md_table import _md_row  # noqa: E402  — leaf module, re-only (T-1936)
 from tools.ledger_shard import check_new_entry, current_write_target  # noqa: E402
 
@@ -108,6 +109,13 @@ VALID_CADENCES = {"daily", "weekly", "monthly", "quarterly", "paused"}
 RUNNER_LOG = Path.home() / ".local" / "log" / "pantheon" / "watch_runner.log"
 TICKET_BIN = REPO_ROOT / "tools" / "ticket.py"
 _MAX_ACTUATION_RETRIES = 3
+# T-7188: a held git_mutation_lock surfaces in ticket.py's stderr under any of
+# this contention text (_git_utils.git_mutation_lock "could not acquire"). Bare
+# "git_mutation_lock" is NOT used: it also matches the T-2140 REPLACED/DELETED
+# warning lines, which must stay loud. Backoff is
+# the extra waits (5s, 15s) after ticket.py's own 30s lock wait.
+_LOCK_CONTENTION_MARKERS = ("GitMutationLockTimeout: git_mutation_lock: could not acquire",)
+_LOCK_RETRY_BACKOFF_S = (5, 15)
 
 # Topic policy: maps topic-slug → routing policy for B11 actuation.
 # Schema: {"target": "role:<R>" (a role pool; persona targets are refused, ORG-088 amendment 2026-10-19),
@@ -1845,15 +1853,26 @@ def _invoke_ticket_file(
     env: dict,
     *,
     log_error: Callable[[str, str], None] | None = None,
+    soft_on_lock_contention: bool = False,
 ) -> tuple[str, str | None, str]:
     """Shared invocation + transient-retry kernel for ticket.py file calls.
+
+    `soft_on_lock_contention` (T-7188, opt-in, default False = unchanged for
+    every other caller): when the failure is a held git mutation lock
+    (`_LOCK_CONTENTION_MARKERS` in the FULL stderr), retry up to
+    len(_LOCK_RETRY_BACKOFF_S) more times with that backoff, then return
+    ``("lock_held", None, detail)`` instead of ``"errored"`` so a timer-driven
+    caller can exit 0 and let its next fire retry. Not logged as an error.
+    With the flag on, lock retries consume attempts, so fewer git-push retries
+    remain afterwards; a push failure still fails loud ("errored").
 
     Retries only on transient git-push failures (origin contention). Other
     failures (HERMES guard, scope guard, pull conflict) bail immediately —
     they are structural, not transient.
 
     Returns ``(outcome, ticket_id, detail)`` where:
-    - outcome ∈ {"filed", "errored"}
+    - outcome ∈ {"filed", "errored"}; also "lock_held" ONLY when the
+      `soft_on_lock_contention` flag is True
     - ticket_id is the T-NNNN string extracted from stdout, or None
     - detail carries a ``retries=N`` token plus any stderr snippet
 
@@ -1870,7 +1889,12 @@ def _invoke_ticket_file(
     last_stderr = ""
     last_stdout = ""
     retries = 0
-    for attempt in range(_MAX_ACTUATION_RETRIES):
+    lock_retries = 0
+    attempt = -1
+    while True:
+        attempt += 1
+        if attempt >= _MAX_ACTUATION_RETRIES + len(_LOCK_RETRY_BACKOFF_S):
+            break
         result = subprocess.run(
             argv,
             capture_output=True,
@@ -1885,6 +1909,13 @@ def _invoke_ticket_file(
             tid = m.group(1) if m else None
             return "filed", tid, f"retries={retries}"
         # Non-zero — decide whether to retry.
+        if soft_on_lock_contention and any(m in last_stderr for m in _LOCK_CONTENTION_MARKERS):
+            if lock_retries < len(_LOCK_RETRY_BACKOFF_S):
+                time.sleep(_LOCK_RETRY_BACKOFF_S[lock_retries])
+                lock_retries += 1
+                retries += 1
+                continue
+            return "lock_held", None, f"retries={retries}; lock held: {last_stderr.strip()[-200:]}"
         if "git push" in last_stderr and attempt < _MAX_ACTUATION_RETRIES - 1:
             retries += 1
             time.sleep(2 ** (attempt + 1))
@@ -2242,6 +2273,7 @@ def file_followup(
             "--parent-ticket", parent_id,
             "--serves", _PARENT_FOLLOWUP_SERVES,
             "--appetite", "2",
+            "--appetite-source", "default",  # T-7705: fixed constant, not scored
         ]
     else:
         # T-3328: no established parent — still connect via the goal/arc-
@@ -3049,7 +3081,9 @@ def file_watch_ticket(
         "--requester", "specialist",
         "--target", "role:research_orchestrator",
         "--title", title,
-        "--labels", "watch,watch-dispatch,ORG-025",
+        # T-7182: the dispatch label is ticket.WATCH_DISPATCH_LABEL (WIP-cap exempt,
+        # dispatch-mutex bypass); one constant, never a second literal.
+        "--labels", f"watch,{WATCH_DISPATCH_LABEL},ORG-025",
         "--project-id", "null",
         "--nearest-intent-ref", "maintenance:watch-loop",
         "--ask", ask,

@@ -189,6 +189,8 @@ EXPECTED_ADDED = frozenset(
         "tools/germinate/seat_backend/backend.py",
         "tools/germinate/seat_backend/install_handlers.py",
         "tools/germinate/seat_backend/ports.py",
+        # T-6808: backend.py imports the shared gate-tree verifier (ORG-080 C1)
+        "tools/germinate/seat_backend/shared_gates.py",
     }
 )
 ROOT_SIDE = (

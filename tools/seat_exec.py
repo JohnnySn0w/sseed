@@ -4,7 +4,8 @@
 THE CLASS this centralises (bugs/sudo-u-to-runners-own-account-fails-per-seat-cross-
 account-tool-false-null.md; T-4032/T-4066): a fleet tool that prepends `sudo -n -u
 <seat_account>` uniformly for EVERY seat FAILS on the one seat whose account == the
-only, so `sudo -n -u <self>` is rejected, emits nothing on stdout, and exits non-zero,
+account the tool runs under — sudo to its own account is not granted, so
+`sudo -n -u <self>` is rejected, emits nothing on stdout, and exits non-zero,
 byte-identical to a probe that legitimately found nothing. A tool keying off stdout then
 fabricates a negative for its OWN seat. It has bitten four unrelated tools.
 

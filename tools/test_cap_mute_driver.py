@@ -152,6 +152,7 @@ class TestCapMuteDriver(unittest.TestCase):
             # Consultant is the alias of the canonical `codex` persona; mute readers
             # and the published mid-session-cap record both use `codex`.
             "codex": "codex", "watchman": "codex-fallback",
+            "herald": "agent_herald",  # T-7520
         }
         observed = []
 
@@ -484,6 +485,17 @@ class RegistryUnreadableTests(unittest.TestCase):
             self.assertEqual(reg.read_text(), torn, "the driver rewrote a registry it could not read")
             self.assertEqual(res, {"orchestrator": "error:registry-unreadable",
                                    "recovery": "error:registry-unreadable"})
+
+
+class TestHeraldSeat(unittest.TestCase):
+    """T-7520: Herald (persona herald, account agent_herald) is a Claude seat the cap-mute driver covers."""
+
+    def test_herald_in_fleet_personas_and_is_not_codex(self) -> None:
+        self.assertIn("herald", cmd.FLEET_PERSONAS)
+        self.assertNotIn("herald", cmd.CODEX_PERSONAS)
+
+    def test_herald_binds_to_the_bridge_account(self) -> None:
+        self.assertEqual(cmd.instance_binding("herald").get("account"), "agent_herald")
 
 
 if __name__ == "__main__":

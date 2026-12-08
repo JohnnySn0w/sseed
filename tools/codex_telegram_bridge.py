@@ -88,21 +88,21 @@ CODEX_TELEGRAM_SOURCE_PATHS = (
     "run_server.py",
 )
 CODEX_TELEGRAM_SOURCE_SHA256 = {
-    "codex_telegram/__init__.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/active_step.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/allowlist.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/appserver_route.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/codex_hooks.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/config.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/dm_batch.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/keepgoing.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/persona_orientation.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/poller.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/server.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/standing_instructions.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "codex_telegram/submit_verify.py": "477b4a44261cdeeca6a79f035e4689019c411901cbd74cad7c44647ff0220edc",
-    "run_poller.py": "0000000000000000000000000000000000000000000000000000000000000000",
-    "run_server.py": "0000000000000000000000000000000000000000000000000000000000000000",
+    "codex_telegram/__init__.py": "1471d4fbf3b6e95c5a796d8ec67afaecb4c99a3077836961b2b77c659573eb13",
+    "codex_telegram/active_step.py": "e27c2c2dc4e72b9d9a825aa6de6580a684aecfe29f0e26afc8c2a49f66730304",
+    "codex_telegram/allowlist.py": "ca802c955f258b781f1d23fbc73183e3c70077c1b231338e99182af1be6a472f",
+    "codex_telegram/appserver_route.py": "a5a227bba8b11875ef1f17ed98920e1741c5bd8af6dc3a5c978143f12f3ac459",
+    "codex_telegram/codex_hooks.py": "0cf372040124ffd816d12105d203f1ae5d80e738c1610608c8c2c0e552464abf",
+    "codex_telegram/config.py": "4a2110817b4a729deaad51c3ba829c9da125259a7dbf101033ea026ebf3e507a",
+    "codex_telegram/dm_batch.py": "0ecc2a9ea829c2b6fb4315b0c20e760c19a18794896395121f61c7a0190f2acd",
+    "codex_telegram/keepgoing.py": "2b02741572bb08f1b620f90822d9ca0dd0318263300a551e506128012235092e",
+    "codex_telegram/persona_orientation.py": "c0552ba19e7bfc30ef1e2ba2d4adfbf2aed2940969a076c6c8993367a3d9a811",
+    "codex_telegram/poller.py": "5e0bb8fb5df3998e3b2af2ae83174f266668793b93d499e3f25c730c2637179b",
+    "codex_telegram/server.py": "7218ee62438977d0277359ad1273e478e0d7f4016c4b2dfb3f0ad247c9e8e099",
+    "codex_telegram/standing_instructions.py": "885f566c065db6c733cbce850cfd65322d9800e22a8e09ce74849b17ea83b118",
+    "codex_telegram/submit_verify.py": "460de98563adf5e62a07744ab5e176bccdfce16a33e3fdf0b622f1464cbeedd6",
+    "run_poller.py": "4802329fad20ee1a30ecfd729803244ac858365b4ba6dce898e8dd64c0fd12ef",
+    "run_server.py": "2c21a2d2a4df17e2704bddbc2eefa1ac453216d30be657c961be362f8affea74",
 }
 #: T-4770 (T-4750 C4b-1): the archive is built from the pantheon-config clone,
 #: which holds codex-config's full history (T-4755 import). T-4790 (C4b-3) then
@@ -1935,7 +1935,14 @@ class LocalReceiverBackend:
 
 
 def render_unit(binding: CodexTelegramBinding) -> str:
-    service_environment = [] if binding.codex_only else [f"Environment=CODEX_TG_PANE={binding.effective_pane}"]
+    # The codex-only handover executes directly from the manifest-pinned release.
+    # Keep that tree immutable across start/rollback/retry; Python's default
+    # __pycache__ writes otherwise make the next exact-path preflight refuse.
+    service_environment = (
+        ["Environment=PYTHONDONTWRITEBYTECODE=1"]
+        if binding.codex_only
+        else [f"Environment=CODEX_TG_PANE={binding.effective_pane}"]
+    )
     return "\n".join(
         [
             "# Managed by pantheon persona installer",
@@ -2053,6 +2060,30 @@ class ReadinessCheck:
     detail: str
 
 
+def release_current_pin_readiness(
+    current: Path,
+    *,
+    target: str | os.PathLike[str] | None,
+    pinned_revision: str,
+    unreadable_reason: str = "",
+) -> ReadinessCheck:
+    """Shared receiver-current versus manifest-pin comparison.
+
+    ``target`` is the literal readlink payload.  Keeping this comparison pure lets the
+    local verify-seat path and Recovery's cross-account drift sweep use the same definition
+    without either caller acquiring the other's filesystem privileges.
+    """
+    if target is None:
+        detail = unreadable_reason or f"{current} is not a symlink"
+        return ReadinessCheck("release-current-pinned", False, detail)
+    link_target = Path(target)
+    return ReadinessCheck(
+        "release-current-pinned",
+        link_target.name == pinned_revision,
+        f"current -> {link_target}; pinned {pinned_revision}",
+    )
+
+
 def receiver_readiness(
     binding: CodexTelegramBinding,
     *,
@@ -2076,13 +2107,10 @@ def receiver_readiness(
     checks = [ReadinessCheck("poller-unit-installed", bool(banner), str(unit))]
 
     current = binding.current_release
-    if current.is_symlink():
-        target = Path(os.readlink(current))
-        checks.append(ReadinessCheck(
-            "release-current-pinned", target.name == binding.source.revision,
-            f"current -> {target}; pinned {binding.source.revision}"))
-    else:
-        checks.append(ReadinessCheck("release-current-pinned", False, f"{current} is not a symlink"))
+    target = os.readlink(current) if current.is_symlink() else None
+    checks.append(release_current_pin_readiness(
+        current, target=target, pinned_revision=binding.source.revision,
+    ))
 
     config = codex_config or (binding.account_home / ".codex" / "config.toml")
     try:

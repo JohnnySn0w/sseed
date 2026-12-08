@@ -224,6 +224,16 @@ AGENT_PANE = {
         "queue_aware_backoff": True,
         "ticket_targets": frozenset({"watchman", "role:system_orchestrator"}),
     },
+    # T-7517: Herald, the Bridge, a claude seat (artisan's shape). Persona key
+    # `herald`; account/pane/role stay `agent_herald`.
+    "herald": {
+        "pane_target": "agent_herald-main:0", "unix_user": "agent_herald",
+        "pantheon_config_path": "/home/agent_herald/pantheon-config",
+        "ledger_agent_id": "herald",
+        "projects_dir": agent_role_map.live_session_projects_dir("agent_herald"),
+        "queue_aware_backoff": True,
+        "ticket_targets": frozenset({"herald"}),
+    },
 }
 
 # Registry personas deliberately NOT nudged by this module, with reasons (T-2370).
@@ -757,6 +767,113 @@ def _track_composer_starvation(agent: str, why: str, now_ts: int) -> None:
     write_state(sp, {"since": since, "alerted": alerted, "logged": logged, "last_seen": now_ts})
 
 
+#: T-7868: a log-IDLE claude seat whose composer holds a draft. Per episode: OUR own nudge
+#: (a swallowed Enter) is re-submitted ONCE through submit_verify (never re-pasted); a draft
+#: that is NOT ours never gets an Enter and is escalated ONCE after this much idle time.
+DRAFT_ESCALATE_BOUND_S = 1800
+
+
+def _pane_in_mode(pane_target: str) -> str | None:
+    """tmux #{pane_in_mode} ("0" = normal); None when unknown (same-account tmux)."""
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", _exact_pane(pane_target), "#{pane_in_mode}"],
+            capture_output=True, text=True, timeout=10, check=False)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def resubmit_draft(pane_target: str, prompt: str, *, harness: str = "claude-code",
+                   capture=None, in_mode=None, enter=None) -> bool:
+    """Enter-only recovery for our own nudge already sitting in the composer, via
+    submit_verify.submit_verify (its render gate sees the text already pending, so it
+    sends NO text; then Enter, verify, bounded retries). Same-account tmux, like inject().
+
+    Every Enter (the first and each retry) is guarded like send_keys_submit.sh / T-5408:
+    a fresh capture must show no dialog (enter_refusal, paste_refusal), no running turn
+    (busy_reason), our prompt still alone in the composer, and tmux #{pane_in_mode} must
+    be "0" (an unknown mode refuses). Any refusal sends no Enter."""
+    try:
+        sv = _hi._sibling("submit_verify")
+        cap = capture or sv.tmux_capture
+        mode = in_mode or _pane_in_mode
+        raw_enter = enter or sv.tmux_send_enter
+
+        def guarded_enter(pane: str) -> bool:
+            seen = cap(pane)
+            if (not seen or not seen.strip() or sv.enter_refusal(seen) or sv.paste_refusal(seen)
+                    or sv.busy_reason(seen) or mode(pane) != "0"
+                    or not sv.composer_ends_with_prompt(seen, prompt, sv.get_profile(harness))):
+                print("[keep_going] draft resubmit: Enter refused by the pre-Enter guard (T-7868)",
+                      file=sys.stderr)
+                return False
+            return raw_enter(pane)
+
+        res = sv.submit_verify(
+            sv.get_profile(harness), pane_target, prompt,
+            send_text=lambda *_: False,  # never re-paste: a no-text path or fail closed
+            send_enter=guarded_enter, capture=cap)
+        return bool(res.ok)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[keep_going] draft resubmit error: {exc!r}", file=sys.stderr)
+        return False
+
+
+def _draft_recovery_clear(agent: str) -> None:
+    sp = _state_path(agent).with_name(f"keep_going_{agent}.draft_recovery.json")
+    if read_state(sp):
+        write_state(sp, {})
+
+
+def _draft_recovery(agent: str, pane: str, prompt: str, harness: str, pane_target: str,
+                    now_ts: int, do_resubmit) -> str | None:
+    """T-7868: bounded recovery for a claude seat the log says IDLE but whose composer holds
+    a draft. Returns a log fragment when this tick was handled here, None when the pane is
+    not that shape (the caller keeps its normal skip). State, one record per episode:
+    since / last_seen / resubmitted / alerted. Bound + one escalation on transition, per the
+    cadence-remediation SOP."""
+    sp = _state_path(agent).with_name(f"keep_going_{agent}.draft_recovery.json")
+    if harness not in ("claude-code", "claude") or not _hi.claude_composer_draft(pane):
+        if read_state(sp):
+            write_state(sp, {})  # composer cleared / seat busy: the episode is over
+        return None
+    state = read_state(sp)
+    since, last = state.get("since"), state.get("last_seen")
+    if not isinstance(since, (int, float)) or (
+            isinstance(last, (int, float)) and now_ts - last > EPISODE_GAP_RESET_S):
+        since, state = now_ts, {}
+    resubmitted, alerted = bool(state.get("resubmitted")), bool(state.get("alerted"))
+    ours = _hi.claude_draft_is_ours(pane, prompt)
+    msg = None
+    if ours and not resubmitted:
+        # Claimed AND persisted BEFORE the Enter (submit_verify can take ~15 s): a kill
+        # mid-resubmit, a crash or a failure never yields a second Enter. If the claim
+        # cannot be read back, send nothing.
+        resubmitted = True
+        write_state(sp, {"since": since, "last_seen": now_ts, "resubmitted": True,
+                         "alerted": alerted})
+        if read_state(sp).get("resubmitted") is not True:
+            return "could not persist the re-submit claim - no Enter (T-7868)"
+        ok = do_resubmit(pane_target, prompt, harness=harness)
+        msg = (f"composer held OUR nudge unsubmitted - re-submitted once (T-7868): "
+               f"{'confirmed' if ok else 'UNCONFIRMED, no further Enter this episode'}")
+    elif ours:
+        msg = "composer still holds our nudge after the one re-submit - no further Enter (T-7868)"
+    else:
+        msg = "composer holds a draft that is not our nudge - never Enter (T-7868)"
+    if not alerted and now_ts - since >= DRAFT_ESCALATE_BOUND_S:
+        alerted = _send_episode_alert(
+            agent, f"keep_going: {agent} composer draft stuck {int(now_ts - since)}s",
+            f"T-7868 draft episode on {agent}: the session log says IDLE but the composer has "
+            f"held text for {int(now_ts - since)}s, so no anti-idle nudge can pass the pane gate. "
+            f"{'It is our own nudge; one verified re-submit was already spent.' if ours else 'It is NOT our nudge (a human or another sender); no Enter was pressed.'} "
+            f"Look at the pane. One mail per episode; re-arms when the composer clears.")
+    write_state(sp, {"since": since, "last_seen": now_ts, "resubmitted": resubmitted,
+                     "alerted": alerted})
+    return msg
+
+
 def _send_episode_alert(agent: str, subject: str, body: str) -> bool:
     """T-6549: mail one internal episode ERROR to Recovery (Recovery's own seat goes to orchestrator,
     the T-4399 self carve-out) through the same internal mailbox seam as the usage-trip
@@ -790,9 +907,8 @@ def has_queued_work(cfg: dict) -> bool:
         oneshot that runs every 15 min on five accounts should not pay a yaml import.
       - Reads `tickets/inbox` + `tickets/active`. This is not a new predicate: it is
         activity_monitor's ratified P1.a predicate with the persona substituted. Its
-        P1A_POKE_PROMPT says verbatim "Check tickets/inbox/ + tickets/active/ for
-        target=orchestrator and pull the next completable item" — same two dirs,
-        same target-field match. That provenance is the point: the seat floor mirrors
+        P1.a poke (activity_monitor.p1a_poke_prompt, per recipient since T-7479) names
+        the seat's queue dirs and its own targets — same dirs, same target-field match. That provenance is the point: the seat floor mirrors
         the ORG-011-ratified net rather than inventing a parallel notion of "has work".
         `active` is included precisely because the T-1926 failure is a seat PARKED
         mid-arc — a claimed-but-unfinished ticket is the signal, not just unstarted ones.
@@ -1144,7 +1260,8 @@ def run(agent: str, *, prompt: str = DEFAULT_PROMPT,
         adaptive: bool | None = None,
         do_seat_hold=None,
         do_idle_reading=None,
-        do_transition=None) -> int:
+        do_transition=None,
+        do_resubmit=None) -> int:
     cfg = AGENT_PANE.get(agent)
     if cfg is None:
         print(f"[keep_going] unknown agent {agent!r} (known: {list(AGENT_PANE)})", file=sys.stderr)
@@ -1251,6 +1368,17 @@ def run(agent: str, *, prompt: str = DEFAULT_PROMPT,
             return 0
         safe, why = _hi.pane_inject_verdict(pane, reading.harness)
         _track_composer_starvation(agent, why, now_ts if now_ts is not None else int(time.time()))
+        if not safe and why == "not_injectable":
+            # T-7868: idle log + composer holding text (our swallowed nudge, or a draft).
+            handled = _draft_recovery(
+                agent, pane, prompt, reading.harness, cfg["pane_target"],
+                now_ts if now_ts is not None else int(time.time()),
+                do_resubmit or resubmit_draft)
+            if handled:
+                print(f"[keep_going] {agent}: log says {reading.verdict.value}, {handled}")
+                return 0
+        elif safe or why != "not_injectable":
+            _draft_recovery_clear(agent)
         if not safe:
             print(f"[keep_going] {agent}: log says {reading.verdict.value}, pane not injectable "
                   f"[{why}] — skip (harness={reading.harness}; {reading.reason})")

@@ -115,7 +115,7 @@ class ReceiveTest(RemoteCase):
 
 
 class CheckoutTest(RemoteCase):
-    def checkout(self, job, bundle=None, info=None, run_id="20261124T000000Z-00000000"):
+    def checkout(self, job, bundle=None, info=None, run_id="20261124T000000Z-aaaaaaaa"):
         mirror = bg.call_helper(self.cfg, ["fetch", job.repo, job.base])
         self.src = self.path("lane", "src")
         return bg.prepare_checkout(self.cfg, job, self.src, mirror, bundle, info, run_id)
@@ -201,7 +201,7 @@ class SafeDirectoryTest(RemoteCase):
         mirror = bg.call_helper(self.cfg, ["fetch", job.repo, job.base])
         src = self.path("lane", "src")
         with mock.patch.dict(bg.GIT_ENV_EXTRA, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
-            head, tree = bg.prepare_checkout(self.cfg, job, src, mirror, None, None, "20261124T000000Z-00000000")
+            head, tree = bg.prepare_checkout(self.cfg, job, src, mirror, None, None, "20261124T000000Z-aaaaaaaa")
         self.assertEqual(head, self.sha)
         self.assertEqual([n for n in os.listdir(os.path.dirname(src)) if n.startswith(".gitconfig")], [],
                          "the per-run gitconfig is removed again")

@@ -1,0 +1,8 @@
+[Unit]
+Description=Pantheon host-substrate Health1 exporter (dark T-6646 resource)
+ConditionPathExists=/run/pantheon/health1/host-substrate-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/false
+NoNewPrivileges=yes

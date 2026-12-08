@@ -36,7 +36,7 @@ Three honest outcomes:
 - **No consumer, or the only consumer is other infrastructure** → the finding may be a *retire* candidate, not a *fix* candidate. Surface the retire/keep fork to the operator **before** building, not after.
 - **Genuinely unknown** → that is itself the first ticket, and it is a one-message ask, not an arc.
 
-Note the asymmetry that makes this cheap: asking costs one line and one operator message. Not asking cost this arc a full build-review-deploy-arm cycle plus a duplication cleanup, and still ended at "don't spend more time on it." The reroll cost is far below the asking cost here — which is the same calculus as `feedback_calibrate_autonomy_higher_per_msg1271`, running in the other direction: autonomy means deciding *how* to do the work, not *whether the work has a customer*.
+Note the asymmetry that makes this cheap: asking costs one line and one operator message. Not asking cost this arc a full build-review-deploy-arm cycle plus a duplication cleanup, and still ended at "don't spend more time on it." The reroll cost is far below the asking cost here — which is the same calculus as the higher autonomy bar (the operator msg 1271, D3), running in the other direction: autonomy means deciding *how* to do the work, not *whether the work has a customer*.
 
 ## Scope — what this does NOT say
 

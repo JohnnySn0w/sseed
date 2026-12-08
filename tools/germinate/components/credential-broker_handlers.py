@@ -54,6 +54,7 @@ Simulated state::
     creds_doc:   null | str    (the non-secret credentials JSON text)
     seats_doc:   null | str    (the non-secret seats JSON text)
     attestation: null | {evidence key: str}
+    group:       {present: bool, gid?: int}   (pantheon-credproxy-clients; CB1 verify, T-7822; default absent)
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ import hashlib
 import json
 import tempfile
 from pathlib import Path
+
+import yaml
 
 from tools import credential_proxy as CP
 from tools.persona_installer_contracts import MutationRecord, OperationEvidence, PreflightResult
@@ -89,6 +92,7 @@ def _default_state():
         "creds_doc": None,
         "seats_doc": None,
         "attestation": None,
+        "group": {"present": False},
     }
 
 
@@ -242,6 +246,7 @@ class CredentialProxySim:
             "verify": {"rc": int(evidence["verify_rc"]), "report": report},
             "evidence": evidence,
             "attestation": copy.deepcopy(self.state["attestation"]),
+            "group": copy.deepcopy(_d(self.state.get("group"))),
         }
 
     def _drift(self, attested):
@@ -297,6 +302,60 @@ class CredentialProxySim:
 
     def load_state(self, state):
         self.state = dict(_default_state(), **copy.deepcopy(dict(state)))  # malformed pieces are tolerated here and refused by name in report()
+
+
+CLIENTS_GROUP = "pantheon-credproxy-clients"
+MANIFEST = Path(__file__).with_name("host-substrate.manifest.yaml")
+
+
+def declared_group_gid(manifest_path=MANIFEST):
+    """The gid host-substrate.manifest.yaml declares for the clients group (the declared source)."""
+
+    doc = yaml.safe_load(Path(manifest_path).read_text(encoding="utf-8"))
+    gid = ((doc.get("groups") or {}).get(CLIENTS_GROUP) or {}).get("gid")
+    if isinstance(gid, bool) or not isinstance(gid, int):
+        raise ValueError(f"{CLIENTS_GROUP}: no integer gid declared in {Path(manifest_path).name}")
+    return gid
+
+
+def group_finding(group, expected_gid):
+    """PURE: ``None`` when the observed group is present with the expected gid, else the breach message.
+
+    Input is the observation dict plus the manifest gid, so a live (getent-backed) observation feeds it unchanged."""
+
+    group = _d(group)
+    if group.get("present") is not True:
+        return f"group {CLIENTS_GROUP} is absent (expected gid {expected_gid})"
+    gid = group.get("gid")
+    if isinstance(gid, bool) or not isinstance(gid, int):
+        return f"group {CLIENTS_GROUP} gid {gid!r} was not observed as an integer (expected {expected_gid})"
+    if gid != expected_gid:
+        return f"group {CLIENTS_GROUP} gid is {gid}, declared {expected_gid}"
+    return None
+
+
+def VERIFY(list_doc, observed, scope):  # noqa: N802 -- the engine's registration name (components.py)
+    """Evaluate org.pantheon.credential-broker/v1 (CB1) over the observed group; any breach is unhealthy."""
+
+    observation = (observed or {}).get(CredentialProxySim.name)
+    if not isinstance(observation, dict) or "group" not in observation:
+        raise ValueError("no credential-broker observation: could not ask")
+    expected = declared_group_gid()
+    results, bad = [], False
+    for entry in list_doc.get("invariants") or []:
+        iid = entry.get("id") if isinstance(entry, dict) else None
+        if iid != "CB1-clients-group":
+            results.append({"id": str(iid), "status": "alarm", "detail": "no evaluator for this invariant"})
+            bad = True
+            continue
+        message = group_finding(observation["group"], expected)
+        bad = bad or message is not None
+        results.append({"id": iid, "status": "fail" if message else "pass",
+                        "detail": message or f"group {CLIENTS_GROUP} present with the declared gid {expected}"})
+    if not any(r["id"] == "CB1-clients-group" for r in results):  # never ready on a list that skipped CB1
+        results.append({"id": "CB1-clients-group", "status": "alarm", "detail": "CB1 absent from the list: not evaluated"})
+        bad = True
+    return {"results": results, "state": "unhealthy" if bad else "ready"}
 
 
 HANDLERS = [CredentialProxySim()]

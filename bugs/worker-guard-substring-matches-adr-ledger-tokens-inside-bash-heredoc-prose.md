@@ -70,7 +70,7 @@ If the guard already fired and blocked the call, the operation didn't happen —
 ## Related
 
 - `../sop/standard/staging-a-worker-dispatch.md` §Common failure modes — same class at the dispatcher tier: never brief workers to write guarded paths; the orchestrator writes them.
-- `reference_worker_guard_blocks_fork_reads_of_ho_owned_surfaces.md` (HO memory pin) — same guard's read-side denial on fork subagents attempting to read HO-owned surfaces.
+- The same guard also denies READS of HO-owned surfaces by fork subagents (the read-side counterpart).
 - T-1345 (worker-guard origin ticket) for the design context — the guard is intentionally over-fit for safety on the read/write side; the prose false-positive is an accepted cost of that discipline.
 
 ## Keywords

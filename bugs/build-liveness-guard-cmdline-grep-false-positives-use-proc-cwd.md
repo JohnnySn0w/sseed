@@ -45,7 +45,6 @@ double-delete races and split accounting of what was freed.
 
 ## Related
 
-- `reference_pantheon_bugs_directory` (memory pin) — this file's discovery surface.
 - T-1668 — structural disk-aware parallelism for multi-lane sprints (same night).
 - T-1669 — exact-version rust-toolchain pin (the cold-rebuild multiplier that
   turned five warm caches into five concurrent 16G cold rebuilds).

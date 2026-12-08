@@ -26,26 +26,28 @@
 # observed bytes, recorded only when the manifest parses and carries its
 # role_membership_projection block). The engine never writes instance.yaml.
 #
-# Health leg (simulated tier; T-5107 PR3, residual T-6096 emitter and T-6098 live branch
-# observation): legs.verify is bound to the CURRENT invariant list
+# Health leg (T-5107 PR3; T-6096 effect-incapable provider, residual T-6098 live
+# attestation/branch observation): legs.verify is bound to the CURRENT invariant list
 # org.pantheon.pantheon-config/v1 (PC-1..PC-6; pantheon-config.invariants.yaml), Recovery
-# signoff complete 2026-11-03 (D15). pantheon-config_handlers.VERIFY evaluates it over the SIMULATED
-# observation of both handlers, per spec checkout: managed, tree clean, hooks active, clone
-# currency (fleet_clone_currency_check terms), manifest valid and attestation currency. The engine never reaches
-# a host for it. There is NO emitter block: no Health1 emitter exists yet and the live
-# collector derives its subscriptions from contract emitter blocks (T-6096, ORG-081 D-11).
+# signoff complete 2026-11-03 (D15). pantheon-config_handlers.VERIFY evaluates both the
+# SIMULATED engine observation and T-6096's effect-incapable host observation, per spec
+# checkout: managed, tree clean, hooks active, clone currency (fleet_clone_currency_check
+# terms), manifest valid and attestation currency. The Health1 endpoint and its
+# component-owned root resources are declaration-only: the collector validates then
+# suppresses them. Installation, activation, subscription and supervised live proof
+# remain separate promotion work (T-6096, T-7314; ORG-081 D-11).
 component:
   id: pantheon-config
   steward: orchestrator
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:a8fa95c75b02bcf9e5405c0b6608c20800213c8f8968f20684d4c289be830da1
+  handlers_digest: sha256:fd8044da279005f3f520a969592c0000a248b14dd3ea7890a7eebe824079f8a8
+  planner_digest: sha256:4b61ffb38f664035cd0cdf93c7d9812c3dc83f310ba5ed339a954668baafba58
   depends_on: []
   scopes: [system]
   invariant_list_id: org.pantheon.pantheon-config/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:6a7f949f2968fe98f4a3c0c782887f7e48542751fcebbe2fe761f339b83a2759
   privilege:
     seat: [repo.clone, repo.ff-advance, repo.reclaim, repo.hooks-activate, pantheon-config.adopt-attest, pantheon-config.manifest-attest]
   legs:
@@ -55,6 +57,35 @@ component:
     remove: plan_remove
     repair: plan_repair(verify_result)
     verify:
-      invariant_list_ref: org.pantheon.pantheon-config/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.pantheon-config/v1@sha256:6a7f949f2968fe98f4a3c0c782887f7e48542751fcebbe2fe761f339b83a2759
+  emitter:
+    bus: system
+    interface: org.pantheon.Health1
+    collector_attachment: required
+    invariant_list_ref: org.pantheon.pantheon-config/v1@sha256:6a7f949f2968fe98f4a3c0c782887f7e48542751fcebbe2fe761f339b83a2759
+    endpoints:
+      - component_id: pantheon-config
+        bus_name: org.pantheon.PantheonConfig1
+        object_path: /org/pantheon/PantheonConfig1/Health
+    root_resources:
+      schema: pantheon-health1-root-resources/v1
+      activation: declaration_only
+      resource_owner: pantheon-config
+      physical_applier: host-substrate
+      receipt_attribution: {component: host-substrate, resource_owner: pantheon-config}
+      lifecycle: {install: converge, configure: converge, update: staged-converge, remove: retire}
+      fragment:
+        schema: pantheon-host-substrate-manifest/v0
+        units:
+          pantheon-config-health.service:
+            path: /etc/systemd/system/pantheon-config-health.service
+            source: tools/systemd/system/pantheon-config-health.service
+            sha256: af5dc39263a899a14f72226a93ab086e3908e7c6e5ce352f6aae4b8200abd3a2
+            enable: false
+        dbus_policies:
+          org.pantheon.PantheonConfig1.conf:
+            path: /etc/dbus-1/system.d/org.pantheon.PantheonConfig1.conf
+            source: tools/dbus/system.d/org.pantheon.PantheonConfig1.conf
+            sha256: 8833352269e56b5f4c69b08da7563e22f099fc1c8b7f32fab758071296451a13
   receipts:
     schema: pantheon-receipt/v1

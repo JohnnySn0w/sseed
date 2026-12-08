@@ -68,7 +68,7 @@ D11 was effective 2026-05-22. T-0603 was implemented 2026-05-26 — four days af
 
 **Discipline implication:** ratified directives propagate via the skill mechanism, not via osmosis. The skill must be refreshed when new directives ratify. This led to msg_2336+2340 — the skill refresh + dispatch-brief D-enumeration ticket T-0611. Both are structural responses to this lesson.
 
-Composes with `feedback_implementer_methodology_signatures_first.md` (msg_2371) — the 5-phase sequence's "tests" phase is where D11's test-fixture corollary lives. Without the corollary explicitly named, implementers may write hand-invented fixtures even with the right phase structure.
+Composes with the implementer methodology's signatures-first cadence (msg_2371) — the 5-phase sequence's "tests" phase is where D11's test-fixture corollary lives. Without the corollary explicitly named, implementers may write hand-invented fixtures even with the right phase structure.
 
 ## Open questions
 

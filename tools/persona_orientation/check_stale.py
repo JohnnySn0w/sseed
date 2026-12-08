@@ -22,6 +22,10 @@ seat's user.
 Exit codes:
     0 -- all sources fresh (or nothing to check)
     2 -- at least one source has drifted, or source-bindings.yaml is missing
+         (non-push check only; also argparse's usage-error code)
+    3 -- push modes (--binding-push / --sop-skill-push) only: stale or missing
+         bindings in the proposed push range (T-6917; the pre-push hook blocks
+         on 3 alone, so a usage error's 2 can never read as stale)
 
 CLI:
     check_stale.py            human-readable report
@@ -72,33 +76,38 @@ def current_blob(root: Path, rel_path: str) -> str | None:
 # render through the tools package is not available.
 SOP_SKILLS_MANIFEST = "tools/persona_orientation/sop-skills.yaml"
 SOP_SKILL_BINDINGS = "tools/persona_orientation/sop-skill-bindings.yaml"
+ORIENTATION_MANIFEST = "rulebook/persona-orientation/manifest.yaml"
+ORIENTATION_ROLE_DELTAS = "rulebook/persona-orientation/role-deltas.yaml"
+ORIENTATION_BINDINGS = "rulebook/persona-orientation/source-bindings.yaml"
+ORIENTATION_OVERLAYS = "tools/persona_orientation/overlays"
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _ZERO_OID = "0" * 40
+# Push modes exit 3 for stale/missing bindings: 2 is argparse's usage-error code,
+# so the pre-push hook must not read 2 as "stale" (T-6917).
+EXIT_STALE_BINDINGS = 3
+
+
+def _read_at_revision(root: Path, revision: str, path: str) -> bytes | None:
+    entry = subprocess.run(
+        ["git", "ls-tree", "-z", "--name-only", revision, "--", path],
+        cwd=root, capture_output=True, check=True,
+    )
+    if not entry.stdout:
+        return None
+    return subprocess.run(
+        ["git", "show", f"{revision}:{path}"],
+        cwd=root, capture_output=True, check=True,
+    ).stdout
 
 
 def _sop_skill_state_at_revision(root: Path, revision: str) -> dict:
     """Return manifest membership and binding records from ``revision``."""
     _git(root, "cat-file", "-e", f"{revision}^{{commit}}")
 
-    def read(path: str) -> bytes | None:
-        entry = subprocess.run(
-            ["git", "ls-tree", "-z", "--name-only", revision, "--", path],
-            cwd=root,
-            capture_output=True,
-            check=True,
-        )
-        if not entry.stdout:
-            return None
-        return subprocess.run(
-            ["git", "show", f"{revision}:{path}"],
-            cwd=root,
-            capture_output=True,
-            check=True,
-        ).stdout
-
-    manifest_blob = read(SOP_SKILLS_MANIFEST)
+    manifest_blob = _read_at_revision(root, revision, SOP_SKILLS_MANIFEST)
     if manifest_blob is None:
-        return {"status": "not-configured", "declared": set(), "bindings": {}}
+        return {"status": "not-configured", "declared": set(), "bindings": {},
+                "controls": {SOP_SKILLS_MANIFEST, SOP_SKILL_BINDINGS}}
     manifest = yaml.safe_load(manifest_blob.decode("utf-8")) or {}
     if not isinstance(manifest, dict):
         raise ValueError(f"{SOP_SKILLS_MANIFEST} must contain a mapping")
@@ -111,16 +120,84 @@ def _sop_skill_state_at_revision(root: Path, revision: str) -> dict:
             raise ValueError(f"{SOP_SKILLS_MANIFEST}: every skills entry needs a string sop path")
         declared.add(entry["sop"])
 
-    bindings_blob = read(SOP_SKILL_BINDINGS)
+    bindings_blob = _read_at_revision(root, revision, SOP_SKILL_BINDINGS)
     if bindings_blob is None:
-        return {"status": "missing-bindings", "declared": declared, "bindings": {}}
+        return {"status": "missing-bindings", "declared": declared, "bindings": {},
+                "controls": {SOP_SKILLS_MANIFEST, SOP_SKILL_BINDINGS}}
     bindings = yaml.safe_load(bindings_blob.decode("utf-8")) or {}
     if not isinstance(bindings, dict):
         raise ValueError(f"{SOP_SKILL_BINDINGS} must contain a mapping")
     for path, stamp in bindings.items():
         if not isinstance(path, str) or not isinstance(stamp, dict):
             raise ValueError(f"{SOP_SKILL_BINDINGS}: every binding must map a path to a record")
-    return {"status": "configured", "declared": declared, "bindings": bindings}
+    return {"status": "configured", "declared": declared, "bindings": bindings,
+            "controls": {SOP_SKILLS_MANIFEST, SOP_SKILL_BINDINGS}}
+
+
+def _collect_declared_sources(node) -> set[str]:
+    """Collect renderer source paths from manifest/delta descriptor trees."""
+    declared: set[str] = set()
+    if isinstance(node, dict):
+        source = node.get("source")
+        if isinstance(source, str):
+            declared.add(source)
+        sources = node.get("sources")
+        if isinstance(sources, list):
+            for item in sources:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    declared.add(item["path"])
+        for value in node.values():
+            declared.update(_collect_declared_sources(value))
+    elif isinstance(node, list):
+        for value in node:
+            declared.update(_collect_declared_sources(value))
+    return declared
+
+
+def _orientation_state_at_revision(root: Path, revision: str) -> dict:
+    """Return persona-orientation membership and stamps from one Git revision."""
+    _git(root, "cat-file", "-e", f"{revision}^{{commit}}")
+    manifest_blob = _read_at_revision(root, revision, ORIENTATION_MANIFEST)
+    controls = {ORIENTATION_MANIFEST, ORIENTATION_ROLE_DELTAS, ORIENTATION_BINDINGS}
+    if manifest_blob is None:
+        return {"status": "not-configured", "declared": set(), "bindings": {},
+                "controls": controls}
+    manifest = yaml.safe_load(manifest_blob.decode("utf-8")) or {}
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{ORIENTATION_MANIFEST} must contain a mapping")
+    declared = _collect_declared_sources(manifest)
+
+    role_blob = _read_at_revision(root, revision, ORIENTATION_ROLE_DELTAS)
+    if role_blob is not None:
+        role_deltas = yaml.safe_load(role_blob.decode("utf-8")) or {}
+        declared.update(_collect_declared_sources(role_deltas))
+
+    overlay_result = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", revision, "--", ORIENTATION_OVERLAYS],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+    for overlay_path in overlay_result.stdout.splitlines():
+        if not overlay_path.endswith((".yaml", ".yml")):
+            continue
+        controls.add(overlay_path)
+        overlay_blob = _read_at_revision(root, revision, overlay_path)
+        if overlay_blob is not None:
+            declared.update(_collect_declared_sources(
+                yaml.safe_load(overlay_blob.decode("utf-8")) or {}
+            ))
+
+    bindings_blob = _read_at_revision(root, revision, ORIENTATION_BINDINGS)
+    if bindings_blob is None:
+        return {"status": "missing-bindings", "declared": declared, "bindings": {},
+                "controls": controls}
+    bindings = yaml.safe_load(bindings_blob.decode("utf-8")) or {}
+    if not isinstance(bindings, dict):
+        raise ValueError(f"{ORIENTATION_BINDINGS} must contain a mapping")
+    for path, stamp in bindings.items():
+        if not isinstance(path, str) or not isinstance(stamp, dict):
+            raise ValueError(f"{ORIENTATION_BINDINGS}: every binding must map a path to a record")
+    return {"status": "configured", "declared": declared, "bindings": bindings,
+            "controls": controls}
 
 
 def _changed_paths_in_range(root: Path, base: str, tip: str) -> set[str]:
@@ -150,16 +227,16 @@ def _changed_paths_in_range(root: Path, base: str, tip: str) -> set[str]:
     return changed
 
 
-def check_sop_skill_push(root: Path, base: str, tip: str) -> dict:
-    """Check one proposed push range for an unrefreshed rendered SOP source."""
-    tip_state = _sop_skill_state_at_revision(root, tip)
+def _check_binding_family_push(root: Path, base: str, tip: str, state_reader) -> dict:
+    """Check one binding family using only explicit proposed Git revisions."""
+    tip_state = state_reader(root, tip)
     if tip_state["status"] == "not-configured":
         return {"status": "not-configured", "drifted": [], "changed_rendered": [], "checked": 0}
 
     base_state = (
         {"status": "not-configured", "declared": set(), "bindings": {}}
         if base == _ZERO_OID
-        else _sop_skill_state_at_revision(root, base)
+        else state_reader(root, base)
     )
     changed = _changed_paths_in_range(root, base, tip)
     membership = (
@@ -168,8 +245,11 @@ def check_sop_skill_push(root: Path, base: str, tip: str) -> dict:
         | set(tip_state["declared"])
         | set(tip_state["bindings"])
     )
+    controls = set(base_state.get("controls", ())) | set(tip_state.get("controls", ()))
+    # Control files (manifests, bindings yaml, overlays) TRIGGER the check but are
+    # not reported as rendered sources.
     changed_rendered = sorted(changed & membership)
-    if not changed_rendered:
+    if not (changed & (membership | controls)):
         return {"status": "irrelevant", "drifted": [], "changed_rendered": [], "checked": 0}
     if tip_state["status"] == "missing-bindings":
         return {
@@ -210,6 +290,35 @@ def check_sop_skill_push(root: Path, base: str, tip: str) -> dict:
         "drifted": drifted,
         "changed_rendered": changed_rendered,
         "checked": len(bindings),
+    }
+
+
+def check_sop_skill_push(root: Path, base: str, tip: str) -> dict:
+    """Check one proposed push range for an unrefreshed rendered SOP source."""
+    return _check_binding_family_push(root, base, tip, _sop_skill_state_at_revision)
+
+
+def check_binding_push(root: Path, base: str, tip: str) -> dict:
+    """Check SOP-skill and persona-orientation binding families together."""
+    reports = [
+        check_sop_skill_push(root, base, tip),
+        _check_binding_family_push(root, base, tip, _orientation_state_at_revision),
+    ]
+    active = [report for report in reports if report["status"] not in ("irrelevant", "not-configured")]
+    if not active:
+        return {"status": "irrelevant", "drifted": [], "changed_rendered": [], "checked": 0}
+    status = "fresh"
+    if any(report["status"] == "missing-bindings" for report in active):
+        status = "missing-bindings"
+    elif any(report["status"] == "stale" for report in active):
+        status = "stale"
+    return {
+        "status": status,
+        "drifted": [item for report in active for item in report["drifted"]],
+        "changed_rendered": sorted({
+            path for report in active for path in report["changed_rendered"]
+        }),
+        "checked": sum(report["checked"] for report in active),
     }
 
 
@@ -313,30 +422,38 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("BASE", "TIP"),
         help="check one proposed push range for an unrefreshed rendered SOP source",
     )
+    parser.add_argument(
+        "--binding-push",
+        nargs=2,
+        metavar=("BASE", "TIP"),
+        help="check proposed push revisions for both orientation binding families",
+    )
     args = parser.parse_args(argv)
 
     root = args.repo_root if args.repo_root is not None else repo_root()
-    if args.sop_skill_push:
-        base, tip = args.sop_skill_push
-        report = check_sop_skill_push(root, base, tip)
+    push_range = args.binding_push or args.sop_skill_push
+    if push_range:
+        base, tip = push_range
+        report = (check_binding_push(root, base, tip) if args.binding_push
+                  else check_sop_skill_push(root, base, tip))
         if args.json:
             print(json.dumps(report, indent=2, sort_keys=True))
         elif report["status"] in ("stale", "missing-bindings"):
-            print("SOP-skill binding refresh required -- push refused.", file=sys.stderr)
+            print("Orientation binding refresh required -- push refused.", file=sys.stderr)
             for path in report["changed_rendered"]:
                 print(f"  rendered source changed: {path}", file=sys.stderr)
             for item in report["drifted"]:
                 print(f"  {item['path']}: {item['reason']}", file=sys.stderr)
             print(
                 "Run `python3 tools/persona_orientation/render.py`, then commit the updated "
-                "tools/persona_orientation/sop-skill-bindings.yaml in the same change before retrying the push.",
+                "matching source-bindings.yaml / sop-skill-bindings.yaml in the same change before retrying the push.",
                 file=sys.stderr,
             )
         elif report["status"] == "fresh":
-            print(f"OK -- {len(report['changed_rendered'])} rendered SOP source change(s) have fresh bindings.")
+            print(f"OK -- {len(report['changed_rendered'])} orientation binding input change(s) have fresh bindings.")
         else:
-            print(f"OK -- SOP-skill push check {report['status']}.")
-        return 2 if report["status"] in ("stale", "missing-bindings") else 0
+            print(f"OK -- orientation binding push check {report['status']}.")
+        return EXIT_STALE_BINDINGS if report["status"] in ("stale", "missing-bindings") else 0
 
     report = check(root)
 

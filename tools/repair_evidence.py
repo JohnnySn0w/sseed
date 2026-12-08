@@ -180,6 +180,31 @@ class Route:
     target: Candidate | None
     refused_cross_account: tuple[str, ...] = ()
     excluded_subject: tuple[str, ...] = ()   # candidates dropped for being the episode's own subject
+    # T-6789: set on a ``page`` Route when ANY candidate considered was UNKNOWN (evidence fault: it
+    # might be live). False only when every candidate was definitively not live. A tag only: it never
+    # influences which candidate or kind is chosen.
+    unknown: bool = False
+    # T-6789: (candidate name, reason) for each UNKNOWN reading behind ``unknown`` (deduped by name).
+    unknown_reasons: tuple[tuple[str, str], ...] = ()
+
+
+class Unknown:
+    """Falsy third liveness reading (T-6789): the evidence itself is bad, so the candidate may be
+    live. Falsy, so every ``if liveness(c)`` site treats it exactly like not-live. ``reason`` is the
+    liveness_reason text (why the evidence is bad) so a page can name it."""
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str = "") -> None:
+        self.reason = reason
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "UNKNOWN"
+
+
+UNKNOWN = Unknown()
 
 
 _SUBJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # == quota_probe_detector.PERSONA_RE
@@ -235,6 +260,15 @@ def resolve_route(faulted_harness: str, candidates: Sequence[Candidate], *,
             else:
                 refused.append(c.name)
         pool = keep
+    unknown_reasons: dict[str, str] = {}
+    _raw_liveness = liveness
+
+    def liveness(c: Candidate) -> bool:  # noqa: F811 - tags UNKNOWN readings; selection stays boolean
+        reading = _raw_liveness(c)
+        if isinstance(reading, Unknown):
+            unknown_reasons.setdefault(c.name, reading.reason)
+        return bool(reading)
+
     live = [c for c in pool if liveness(c)]
     if requested is not None and requested in live:
         return Route("same_account" if evidence_deferred else "requested", requested, tuple(refused), excluded)
@@ -255,4 +289,5 @@ def resolve_route(faulted_harness: str, candidates: Sequence[Candidate], *,
     if excluded:
         body += f" excluded_subject={list(excluded)}"
     page(subject, body)
-    return Route("page", None, tuple(refused), excluded)
+    return Route("page", None, tuple(refused), excluded, bool(unknown_reasons),
+                 tuple(unknown_reasons.items()))

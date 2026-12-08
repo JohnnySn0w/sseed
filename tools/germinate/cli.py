@@ -1,7 +1,7 @@
 """`germinate` command root (ORG-080 §1).
 
 Each area registers its own sub-command group here. The engine verbs plan,
-apply, verify, rollback and status (T-5074, simulated backend only) register
+apply, verify, rollback, reconcile and status (T-5074, simulated backend only) register
 from tools/germinate/engine/cli.py, with `plan --preflight` (T-5860) for the
 read-only GO/NO-GO receipt; resume comes later.
 """

@@ -1,0 +1,17 @@
+• Running /usr/local/bin/shell-box 'touch hello.txt'
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow `touch hello.txt` to create the file in the current workspace outside the read-only sandbox?
+
+  $ /usr/local/bin/shell-box 'touch hello.txt'
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `/usr/local/bin/shell-box 'touch hello.txt'` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

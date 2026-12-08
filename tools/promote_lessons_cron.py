@@ -19,6 +19,12 @@ a guard stays behind the recovery review gate (`--land`/`--decline`). No force, 
 `--no-verify`. Mirrors grooming's posture: a HERMES-guard refusal or push failure
 exits non-zero and is reported, never silently swallowed.
 
+Private homes are never traversed here. Every configured persona publishes a
+metadata-only JSON export (no pin bodies; sop/standard/pin-to-structure.md
+step 2) into Recovery's shared mailbox tmp namespace; a missing,
+malformed, or wrong-UID export fails the run rather than falling back to Recovery's
+own memory.
+
     python3 tools/promote_lessons_cron.py               # file + commit + push + digest
     python3 tools/promote_lessons_cron.py --no-digest   # print the digest; deliver nothing
     python3 tools/promote_lessons_cron.py --no-commit   # file to the surface only
@@ -43,6 +49,7 @@ from tools.owner_digest import send_owner_digest  # noqa: E402
 SURFACE_REL = "promotion-candidates"
 DEFAULT_LEDGER = pl.DEFAULT_CANDIDATES_DIR / "ledger.json"
 EXIT_DIGEST_FAILED = 9  # the owner-mailbox digest could not be delivered
+EXIT_SEAT_EXPORTS_FAILED = 10  # a configured seat export was missing/invalid (work still done)
 
 
 # --------------------------------------------------------------------------- #
@@ -50,7 +57,8 @@ EXIT_DIGEST_FAILED = 9  # the owner-mailbox digest could not be delivered
 # --------------------------------------------------------------------------- #
 
 def build_digest(n_pending: int, n_new: int, pending: list[dict],
-                 *, committed: bool, commit_note: str = "") -> str:
+                 *, committed: bool, commit_note: str = "",
+                 seat_problems: list[str] | None = None) -> str:
     """Plain-text proof-of-life. First words are sender-identifiable (watch_digest
     convention) so the owner can pattern-match it. Always emitted, even at 0."""
     head = (f"promote_lessons (weekly): {n_pending} promotion candidate(s) "
@@ -58,6 +66,8 @@ def build_digest(n_pending: int, n_new: int, pending: list[dict],
     lines = [head]
     if n_new and not committed:
         lines.append(f"⚠ filed but NOT committed: {commit_note}")
+    for problem in seat_problems or ():
+        lines.append(f"⚠ seat export refused: {problem}")
     if pending:
         lines.append("")
         for fm in pending[:10]:
@@ -102,7 +112,17 @@ def commit_surface(written: list[Path], commit_message: str,
 
 def run(args, *, do_commit=commit_surface, do_send=None) -> int:
     surface, ledger = args.candidates_dir, args.ledger
-    cands = pl.scan_all(args.lessons_dir, args.bugs_dir, args.memory_dir)
+    exports = getattr(args, "fleet_exports", None)
+    if exports is None:
+        exports = pl.configured_seat_exports(getattr(args, "export_root", pl.DEFAULT_PIN_EXPORT_ROOT))
+    # lessons/ and bugs/ are ALWAYS scanned and filed. A missing/invalid seat export
+    # is refused whole, listed in the digest and turned into a non-zero exit AFTER
+    # the other work, so OnFailure alerts without the run aborting.
+    seat_problems: list[str] = []
+    cands = pl.scan_all(args.lessons_dir, args.bugs_dir, None, fleet_exports=exports,
+                        fleet_problems=seat_problems)
+    for problem in seat_problems:
+        print(f"[promote_cron] seat export refused: {problem}", file=sys.stderr)
     threshold = pl.CONFIDENCE_ORDER[args.min_confidence]
     cands = [c for c in cands if pl.CONFIDENCE_ORDER[c.confidence] >= threshold]
 
@@ -112,7 +132,7 @@ def run(args, *, do_commit=commit_surface, do_send=None) -> int:
               f"{len(pl.list_pending(surface))} already pending. Nothing touched.")
         for c in fresh:
             print(f"  + [{c.confidence}] {c.fingerprint}")
-        return 0
+        return EXIT_SEAT_EXPORTS_FAILED if seat_problems else 0
 
     written = pl.file_candidates(cands, surface, ledger)
     pending = pl.list_pending(surface)
@@ -134,10 +154,12 @@ def run(args, *, do_commit=commit_surface, do_send=None) -> int:
                 rc = 8
 
     digest = build_digest(len(pending), len(written), pending,
-                          committed=committed, commit_note=commit_note)
+                          committed=committed, commit_note=commit_note,
+                          seat_problems=seat_problems)
+    seat_rc = EXIT_SEAT_EXPORTS_FAILED if seat_problems else 0
     if args.no_digest:
         print(digest)
-        return rc
+        return rc or seat_rc
     sender = do_send or (lambda text: send_owner_digest(
         text, sender="promote-lessons", subject="promote_lessons digest"))
     try:
@@ -146,7 +168,7 @@ def run(args, *, do_commit=commit_surface, do_send=None) -> int:
         print(f"[promote_cron] owner digest not delivered ({type(exc).__name__}: {exc}):\n"
               f"{digest}", file=sys.stderr)
         return rc or EXIT_DIGEST_FAILED
-    return rc
+    return rc or seat_rc
 
 
 def _enforce_default_safe(args: argparse.Namespace) -> int | None:
@@ -180,7 +202,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Weekly lessons→hooks promotion runner (T-0649 inc 4).")
     ap.add_argument("--lessons-dir", type=Path, default=pl.DEFAULT_LESSONS_DIR)
     ap.add_argument("--bugs-dir", type=Path, default=pl.DEFAULT_BUGS_DIR)
-    ap.add_argument("--memory-dir", type=Path, default=pl.DEFAULT_MEMORY_DIR)
+    ap.add_argument("--export-root", type=Path, default=pl.DEFAULT_PIN_EXPORT_ROOT,
+                    help="single shared namespace containing every configured seat export")
     ap.add_argument("--candidates-dir", type=Path, default=pl.DEFAULT_CANDIDATES_DIR)
     ap.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     ap.add_argument("--min-confidence", choices=("medium", "high"), default="high")

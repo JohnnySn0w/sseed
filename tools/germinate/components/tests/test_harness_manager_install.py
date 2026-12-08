@@ -138,7 +138,7 @@ def _halted_record(account: str):
 
 
 def test_real_every_seat_is_planned():
-    assert len(PERSONAS) == 8 and {"orchestrator", "mason"} <= set(PERSONAS)
+    assert len(PERSONAS) == 9 and {"orchestrator", "mason"} <= set(PERSONAS)
 
 
 @pytest.mark.parametrize("bypass", (False, True), ids=("default", "maintenance-bypass"))
@@ -344,6 +344,60 @@ def test_real_plan_install_ops_parse_against_registry_and_contract(persona):
     parsed = [parse_operation(raw, contract=contract, op_registry=registry) for raw in ops]
     assert len({op.operation_id for op in parsed}) == len(parsed)
     assert all(op.privilege in ("none", "seat") for op in parsed)  # root is U2 (host-substrate)
+
+
+OPT_IN_KINDS = {
+    "seat-claude-settings-merge", "seat-claude-hook-install", "seat-claude-onboarding", "seat-git-identity", "seat-manifest-pin-bootstrap",
+    "seat-npm-global-install", "seat-pip-user-install", "seat-profile-line", "seat-user-unit-mask", "seat-venv",
+}
+
+
+def _opted_in_manifest(tmp_path, persona):
+    """The real instance.yaml with persona opted into seat_bootstrap AND claude_config (T-7783)."""
+    import shutil
+
+    import yaml
+
+    doc = yaml.safe_load(MANIFEST_PATH.read_text())
+    doc["persona_installer"]["seat_bootstrap"]["personas"] = {persona: {}}
+    declared = yaml.safe_load((REPO_ROOT / "tools" / "fixtures" / "claude_settings" / "hooks_declaration.yaml").read_text())
+    doc["persona_installer"]["claude_config"] = {
+        "base": {
+            "env": {"CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"},
+            "allow": ["Bash", "Read"],
+            "deny": ["Read(~/.claude/.credentials.json)", "Read(~/.ssh/id_*)"],
+        },
+        "hooks": declared["hooks"],  # T-7651 S2: the hook-install op rides the same opted-in plan
+        "personas": {persona: declared["personas"][persona]},
+    }
+    path = tmp_path / "instance.yaml"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    shutil.copy(REPO_ROOT / "persona_roles.yaml", tmp_path / "persona_roles.yaml")
+    return PI.Manifest.load(path)
+
+
+@pytest.mark.parametrize("persona", ("orchestrator", "herald"))
+def test_opted_in_plan_install_ops_parse_against_registry_and_contract(persona, tmp_path, monkeypatch):
+    """T-7783: a seat opted into seat_bootstrap + claude_config must PARSE (engine/operation.py:181 refused any
+    kind missing from the contract's privilege.seat list) and PARTITION. Default plans never emitted these kinds."""
+    from tools.host_control import planner
+
+    opted = _opted_in_manifest(tmp_path, persona)
+    monkeypatch.setattr(PI.Manifest, "load", classmethod(lambda cls, path: opted))
+    registry = load_repo_op_registry(REPO_ROOT)
+    contract = load_contract(COMPONENTS / "harness-manager.yaml", registry)
+    ops = HM.plan_install(_request(_account(persona)))
+    parsed = [parse_operation(raw, contract=contract, op_registry=registry) for raw in ops]
+    emitted = {op.kind for op in parsed}
+    assert OPT_IN_KINDS <= emitted, sorted(OPT_IN_KINDS - emitted)  # anti-vacuity: the opted-in kinds are really there
+    plan = PI.PersonaInstaller(repo_root=REPO_ROOT).plan(opted, persona, source_revision=REV)
+    planner.partition_installer_plan(plan)  # raises PolicyDenied past any residue bound
+
+
+def test_privilege_seat_lists_every_opt_in_kind():
+    registry = load_repo_op_registry(REPO_ROOT)
+    contract = load_contract(COMPONENTS / "harness-manager.yaml", registry)
+    assert OPT_IN_KINDS <= set(contract.privilege["seat"])
 
 
 def test_plan_install_refuses_system_scope_and_missing_revision():

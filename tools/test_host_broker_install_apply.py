@@ -1803,5 +1803,29 @@ class ProductionPlanApplyTest(_Base):
                          without(before, ["/var/lib/pantheon-install-receipts"]))
 
 
+class SeededFromLiveLockedTests(unittest.TestCase):
+    """T-7731: the snapshot of a host port now carries the REAL ``locked`` for managed accounts."""
+
+    class _Live:
+        def __init__(self, snap):
+            self._snap = snap
+
+        def snapshot(self):
+            return self._snap
+
+        def get(self, subject):
+            raise AssertionError("not re-read")
+
+    V = {"uid": 1, "gid": 1, "home": "/h", "shell": "/s"}
+
+    def test_a_snapshot_locked_true_survives_when_subjects_does_not_reget_it(self):
+        port = A._seeded_from_live(self._Live({"passwd:a": {**self.V, "locked": True}}), [])
+        self.assertIs(port.get("passwd:a")["locked"], True)
+
+    def test_an_unmanaged_passwd_without_locked_defaults_to_false(self):
+        port = A._seeded_from_live(self._Live({"passwd:b": dict(self.V)}), [])
+        self.assertIs(port.get("passwd:b")["locked"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

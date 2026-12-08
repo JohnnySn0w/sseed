@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tools._organ_lifecycle import SubprocessCommandRunner
 from tools.checkout_spec import CheckoutEntry, CheckoutMode, CheckoutSpec
 from tools.germinate.seat_backend import pantheon_config_handlers as L
 from tools.persona_installer import InstallOperation, OperationFailed
@@ -63,7 +64,8 @@ class World:
             update_policy="ff-only",
         )
         self.spec = CheckoutSpec({CID: self.entry})
-        self.handler = L._PantheonConfigLocalCore(self.spec, sandbox_root=self.sandbox, store=self.store)
+        self.handler = L._PantheonConfigLocalCore(self.spec, sandbox_root=self.sandbox, store=self.store,
+                                             runner=SubprocessCommandRunner())
         self.target.mkdir()
         _git(self.target, "init", "-b", "main")
         _git(self.target, "config", "user.name", "Test")
@@ -195,7 +197,8 @@ def test_real_adopt_and_manifest_attestations_survive_reload_and_rollback(world)
     manifest = world.op("pantheon-config.manifest-attest", pre={"attestation": "none"}, desired={"digest": observed["manifest"]["digest"]})
     adopt_mutation, _ = world.handler.execute(adopt)
     manifest_mutation, _ = world.handler.execute(manifest)
-    reloaded = L._PantheonConfigLocalCore(world.spec, sandbox_root=world.sandbox, store=world.store)
+    reloaded = L._PantheonConfigLocalCore(world.spec, sandbox_root=world.sandbox, store=world.store,
+                                          runner=SubprocessCommandRunner())
     after = reloaded.observe("pantheon-config", "seat-x")["checkouts"][CID]
     assert after["attestation"]["basis"] == "observed-legacy"
     assert after["manifest_attestation"] == {"digest": observed["manifest"]["digest"]}
@@ -375,6 +378,66 @@ def test_git_timeout_and_oserror_map_to_refused(world):
             os.close(fd)
 
 
-def test_default_runner_is_the_subprocess_runner(world):
-    from tools._organ_lifecycle import SubprocessCommandRunner
-    assert isinstance(world.handler.runner, SubprocessCommandRunner)
+class _OneArgRunner:
+    def run(self, argv):
+        raise AssertionError("never called")
+
+
+class _KwargsRunner:
+    def run(self, argv, **kwargs):
+        raise AssertionError("never called")
+
+
+class _KwOnlyRunner:
+    def run(self, argv, *, env, timeout, pass_fds):
+        raise AssertionError("never called")
+
+
+class _NoRunMethod:
+    run = None
+
+
+def _build(world, runner):
+    return L._PantheonConfigLocalCore(world.spec, sandbox_root=world.sandbox, store=world.store, runner=runner)
+
+
+def test_runner_none_is_refused(world):
+    with pytest.raises(L.PantheonConfigLocalRefused, match="runner"):
+        _build(world, None)
+
+
+def test_runner_is_a_required_keyword(world):
+    with pytest.raises(TypeError):
+        L._PantheonConfigLocalCore(world.spec, sandbox_root=world.sandbox, store=world.store)
+
+
+def test_one_arg_runner_refused_at_construction(world):
+    with pytest.raises(L.PantheonConfigLocalRefused, match="env.*timeout.*pass_fds"):
+        _build(world, _OneArgRunner())
+
+
+def test_runner_without_callable_run_refused(world):
+    with pytest.raises(L.PantheonConfigLocalRefused, match="run"):
+        _build(world, _NoRunMethod())
+
+
+@pytest.mark.parametrize("runner", [_RecordingRunner(), _KwargsRunner(), _KwOnlyRunner(), SubprocessCommandRunner()])
+def test_conforming_runners_accepted(world, runner):
+    assert _build(world, runner).runner is runner
+
+
+class _ExplodingStore:
+    def __getattribute__(self, name):
+        if name.startswith("__"):  # pytest/object introspection only; every real attribute raises
+            return object.__getattribute__(self, name)
+        raise AssertionError(f"store touched before the runner check: {name}")
+
+
+@pytest.mark.parametrize("store", [None, _ExplodingStore()], ids=["store-none", "store-raises"])
+def test_bad_runner_refused_before_store_and_sandbox_checks(world, monkeypatch, store):
+    def _sandbox_boom(*_a, **_k):
+        raise AssertionError("sandbox checked before the runner check")
+
+    monkeypatch.setattr(L, "guard_sim_root", _sandbox_boom)
+    with pytest.raises(L.PantheonConfigLocalRefused, match="env, timeout and pass_fds"):
+        L._PantheonConfigLocalCore(world.spec, sandbox_root=world.sandbox, store=store, runner=_OneArgRunner())

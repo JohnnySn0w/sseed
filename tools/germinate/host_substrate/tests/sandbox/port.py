@@ -153,8 +153,8 @@ class SandboxSubstratePort:
             # and a computed-but-undeclared mask shows as drift here too.
             return P.observe(self.runner, subject)
         if kind in ("owner_mode", "dir"):
-            st = self._stat(key)
-            return None if st is None else {"owner": st[0], "group": st[1], "mode": st[2].zfill(4)}
+            # T-6806: the exact host parse (a non-directory refuses), as acl does above
+            return P.observe(self.runner, subject)
         if kind == "linger":
             return True if self._stat(f"/var/lib/systemd/linger/{key}") is not None else None
         if kind == "enabled":
@@ -185,7 +185,9 @@ class SandboxSubstratePort:
                     self._run_all(P.rollback_argv(R("account.ensure", subject, None, spec), None))
                 return
             if current is None:
-                self._run_all(P.apply_argv(R("account.ensure", subject, value, spec)))
+                declared = m.section("paths").get(spec["home"])  # T-7730: mirrors ports.put_argv
+                self._run_all(P.apply_argv(R("account.ensure", subject, value, spec),
+                                           home_mode=declared.get("mode") if isinstance(declared, dict) else None))
                 current = self.get(subject)
             if value.get("locked") and not current["locked"]:
                 self._run_all(P.apply_argv(R("account.retire", subject, value, spec)))
@@ -210,6 +212,8 @@ class SandboxSubstratePort:
         if kind in ("acl", "owner_mode"):
             spec = m.section("paths")[key]
             family = "acl.converge" if kind == "acl" else "owner_mode.set"
+            if kind == "acl" and value is None:  # T-6842: mirrors ports.put_argv (no argv clears an ACL)
+                raise ArgvGap(f"{subject}: no approved argv clears an ACL")
             if kind == "owner_mode":  # T-6011: mirrors ports.put_argv (create when absent; never delete)
                 if value is None:
                     raise ArgvGap(f"{subject}: no approved argv removes a declared path (persistent; never deleted)")

@@ -194,12 +194,15 @@ def _push_main_locked() -> None:
     if _rebase_in_progress():
         raise SyncError("refusing to push: a rebase is already in progress in "
                         f"{REPO}; finish or abort it by hand")
-    res = run(["git", "push", "origin", "main"], check=False)
+    # T-7942: pin `main` to a sha ONCE so origin and the mirror leg receive the same
+    # commit even if the local ref moves between the two pushes.
+    from tools._git_utils import _pin_refspec, mirror_push_after_origin
+    pinned = _pin_refspec(REPO, "main")
+    res = run(["git", "push", "origin", pinned], check=False)
     if res.returncode == 0:
         # T-4691: ORG-101 dual-write leg only (no failover; this push owns its own
         # non-ff/rebase handling). Inert unless the manifest marks a writable mirror.
-        from tools._git_utils import mirror_push_after_origin
-        note = mirror_push_after_origin(REPO, "main")
+        note = mirror_push_after_origin(REPO, pinned)
         if note:
             print(f"[pantheon-config-sync] {note}", file=sys.stderr)
         return

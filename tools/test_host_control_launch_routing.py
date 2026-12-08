@@ -37,6 +37,7 @@ import yaml
 
 from tools import host_plan_producer as HPP
 from tools import persona_installer as PI
+from tools import test_persona_installer_bootstrap as _boot_tests  # module import: never re-collect its TestCases
 from tools import test_host_control_core as _core  # module import: never re-collect its TestCases
 from tools._host_control_plan_fixtures import register_plan
 from tools.host_control.envelope import (
@@ -44,6 +45,7 @@ from tools.host_control.envelope import (
     LAUNCH_DEPENDENT_KINDS,
     LAUNCH_KINDS,
     MUST_RUN_BEFORE_LAUNCH_KINDS,
+    SEAT_BOOTSTRAP_KINDS,
     LaunchBeforeContainment,
     launch_order_violation,
 )
@@ -117,10 +119,12 @@ class PartitionRoutingTest(unittest.TestCase):
             MUST_RUN_BEFORE_LAUNCH_KINDS,
             {
                 "seat-claude-settings-env",
+                "seat-claude-settings-merge",
+                "seat-claude-hook-install",
                 "seat-runtime-residue-quarantine",
                 "seat-claude-workspace-trust",
                 "seat-service-decommission",  # T-5633
-            },
+            } | SEAT_BOOTSTRAP_KINDS,  # T-7770
         )
         self.assertEqual(LAUNCH_DEPENDENT_KINDS, {"timer-observe"})
         # the envelope itself is unchanged: the fires stay admitted kinds
@@ -249,6 +253,111 @@ class PartitionRoutingTest(unittest.TestCase):
                     {op.operation_id for op in plan.operations
                      if op.kind in EXECUTOR_KIND_CLASSES and op.operation_id not in routed},
                 )
+
+
+def _opted_in_plan(harness: str) -> PI.InstallPlan:
+    """T-7770: the fixture recovery plan with a seat_bootstrap block that opts recovery in (the block shape is the
+    instance manifest's), so its plan carries the bootstrap residue ops."""
+    real = yaml.safe_load((REPO_ROOT / "instance.yaml").read_text(encoding="utf-8"))
+    block = real["persona_installer"]["seat_bootstrap"]
+    block["personas"] = {"recovery": {}}
+    doc = _manifest_dict()
+    doc["persona_installer"]["seat_bootstrap"] = block
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "instance.yaml"
+        path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        return PI.PersonaInstaller(REPO_ROOT).plan(
+            PI.Manifest.load(path), "recovery", harness_override=harness, root=Path("/projection")
+        )
+
+
+def _partition_summary(plan: PI.InstallPlan) -> dict:
+    broker, residue = partition_installer_plan(plan)
+    return {
+        "admitted": [op.operation_id for op in broker.operations],
+        "residue": [op.operation_id for op in residue],
+        "routed": sorted(launch_routed_operation_ids(plan)),
+    }
+
+
+class BootstrapBeforeLaunchTest(unittest.TestCase):
+    """T-7770: the seat_bootstrap kinds must run before launch, so the partition routes an opted-in seat's
+    launches (either harness) into the residue behind them instead of leaving codex launches broker-run
+    ahead of the bootstrap residue."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.codex = _plan("codex")
+        cls.claude = _plan("claude")
+        cls.codex_opt = _opted_in_plan("codex")
+        with tempfile.TemporaryDirectory() as work:  # the real opted-in herald plan (claude profile executable declared)
+            cls.claude_opt = _boot_tests._plan_for("herald", {"herald": {}}, Path(work))
+
+    def _index(self, plan, kinds):
+        order = [(op.operation_id, op.kind) for op in effective_broker_order(plan)]
+        return [i for i, (_id, kind) in enumerate(order) if kind in kinds]
+
+    def test_an_opted_in_codex_plan_orders_every_bootstrap_op_before_the_first_launch(self) -> None:
+        self.assertTrue(_kinds(self.codex_opt.operations) and set(_kinds(self.codex_opt.operations)) & SEAT_BOOTSTRAP_KINDS)
+        self.assertNotIn("seat-service-decommission", _kinds(self.codex_opt.operations))  # no other routing trigger
+        boot = self._index(self.codex_opt, SEAT_BOOTSTRAP_KINDS)
+        launch = self._index(self.codex_opt, LAUNCH_KINDS)
+        self.assertTrue(boot and launch)
+        self.assertLess(max(boot), min(launch))
+        broker, residue = partition_installer_plan(self.codex_opt)
+        for kind in ROUTED_KINDS:
+            self.assertNotIn(kind, _kinds(broker.operations))
+            self.assertIn(kind, _kinds(residue))
+        refuse_launch_before_containment(self.codex_opt)
+
+    def test_the_old_kind_set_left_those_launches_ahead_of_the_bootstrap(self) -> None:
+        # anti-vacuity: under the pre-T-7770 kind set the same plan routes nothing and the invariant-shaped
+        # order check fails, so the test above is red for the right reason
+        from tools.host_control import planner
+
+        with mock.patch.object(planner, "MUST_RUN_BEFORE_LAUNCH_KINDS", MUST_RUN_BEFORE_LAUNCH_KINDS - SEAT_BOOTSTRAP_KINDS):
+            self.assertEqual(launch_routed_operation_ids(self.codex_opt), frozenset())
+            order = [(op.operation_id, op.kind) for op in effective_broker_order(self.codex_opt)]
+        self.assertIsNotNone(launch_order_violation(order, selected_harness="codex"))
+
+    def test_a_bootstrap_op_after_a_launch_is_refused(self) -> None:
+        for plan in (self.codex_opt, self.claude_opt):
+            order = [(op.operation_id, op.kind) for op in effective_broker_order(plan)]
+            moved = next(item for item in order if item[1] in SEAT_BOOTSTRAP_KINDS)
+            order.remove(moved)
+            order.append(moved)
+            self.assertIn(moved[0], launch_order_violation(order, selected_harness=plan.selected_harness))
+
+    def test_an_opted_in_claude_plan_still_passes_and_routes_behind_the_bootstrap(self) -> None:
+        boot = self._index(self.claude_opt, SEAT_BOOTSTRAP_KINDS)
+        launch = self._index(self.claude_opt, LAUNCH_KINDS)
+        self.assertTrue(boot and launch)
+        self.assertLess(max(boot), min(launch))
+        refuse_launch_before_containment(self.claude_opt)
+
+    def test_a_non_opted_plan_partition_is_unchanged(self) -> None:
+        # the pre-change oracle: the same partition under the pre-T-7770 kind set (a non-opted plan carries
+        # no bootstrap op, so the added kinds can match nothing)
+        from tools.host_control import planner
+
+        old = MUST_RUN_BEFORE_LAUNCH_KINDS - SEAT_BOOTSTRAP_KINDS
+        for name, plan in (("codex", self.codex), ("claude", self.claude)):
+            with self.subTest(plan=name):
+                self.assertFalse(set(_kinds(plan.operations)) & SEAT_BOOTSTRAP_KINDS)
+                now = _partition_summary(plan)
+                with mock.patch.object(planner, "MUST_RUN_BEFORE_LAUNCH_KINDS", old):
+                    before = _partition_summary(plan)
+                self.assertEqual(json.dumps(now, sort_keys=True), json.dumps(before, sort_keys=True))
+        self.assertEqual(_partition_summary(self.codex)["routed"], [])
+
+    def test_the_bootstrap_kind_constant_matches_the_planner_buckets_and_the_producer(self) -> None:
+        from tools import persona_installer_bootstrap as boot
+        from tools.host_control import planner
+
+        self.assertEqual(SEAT_BOOTSTRAP_KINDS, frozenset(planner._BOOTSTRAP_FIXED_TAILS) | planner._BOOTSTRAP_FREE_TAIL_KINDS)
+        self.assertEqual(SEAT_BOOTSTRAP_KINDS, boot.BOOTSTRAP_KINDS)
+        self.assertLessEqual(SEAT_BOOTSTRAP_KINDS, MUST_RUN_BEFORE_LAUNCH_KINDS)
+        self.assertFalse(SEAT_BOOTSTRAP_KINDS & set(EXECUTOR_KIND_CLASSES))  # residue kinds, never admitted
 
 
 DECOMMISSION_ID = "service.ho-resumer.decommission"

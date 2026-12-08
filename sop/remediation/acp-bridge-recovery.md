@@ -58,7 +58,7 @@ read the log file. (This red herring cost a misdiagnosis in T-2038.)
 ## Recommended remediation
 
 Run as the agent's own user (`sudo -u <agent> bash -c '... XDG_RUNTIME_DIR=/run/user/$(id -u) ...'`).
-Probe the substrate first (`feedback_verify_foreign_agent_substrate_before_live_mutation`):
+Probe the substrate first (never mutate another agent's live substrate on an assumed shape):
 confirm the unit name and the running invocation before acting.
 
 0. **PRE-FLIGHT if you are running this on your own seat — confirm the wedged session is

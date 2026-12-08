@@ -138,6 +138,12 @@ _MAX_DRIVE_STEPS = 12
 # observe()/reconcile() cycle) so one cycle, which can spin up to _MAX_DRIVE_STEPS // 2 loops, can
 # never trip the page alone; the page needs this many CONSECUTIVE cycles and fires once.
 VERIFY_LOOP_PAGE_THRESHOLD = 5
+# T-6789 (Recovery-decided option C): before an uncommitted episode is filed on a ``page`` route, the page
+# reading must repeat. A transient not-live reading then files to the recovered candidate with no page
+# instead of committing the requester route. Unknown (evidence-fault) readings count toward neither
+# the streak nor its reset. N consecutive page readings confirm; K readings of any kind cap the wait.
+PAGE_CONFIRM_N = 2
+PAGE_DEFER_CAP_K = 6
 INGESTED_KEYS_KEPT = 256  # sample dedupe keys remembered per domain doc (BT3a)
 HEARTBEAT_PATH_ENV = "PANTHEON_ORG076_HEARTBEAT_PATH"
 
@@ -736,8 +742,17 @@ def reemit_orphan(spec: DetectorSpec, episode_id: str, *, ports: Ports | None = 
     ports = ports or Ports()
 
     def _do(doc, ep, path):
+        # T-7529: a re-emit is a fresh delivery, so every failure budget restarts, rebase_retries
+        # included. A carried-over count (> MAX_REBASE_RETRIES) made the first RE_ENTER fail outright
+        # and kept store_runner's stuck-delivery check erroring until a push succeeded.
         ep["delivery"].update(phase=NONE, commit_sha=None, orphaned_ticket_id=ep["delivery"].get("ticket_id"),
-                              ticket_id=None, push_failures=0, push_paged=False)
+                              ticket_id=None, push_failures=0, push_paged=False, rebase_retries=0,
+                              last_error=None)
+        # T-7541: the rebase controller's per-episode state is part of the OLD delivery too. A
+        # leftover file (reenter_count past drc.MAX_REENTERS) would otherwise make store_runner's
+        # stuck-delivery check error and the controller page RE-ENTER CAP on the fresh delivery.
+        from tools import delivery_rebase_controller as drc
+        drc.delete_state(episode_id, resolve_state_dir(state_dir) / "delivery-rebase")
         ep["state"] = OPEN
         _save(path, doc)
         _drive(doc, ep, spec, path, ports)
@@ -812,6 +827,25 @@ def _mark_verified(doc, ep, path, ticket_id, ports: Ports) -> None:
     ports.kill_hook("after_verified_persist")
 
 
+def _merge_unknown_seen(seen: list, new: list) -> list:
+    """Accumulate (name, reason) across a deferral: latest reason per name, most recent 3 kept."""
+    merged = {n: why for n, why in seen}
+    for n, why in new:
+        merged.pop(n, None)  # re-insert so recency order tracks the latest reading
+        merged[n] = why
+    return [[n, why] for n, why in list(merged.items())[-3:]]
+
+
+def _unknown_clause(reasons: list) -> str:
+    """Bounded '; unknown liveness: name (reason), ...' naming the candidates behind a cap page
+    (T-6789) so the operator fixes the evidence. At most 3 candidates, reasons cut to 80 chars."""
+    if not reasons:
+        return ""
+    shown = [f"{n} ({str(why)[:80]})" for n, why in reasons[:3]]
+    more = f", +{len(reasons) - 3} more" if len(reasons) > 3 else ""
+    return "; unknown liveness: " + ", ".join(shown) + more
+
+
 def _step_none(doc, ep, spec, path, ports: Ports, repo: Path) -> bool:
     lk = _episode_corpus.lookup_episode(ep["episode_id"], repo=repo, fetch=ports.fetch, git=ports.git)
     if lk.status == _episode_corpus.UNKNOWN:  # fail closed (amendments A/B): file nothing
@@ -826,14 +860,40 @@ def _step_none(doc, ep, spec, path, ports: Ports, repo: Path) -> bool:
         return True
     page_alert: list[tuple[str, str]] = []
     route = _route(ep, spec, ports, page=lambda subject, body: page_alert.append((subject, body)))
-    page_notified = ep["delivery"].get("route_page_notified", False)
+    d0 = ep["delivery"]
+    page_notified = d0.get("route_page_notified", False)
+    deferral: dict = {}
+    page_reason = None
+    # T-6789: confirm a page route before committing it. Only episodes that never attempted a file
+    # (flag present and False); a T-6022 NONE-retry or a legacy record skips this, so a failed file
+    # followed by a retry neither recounts nor re-pages.
+    if route["kind"] == "page" and not page_notified and "route_page_notified" in d0:
+        # One reading per RUNNER cycle (T-6789 review): run_cycle drives an episode several times
+        # (observe -> resume -> reconcile) off one health snapshot. Same precedent as _step_verify:
+        # the cycle token when set; with no token (tests, direct callers) every drive is a cycle,
+        # which is safe because a deferring drive stops (returns False) so it counts at most once.
+        token = ports.cycle_token
+        if token is not None and d0.get("deferral_cycle_token") == token:
+            return False  # already read this cycle: no count, no page, no file (a live route never gets here)
+        streak = int(d0.get("page_streak", 0)) + (0 if route.get("unknown") else 1)
+        cycles = int(d0.get("deferral_cycles", 0)) + 1
+        seen = _merge_unknown_seen(d0.get("unknown_seen") or [], route.get("unknown_reasons") or [])
+        deferral = {"page_streak": streak, "deferral_cycles": cycles, "unknown_seen": seen,
+                    "deferral_cycle_token": token}
+        if streak < PAGE_CONFIRM_N:
+            if cycles < PAGE_DEFER_CAP_K:
+                _persist(doc, ep, path, last_error=None, **deferral)
+                return False  # stay in NONE; the next cycle takes another reading
+            page_reason = f"route unconfirmed after {PAGE_DEFER_CAP_K} readings" + _unknown_clause(seen)
+            deferral["page_reason"] = page_reason
     if route["kind"] == "page" and not page_notified:
         # Durable before the external notification: an abrupt death may lose one page, but can
         # never create an unbounded retry storm. The pending route is reconsidered next cycle.
-        _persist(doc, ep, path, route=route, route_page_notified=True)
+        _persist(doc, ep, path, route=route, route_page_notified=True, **deferral)
         ports.kill_hook("after_route_page_intent_persist")
         if page_alert:
-            ports.page(*page_alert[0])
+            subject, body = page_alert[0]
+            ports.page(subject, f"{body}; {page_reason}" if page_reason else body)
         page_notified = True
     ep["attempts"].append({"at": _iso(ports), "kind": "emit"})
     _persist(doc, ep, path, COMMIT_INFLIGHT, route=route,
@@ -1188,9 +1248,10 @@ def _route(ep: dict, spec: DetectorSpec, ports: Ports, *,
                                       any_live_fallback=spec.any_live_fallback)
     extra = {"excluded_subject": list(r.excluded_subject)} if r.excluded_subject else {}
     if r.target is None:
-        return existing or {"kind": "page", "target": spec.requester, "harness": spec.harness,
-                            "deferred": deferred,
-                            "refused_cross_account": list(r.refused_cross_account), **extra}
+        return {"kind": "page", "target": spec.requester, "harness": spec.harness,
+                "deferred": deferred, "unknown": r.unknown,
+                "unknown_reasons": [list(x) for x in r.unknown_reasons],
+                "refused_cross_account": list(r.refused_cross_account), **extra}
     return {"kind": r.kind, "target": r.target.name, "harness": r.target.harness, "deferred": deferred,
             "refused_cross_account": list(r.refused_cross_account), **extra}
 
@@ -1272,4 +1333,4 @@ def _file_argv(ep: dict, spec: DetectorSpec, route: dict, fields_path: Path) -> 
     return ["file", "--automated-filer", "episode_store", "--requester", spec.requester, "--target", _repair_ticket_target(route["target"]), "--title", title,
             "--labels", labels, "--serves", "ORG-076 fleet health-and-repair: one repair ticket per fault episode",
             "--project-id", "null", "--nearest-intent-ref", f"maintenance:fleet-health/{_slug(spec.subsystem, 40)}",
-            "--appetite", "5", "--ask", ask, "--no-push", "--repair-fields-json", str(fields_path)]
+            "--appetite", "5", "--appetite-source", "default", "--ask", ask, "--no-push", "--repair-fields-json", str(fields_path)]

@@ -29,7 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import yaml
+# T-7449: PyYAML is imported lazily (is_telegram_receiver only) so launch_block, which the
+# stdlib-only codex supervisor calls as its deep-sleep gate, never needs it.
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -164,6 +165,8 @@ def is_telegram_receiver(persona: str, *, manifest_path: Path | None = None) -> 
     bridge list). FAULT MEANS RECEIVER: an unreadable manifest or binding refuses the
     long sleep rather than risk silent message loss."""
     try:
+        import yaml
+
         from tools import codex_telegram_bridge
         from tools import persona_bringup
 

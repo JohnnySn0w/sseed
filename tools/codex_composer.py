@@ -117,13 +117,83 @@ def _text_runs(line: str) -> list[tuple[str, bool]]:
 #: codex's status footer, "model[ effort] \u00b7 <path>[ \u00b7 ...]": the LAST non-blank line of a
 #: codex screen. The path-shaped part (~ or /) keeps a typed line from passing as the footer.
 _FOOTER_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+[~/]")
+#: T-7393: codex 0.172 draws one key-hint row BELOW the status footer while the composer
+#: is empty ("\u2190 for agents \u00b7 ? for shortcuts", live capture 2026-12-01; it goes
+#: away once a draft is typed). Only that exact row may follow the footer.
+_HINT_ROW_RE = re.compile(r"^\s*(?:(?:\u2190 for agents \u00b7 )?\? for shortcuts(?:\s+\u26a0 \d+ warnings? \u00b7 f2 to view)?|\u26a0 \d+ warnings? \u00b7 f2 to view)\s*$")
+# T-7467: a codex 0.172 status footer may carry a thread title that wraps onto up to _FOOTER_MAX_CONT
+# indented continuation rows. Structural anchor: path-shaped first row, indented continuation rows,
+# and the mode tag (searched on the space-joined block rows, so it may itself wrap) ends the LAST row "\u00b7 Main [default]". The pattern text is identical in
+# health_export, submit_verify, codex_composer and appserver_supervise (test_codex172_dialogs pins the regex + constant; it pins the helper body only across the three tools/ copies).
+_FOOTER_MODE_TAG_RE = re.compile(r"(?:^|\s)(?:\u00b7\s+)?[\w.\-]+\s+\[[^\]\s]+\]\s*$")
+_FOOTER_MAX_CONT = 3
+
+
+def _footer_block_start(rows: list[str]) -> int | None:
+    """Index of the first row of the codex status footer that ENDS the plain rows, else None.
+
+    One row: _FOOTER_RE. Wrapped title: a path-shaped first row plus 1..3 indented continuation
+    rows (never composer- or footer-shaped) whose last row ends in the mode tag. The longest
+    block wins, so the composer must sit above its first row."""
+    n = len(rows)
+    for k in range(min(_FOOTER_MAX_CONT, n - 1), 0, -1):
+        first, cont = rows[n - 1 - k], rows[n - k:]
+        if (_FOOTER_RE.match(first)
+                and all(c[:1].isspace() and not c.lstrip().startswith("\u203a")
+                        and not _FOOTER_RE.match(c) for c in cont)
+                and _FOOTER_MODE_TAG_RE.search(" ".join(r.strip() for r in rows[n - 1 - k:]))):
+            return n - 1 - k
+    return n - 1 if n and _FOOTER_RE.match(rows[-1]) else None
+
+
+def _composer_bounds(escaped_pane: str | None) -> tuple[list[str], list[str], int, int] | None:
+    """(lines, plain, start, footer) of the codex composer region, else None.
+
+    ``start`` is the column-0 glyph row, ``footer`` the first row of the footer block;
+    the composer is ``lines[start:footer]``. None for every UNKNOWN shape documented on
+    codex_composer_state (T-7503: shared by codex_composer_text)."""
+    if not escaped_pane or "\x1b" not in escaped_pane:
+        return None
+    lines = escaped_pane.splitlines()
+    plain = [_ANY_ESC_RE.sub("", ln) for ln in lines]
+    nonblank = [i for i, ln in enumerate(plain) if ln.strip()]
+    if (len(nonblank) >= 2 and _HINT_ROW_RE.match(plain[nonblank[-1]])
+            and _footer_block_start([plain[i] for i in nonblank[:-1]]) is not None):
+        nonblank = nonblank[:-1]  # T-7393: the 0.172 hint row under the footer
+    first = _footer_block_start([plain[i] for i in nonblank])
+    if first is None:
+        return None
+    footer = nonblank[first]  # T-7467: first row of a (possibly wrapped) footer block
+    start = next((i for i in range(footer - 1, -1, -1)
+                  if plain[i].startswith(CODEX_COMPOSER_GLYPH)), None)
+    if start is None or footer - start > _COMPOSER_MAX_LINES:
+        return None
+    if any(plain[j].strip() and not plain[j][0].isspace()
+           for j in range(start + 1, footer)):
+        return None  # a transcript-shaped line inside the region
+    return lines, plain, start, footer
+
+
+def codex_composer_text(escaped_pane: str | None) -> str | None:
+    """T-7503: the plain text held in the composer (glyph dropped, rows joined by newline),
+    or None when the region is unreadable (the same cases as COMPOSER_UNKNOWN)."""
+    try:
+        b = _composer_bounds(escaped_pane)
+        if b is None:
+            return None
+        _lines, plain, start, footer = b
+        head = plain[start].split(CODEX_COMPOSER_GLYPH, 1)[1]
+        return "\n".join([head] + plain[start + 1:footer])
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def codex_composer_state(escaped_pane: str | None) -> str:
     """T-5806: is the codex composer empty, holding a draft, or unreadable?
 
     Input must be a ``capture-pane -e`` capture. The composer is bounded by the FOOTER:
-    the footer is the last non-blank line; the composer starts at the last column-0
+    the footer is the last non-blank line (or, codex 0.172, the line above a trailing
+    ``_HINT_ROW_RE`` row; T-7393); the composer starts at the last column-0
     ``\u203a`` line above it and runs down to the footer. Blank rows inside never end the
     scan (a pasted draft may start with, or hold, an empty row), and an indented ``\u203a`` is
     just content. EMPTY needs EVERY non-space char in that region to be SGR-dim (codex
@@ -134,21 +204,10 @@ def codex_composer_state(escaped_pane: str | None) -> str:
     that is not the last non-blank line, no column-0 glyph line, a column-0 line that is
     not a glyph line inside the region, an oversized region, malformed SGR, or any error."""
     try:
-        if not escaped_pane or "\x1b" not in escaped_pane:
+        bounds = _composer_bounds(escaped_pane)
+        if bounds is None:
             return COMPOSER_UNKNOWN
-        lines = escaped_pane.splitlines()
-        plain = [_ANY_ESC_RE.sub("", ln) for ln in lines]
-        nonblank = [i for i, ln in enumerate(plain) if ln.strip()]
-        if not nonblank or not _FOOTER_RE.match(plain[nonblank[-1]]):
-            return COMPOSER_UNKNOWN
-        footer = nonblank[-1]
-        start = next((i for i in range(footer - 1, -1, -1)
-                      if plain[i].startswith(CODEX_COMPOSER_GLYPH)), None)
-        if start is None or footer - start > _COMPOSER_MAX_LINES:
-            return COMPOSER_UNKNOWN
-        if any(plain[j].strip() and not plain[j][0].isspace()
-               for j in range(start + 1, footer)):
-            return COMPOSER_UNKNOWN  # a transcript-shaped line inside the region
+        lines, _plain, start, footer = bounds
         seen_glyph = False
         content: list[tuple[str, bool]] = []
         for ch, dim in _text_runs(lines[start]):

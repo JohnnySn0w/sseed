@@ -39,6 +39,13 @@ class QuotaRig:
         live = mock.patch.object(rc, "_match_live_binding", return_value=(self.primary, 1, []))
         live.start()
         tc.addCleanup(live.stop)
+        # T-7294: this rig exercises subscription selection, so model a converged
+        # codex hook and leave missing/trust cases to the planned-swap gate suite.
+        containment = mock.patch.object(
+            persona_bringup, "_codex_containment_ready", return_value=(True, "")
+        )
+        containment.start()
+        tc.addCleanup(containment.stop)
         mailbox.provision(self.primary.mailbox)
         self.results: dict[str, object] = {}
         self.calls: list[str] = []

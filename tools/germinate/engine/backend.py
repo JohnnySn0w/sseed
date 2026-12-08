@@ -75,6 +75,7 @@ SIM_PRIVILEGE_CEILING: frozenset[str] = frozenset({"none", "seat", "root"})
 #: Resolved roots under any of these are refused outright.
 PRODUCTION_PREFIXES: tuple[str, ...] = (
     "/var/lib/pantheon",
+    "/var/lib/pantheon-germinate",  # T-7445: the standing tree's production root
     "/run/pantheon",
     "/opt/pantheon",
     "/etc",
@@ -83,13 +84,19 @@ PRODUCTION_PREFIXES: tuple[str, ...] = (
     "/sys",
 )
 _STATE_PANTHEON = (".local", "state", "pantheon")
-_SEAT_SCOPE_RE = re.compile(r"^seat-[a-z][a-z0-9_-]{0,31}$")
+_SEAT_SCOPE_RE = re.compile(r"^seat-[a-z][a-z0-9_-]{0,31}\Z")
 
 KILL_POINTS = ("after-intent", "after-execute", "after-receipt", "after-manifest", "after-record")
 
 
 class BackendRefused(RuntimeError):
     """A host backend refused a root, scope or op (T-5940: the base the engine catches)."""
+
+
+class ObservationRefused(BackendRefused):
+    """A handler could not read what a plan or check observes (T-7712): the engine turns it into the typed
+    ``observation-refused`` refusal. A component bridges its own read error to this; the engine never imports
+    a component's exception."""
 
 
 class SimRootRefused(BackendRefused):
@@ -167,7 +174,7 @@ class EffectHandler(Protocol):
 
     def can_rollback(self, mutation: MutationRecord) -> PreflightResult: ...
 
-    def rollback_mutation(self, mutation: MutationRecord) -> None: ...
+    def rollback_mutation(self, mutation: MutationRecord) -> str | None: ...
 
     def dump_state(self) -> Mapping[str, Any]: ...
 
@@ -315,8 +322,10 @@ class HostBackend(Protocol):
     (tools/germinate/seat_backend/backend.py) satisfy it structurally.
     ``privilege_ceiling`` (the op privileges the backend may actuate) and
     ``bound_account`` (the one owner it serves, or None for any) are the
-    interface the S7 actuation-time privilege check (T-5941) reads; the engine
-    does not read them yet."""
+    interface the S7 actuation-time privilege check (T-5941) reads. A backend
+    may also declare an optional ``service_account`` (a system-scope service
+    identity; read via getattr default None, T-6758): see engine/privilege.py
+    C4/C6/C7."""
 
     root: Path
     op_registry: OpRegistry
@@ -356,7 +365,7 @@ class HostBackend(Protocol):
 
     def can_rollback(self, mutation: MutationRecord) -> PreflightResult: ...
 
-    def rollback_mutation(self, mutation: MutationRecord) -> None: ...
+    def rollback_mutation(self, mutation: MutationRecord) -> str | None: ...
 
 
 @dataclass
@@ -371,6 +380,10 @@ class Faults:
 
 
 class SimulatedHostBackend:
+    #: T-6738: the published-standing tree this backend may READ (engine/standing.py; None = off). Opt-in: a test
+    #: that wants the cross-principal read sets it (or hands the Engine a StandingConfig); nothing else changes.
+    standing_root: Path | None = None
+
     def __init__(
         self,
         root: Path,
@@ -626,11 +639,11 @@ class SimulatedHostBackend:
         hook = getattr(handler, "can_rollback_for_run", None)
         return hook(mutation, run_id) if hook is not None else handler.can_rollback(mutation)
 
-    def rollback_mutation(self, mutation: MutationRecord) -> None:
+    def rollback_mutation(self, mutation: MutationRecord) -> str | None:
         if mutation.operation_id in self.faults.rollback_fail:
             raise OperationFailed(f"injected failure rolling back {mutation.operation_id}")
         try:
-            self.handler(mutation.kind).rollback_mutation(mutation)
+            observed = self.handler(mutation.kind).rollback_mutation(mutation)  # T-6850: an optional str, else None
         except BaseException as exc:
             # an undo that changed the simulated host and then raised (T-5830 R2-1) must
             # leave that partial change durable, as a real host would. If that save also
@@ -643,3 +656,4 @@ class SimulatedHostBackend:
                 exc.add_note(f"simulated host save after the failed undo also failed: {type(save_exc).__name__}: {save_exc}")
             raise
         self.save()
+        return observed if isinstance(observed, str) else None

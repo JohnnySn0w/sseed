@@ -44,6 +44,8 @@ if __package__ in (None, ""):
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools import persona_installer_bootstrap as _boot  # noqa: E402
+from tools.persona_installer import _claude_mcp_needs_python_dep  # noqa: E402
 from tools.persona_installer import (  # noqa: E402
     ActorContext,
     ApplyReceipt,
@@ -54,6 +56,8 @@ from tools.persona_installer import (  # noqa: E402
     InstallerError,
     InstallPlan,
     LocalHostBackend,
+    MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS,
+    MAILBOX_WAKE_COMMENT_ADOPTION_PERSONAS,
     Manifest,
     OperationFailed,
     PreflightResult,
@@ -84,6 +88,7 @@ FALLBACK_NOTICE = (
     "germinate engine (germinate install --seat <account> --live, T-6167). Converging a live "
     "seat (--only/staged) stays here until T-5930."
 )
+MAILBOX_WAKE_COMMENT_ADOPTION_FLAG = "--adopt-mailbox-wake-comment-drift"
 
 
 def _emit_fallback_notice() -> None:
@@ -122,6 +127,23 @@ def collect_preflight_problems(
 # distinct "deferred" state below. execute keeps the probe unchanged.
 WRITING_PREFLIGHT_KINDS = frozenset({"mailbox-writable-root-check"})
 PROBE_DEFERRED_DETAIL = "probe deferred to execute (would write)"
+
+# T-7753: phase-aware dry run. A phase-2 refusal whose cause is "the artifact phase 1 installs is not
+# there yet" is DEFERRED (not refused) when phase 1 will actually run. Closed set of
+# (kind, classification) pairs that mean exactly that; any other classification on these kinds, and
+# every other kind, stays refused (fail closed). harness-check is further limited to the claude command.
+# Each pair maps to the bootstrap kind that supplies the missing artifact; it must itself be going to act.
+PHASE1_ABSENCE_PAIRS = {
+    ("harness-check", "harness"): _boot.NPM_KIND,                       # "claude missing" (PATH lookup)
+    ("claude-mcp-server-check", "dependency-missing"): _boot.PIP_USER_KIND,  # `mcp` not importable
+}
+# Workflows whose dry run is phase-aware. T-7769: stage_disabled now runs ALL phase-1 ops (verified)
+# before the dependent preflight, exactly as apply does, so stage-prefix defers like all-in-one.
+# staged-activate only re-verifies phase 1 (it never runs it); on a staged seat nothing acts, so its
+# deferral is a no-op there and the dry run stays as it was.
+PHASED_WORKFLOWS = frozenset({"all-in-one", "reconcile-keep-going", "staged-activate", "stage-prefix"})
+PHASE1_DEFERRED_DETAIL = "checked after seat bootstrap (phase 1)"
+PHASE1_DEFERRED_CLASSIFICATION = "deferred-after-bootstrap"
 
 
 def _verdict(operation_id: str, kind: str, state: str, classification: str, detail: str) -> dict[str, Any]:
@@ -196,7 +218,62 @@ def preflight_verdicts(
             _verdict(operation.operation_id, operation.kind, "pass" if result.ok else "refused",
                      result.classification, result.detail)
         )
-    return verdicts
+    if workflow not in PHASED_WORKFLOWS:
+        return verdicts
+    return _defer_after_bootstrap(plan, verdicts, scopes)
+
+
+def _defer_after_bootstrap(
+    plan: InstallPlan, verdicts: list[dict[str, Any]], scopes: Any
+) -> list[dict[str, Any]]:
+    """T-7753: make the dry run phase-aware without simulating or mutating anything. Only when the
+    in-scope plan has a bootstrap op that will ACT (it preflighted ok and is not already "matching") are
+    the phase-1-dependent absence refusals turned into the non-failing "deferred" state. A plan with no
+    bootstrap op, or an already-bootstrapped seat, is returned untouched."""
+    by_id = {v["operation_id"]: v for v in verdicts}
+    in_scope = [o for o in plan.operations if o.execution_scope in scopes]
+    acting = [
+        o for o in in_scope
+        if o.kind in _boot.BOOTSTRAP_KINDS
+        and by_id.get(o.operation_id, {}).get("state") == "pass"
+        and by_id[o.operation_id]["classification"] != "matching"
+    ]
+    if not acting:
+        return verdicts
+    ops = {o.operation_id: o for o in in_scope}
+    out = []
+    for v in verdicts:
+        op = ops.get(v["operation_id"])
+        if (
+            op is not None
+            and v["state"] == "refused"
+            and op.kind not in _boot.BOOTSTRAP_KINDS
+            and _supplied_by_acting_phase1(op, v["classification"], acting)
+        ):
+            v = _verdict(v["operation_id"], v["kind"], "deferred", PHASE1_DEFERRED_CLASSIFICATION,
+                         PHASE1_DEFERRED_DETAIL)
+        out.append(v)
+    return out
+
+
+def _supplied_by_acting_phase1(op: Any, classification: str, acting: Sequence[Any]) -> bool:
+    """True only when this refusal is exactly "the artifact an ACTING phase-1 op installs is absent"."""
+    supplier = PHASE1_ABSENCE_PAIRS.get((op.kind, classification))
+    if supplier is None:
+        return False
+    if op.kind == "harness-check":
+        # the npm kind also installs bun; only the claude install supplies the claude command
+        return op.target == "claude" and any(o.operation_id == _boot.CLAUDE_NPM_OP_ID for o in acting)
+    if op.kind == "claude-mcp-server-check":
+        # the pip op installs `mcp` for ONE interpreter in ONE home; this server must use that pair
+        needed = _claude_mcp_needs_python_dep(str(op.desired.get("expected", "")))
+        return needed is not None and any(
+            o.kind == supplier
+            and o.desired.get("interpreter") == needed
+            and o.desired.get("home") == op.desired.get("home")
+            for o in acting
+        )
+    return False
 
 
 # desired keys naming another operation this one relies on having run (T-6099 review).
@@ -268,10 +345,30 @@ def build_plan(
     repo_root: Path = REPO_ROOT,
     root: Path = Path("/"),
     maintenance_bypass: bool = False,
+    adopt_mailbox_wake_comment_drift: bool = False,
     workflow: str = "all-in-one",
     only: Sequence[str] | None = None,
     live_probe: Callable[[str], bool] | None = None,
 ) -> tuple[PersonaInstaller, InstallPlan, Manifest]:
+    if adopt_mailbox_wake_comment_drift:
+        requested = None if only is None else [item.strip() for item in only]
+        if workflow != "all-in-one":
+            raise ApplyRefused(
+                f"{MAILBOX_WAKE_COMMENT_ADOPTION_FLAG} applies to the all-in-one workflow only"
+            )
+        if persona not in MAILBOX_WAKE_COMMENT_ADOPTION_PERSONAS:
+            raise ApplyRefused(
+                f"{MAILBOX_WAKE_COMMENT_ADOPTION_FLAG} is limited to codex and watchman"
+            )
+        if (
+            requested is None
+            or len(requested) != len(MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS)
+            or set(requested) != set(MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS)
+        ):
+            raise ApplyRefused(
+                f"{MAILBOX_WAKE_COMMENT_ADOPTION_FLAG} requires --only exactly "
+                + ",".join(MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS)
+            )
     if only is not None and workflow != "all-in-one":
         raise ApplyRefused("--only applies to the all-in-one workflow only")
     manifest = Manifest.load(manifest_path)
@@ -279,6 +376,8 @@ def build_plan(
     # T-5475: the flag is a plan input (digest-bound); only passed when set so every default
     # call is the exact pre-T-5475 call
     extra: dict[str, bool] = {"maintenance_bypass": True} if maintenance_bypass else {}
+    if adopt_mailbox_wake_comment_drift:
+        extra["adopt_mailbox_wake_comment_drift"] = True
     # T-6140: --only plans on an already-live seat drop the periodic enables' bootstrap edges.
     # Probed only for --only (full plans/digests stay byte-identical); a probe error or no
     # probe means fresh edges. The bool is digest-bound through the enables' `after`.
@@ -289,6 +388,8 @@ def build_plan(
             live = False
         if live:
             extra["consume_timer_live"] = True
+    if only is not None:
+        extra["scoped_only"] = True  # T-6844: bootstrap-independent periodics drop their edges
     plan = installer.plan(manifest, persona, harness_override=harness, root=root, **extra)
     if workflow == "reconcile-keep-going":
         keep_ids = {
@@ -395,6 +496,30 @@ def _default_backend() -> HostBackend:
     return LocalHostBackend(command_timeout=30, timed_fire_timeout=240)
 
 
+def _mailbox_wake_adoption_recipe(
+    plan: InstallPlan, *, receipt_id: str | None = None
+) -> dict[str, Any]:
+    only = ",".join(MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS)
+    base = (
+        f"python3 tools/persona_installer.py apply --persona {plan.persona} "
+        f"{MAILBOX_WAKE_COMMENT_ADOPTION_FLAG} --only {only}"
+    )
+    return {
+        "source_revision": plan.provenance.get("source_revision", "unknown"),
+        "run_as_account": plan.account,
+        "dry_run": base,
+        "execute": f"{base} --execute --plan-digest {plan.digest}",
+        "expected_operation_ids": list(MAILBOX_WAKE_COMMENT_ADOPTION_OP_IDS),
+        "expected_changed": 2,
+        "receipt_required": True,
+        "verify": f"python3 tools/persona_installer.py verify-seat --persona {plan.persona}",
+        "rollback": (
+            f"python3 tools/persona_installer.py rollback --persona {plan.persona} "
+            f"--receipt {receipt_id or '<receipt-id>'}"
+        ),
+    }
+
+
 def dry_run(
     manifest_path: Path,
     persona: str,
@@ -407,6 +532,7 @@ def dry_run(
     euid: int | None = None,
     uid_of: Callable[[str], int | None] = _account_uid,
     maintenance_bypass: bool = False,
+    adopt_mailbox_wake_comment_drift: bool = False,
     only: Sequence[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Plan + full preflight. Never mutates (see the module docstring and
@@ -418,6 +544,7 @@ def dry_run(
     _installer, plan, _manifest = build_plan(
         manifest_path, persona, harness=harness, repo_root=repo_root, root=root,
         maintenance_bypass=maintenance_bypass, workflow=workflow, only=only,
+        adopt_mailbox_wake_comment_drift=adopt_mailbox_wake_comment_drift,
         live_probe=_live_probe(backend),
     )
     require_target_account(plan, euid=euid, uid_of=uid_of)
@@ -448,14 +575,22 @@ def dry_run(
         "credential_resolution": [dict(item) for item in credentials.entries],
         "credential_warnings": credential_warnings,
         "ok": not problems and not credential_warnings,
+        **(
+            {"staged_operations": [item.operation_id for item in _installer._staged_operations(plan)]}
+            if workflow == "stage-prefix" and _installer is not None
+            else {}
+        ),
         "next": (
             f"re-run with --execute --plan-digest {plan.digest}"
             + (f" --only {','.join(only)}" if only is not None else "")
+            + (f" {MAILBOX_WAKE_COMMENT_ADOPTION_FLAG}" if adopt_mailbox_wake_comment_drift else "")
             + " to apply exactly this plan"
             if not problems and not credential_warnings
             else "resolve the problems above; nothing was changed"
         ),
     }
+    if adopt_mailbox_wake_comment_drift:
+        report["operator_recipe"] = _mailbox_wake_adoption_recipe(plan)
     return (0 if not problems and not credential_warnings else 1), report
 
 
@@ -527,6 +662,7 @@ def execute(
     euid: int | None = None,
     uid_of: Callable[[str], int | None] = _account_uid,
     maintenance_bypass: bool = False,
+    adopt_mailbox_wake_comment_drift: bool = False,
     only: Sequence[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     _emit_fallback_notice()
@@ -536,6 +672,7 @@ def execute(
     installer, plan, manifest = build_plan(
         manifest_path, persona, harness=harness, repo_root=repo_root, root=root,
         maintenance_bypass=maintenance_bypass, workflow=workflow, only=only,
+        adopt_mailbox_wake_comment_drift=adopt_mailbox_wake_comment_drift,
         live_probe=_live_probe(backend),
     )
     require_target_account(plan, euid=euid, uid_of=uid_of)
@@ -573,9 +710,16 @@ def execute(
         "changed": report.changed,
         "errors": list(report.errors),
         "rollback": list(report.rollback),
+        "reason": report.reason,
+        "bootstrap_rolled_back": list(report.bootstrap_rolled_back),
+        "bootstrap_rollback_incomplete": list(report.bootstrap_rollback_incomplete),
         "receipt_id": report.receipt.receipt_id if report.receipt else None,
         "plan_sidecar": sidecar,
     }
+    if adopt_mailbox_wake_comment_drift:
+        summary["operator_recipe"] = _mailbox_wake_adoption_recipe(
+            plan, receipt_id=report.receipt.receipt_id if report.receipt else None
+        )
     return (0 if report.status in {"applied", "noop"} else 1), summary
 
 

@@ -40,6 +40,7 @@ from typing import Any, Callable, Final, Mapping, Sequence
 
 from tools import credential_proxy as _cp
 from tools import persona_installer_attest_evidence as ev
+from tools import persona_installer_proxy_refs as _pr
 from tools._organ_lifecycle import CommandResult, CommandRunner
 from tools.mailbox_onboard import HostIdentity, MailboxContext, acl_gaps, acl_is_exact, all_persona_bindings, parse_getfacl
 
@@ -108,6 +109,23 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+_STICKY_FLAGS = re.compile(r"[s-][s-]t")
+
+
+def sticky_paths(text: str) -> frozenset[str]:
+    """Paths whose getfacl ``# flags:`` line sets the sticky bit (``t`` in position 3). T-6836: derived HERE, from the
+    text this reader already holds, so the shared ``parse_getfacl`` (germinate rollback compares its entries by dict
+    equality) stays identical to main. A flags line is attributed to the preceding ``# file:`` header."""
+    out: set[str] = set()
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("# file: "):
+            current = line[len("# file: "):]
+        elif line.startswith("# flags:") and current is not None and _STICKY_FLAGS.fullmatch(line.split(":", 1)[1].strip()):
+            out.add(current)
+    return frozenset(out)
+
+
 def classify_mailbox(
     *,
     member_ok: bool,
@@ -117,12 +135,16 @@ def classify_mailbox(
     own_paths: Sequence[str],
     own_parsed: Mapping[str, dict],
     siblings: Mapping[str, tuple[Sequence[str], Mapping[str, dict]]],
+    own_sticky: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[str, ...]]:
     """(status, gaps). Pure. An unobserved path is ``unobservable`` (not a gap); a non-member is
     ``not-member``; otherwise ``acl_gaps`` (effective rwx, access + default) decides: every group member on
     the seat's own maildir (receive) and this seat's account on each sibling maildir (send). The own maildir
     must also be EXACTLY the closed set (``acl_is_exact``): an extra principal, a named group or an unmodelled
-    line is a ``gap`` too (listed first). An account missing from the observed members contradicts ``member_ok``: ``gap``."""
+    line is a ``gap`` too (listed first). A sticky bit on the own ``new/`` is a ``gap`` (T-6836: it refuses the seat's
+    claim rename, so mail is silently not delivered; only when the seat account is not the hub/maildir
+    owner). Known residuals getfacl cannot show, so ``attested`` does not rule them out: immutable attrs
+    (chattr +i), LSM denials, read-only mounts and hub-traversal denials. An account missing from the observed members contradicts ``member_ok``: ``gap``."""
     if not member_ok:
         return "not-member", ()
     if not members:
@@ -145,6 +167,13 @@ def classify_mailbox(
     # the send-direction gap check. These gaps go FIRST so the evidence clip (_MAX_GAPS) can never drop them.
     gaps: list[str] = []
     closed = {member for member in members if member != owner}
+    for path in own_paths:
+        # T-6836: the seat's claim rename (tools/mailbox.py _claim, which swallows OSError: silent non-delivery) out of
+        # a sender-owned file in new/ is EPERM under a sticky bit (`# flags: --t`) unless the seat owns the directory
+        # or the file, so a seat account that IS the hub/maildir owner is not blocked. A sticky tmp/ or root is not a
+        # claim blocker, and the shared acl_is_exact deliberately does not read sticky (germinate cannot repair it).
+        if account != owner and path in own_sticky and path.rsplit("/", 1)[-1] == "new":
+            gaps.append(f"{path}: sticky bit set on own new/ (claim rename refused; mail silently not delivered)")
     for path in own_paths:
         if acl_is_exact(own_parsed, (path,), tuple(members), owner):
             continue
@@ -199,10 +228,12 @@ class MailboxAclReader:
         t = self.target
         return ev.MailboxAclEvidence(t.persona, t.account, str(t.hub), status, tuple(gaps), detail)
 
-    def _getfacl(self, paths: Sequence[str]) -> dict[str, dict]:
+    def _getfacl_text(self, paths: Sequence[str]) -> str:
         # fixed argv (absolute getfacl, -p): read-only; a nonzero rc for a missing path simply leaves it out
-        result = self._runner.run((GETFACL, "-p", *paths))
-        return parse_getfacl(result.stdout)
+        return self._runner.run((GETFACL, "-p", *paths)).stdout
+
+    def _getfacl(self, paths: Sequence[str]) -> dict[str, dict]:
+        return parse_getfacl(self._getfacl_text(paths))
 
     def observe(self) -> ev.MailboxAclEvidence:
         t = self.target
@@ -212,7 +243,9 @@ class MailboxAclReader:
                 return self._evidence("not-member", (), member_detail)
             members = tuple(self._host.group_members(t.group))
             own_paths = tuple(str(t.hub / t.persona / sub) if sub else str(t.hub / t.persona) for sub in MAILBOX_SUBDIRS)
-            own_parsed = self._getfacl(own_paths)
+            own_text = self._getfacl_text(own_paths)
+            own_parsed = parse_getfacl(own_text)
+            own_sticky = sticky_paths(own_text)
             siblings: dict[str, tuple[tuple[str, ...], dict[str, dict]]] = {}
             for name in t.siblings:
                 paths = tuple(str(t.hub / name / sub) if sub else str(t.hub / name) for sub in MAILBOX_SUBDIRS)
@@ -227,6 +260,7 @@ class MailboxAclReader:
             own_paths=own_paths,
             own_parsed=own_parsed,
             siblings=siblings,
+            own_sticky=own_sticky,
         )
         return self._evidence(status, gaps)
 
@@ -274,6 +308,19 @@ class CredentialGrantReader:
         # the account's real uid, cross-checked against the proxy's whoami uid; injected so tests never
         # resolve a real account
         self._uid_lookup: Callable[[str], int] = uid_lookup or (lambda name: pwd.getpwnam(name).pw_uid)
+
+    @classmethod
+    def from_binding(cls, seat: str, binding: Any, **kwargs: Any) -> "CredentialGrantReader":
+        """T-6792: build from a manifest ``PersonaBinding``; ``ref_map`` is the binding's DECLARED ``proxy_ref``
+        set (refs without one read ``unmapped`` and keep the capability check). Still dark: the constructor's
+        LIVE_ATTEST_SEATS pin applies, and ``ref_map`` may not be overridden here."""
+        return cls(
+            seat,
+            persona=binding.persona,
+            account=binding.account,
+            ref_map=_pr.credential_ref_map(binding.credential_refs),
+            **kwargs,
+        )
 
     def _get_json(self, path: str) -> Any:
         """One bounded GET (the only verb this class can send); any failure is ``_Unobservable``."""

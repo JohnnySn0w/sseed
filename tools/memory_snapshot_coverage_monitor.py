@@ -106,6 +106,13 @@ COVERED_SEATS: dict[str, dict] = {
         # itself the git repo the snapshot service commits. Check its HEAD.
         "repo": "/home/agent_secondhead/.claude/projects/-home-agent_secondhead/memory",
     },
+    # T-7520: Herald (account agent_herald). Standard per-seat snapshot timer; the unit + repo are
+    # created by the post-merge per-seat install, so a missing repo/timer before then is a finding.
+    "herald": {
+        "user": "agent_herald",
+        "timer": "pantheon-agent-state-snapshot.timer",
+        "repo": "/home/agent_herald/.local/state/pantheon/agent-state-history",
+    },
 }
 
 # Tunables (env-overridable).

@@ -35,7 +35,9 @@ VERDICT TABLE (``classify``; the order of evaluation IS the precedence):
   6. reach ok, ``current_status`` unreadable -> Unknown(``<cid>:status-unreadable``).
   7. ``suppressed`` -> SUPPRESSED (logged).
   8. ``not_configured`` with ``health_leg == absent`` (the collector synthesized it; the emitter measured
-     nothing) -> NOT_MEASURED (counted and surfaced in the runner's cycle line, never observed). This keys ONLY
+     nothing) -> NOT_MEASURED (counted and surfaced in the runner's cycle line, never observed), EXCEPT
+     (T-7578) when the domain's pending run / active episodes are ALL reachability faults (rows 4/5): reach
+     ok then feeds Healthy, so isolated restart blips cannot accumulate across days into an open or reopen. This keys ONLY
      on ``health_leg``: the moment an emitter reports (leg ``present``) row 12 applies, no code change.
   9. ``ready`` -> Healthy.   10. ``degraded`` -> Broken(``<cid>:degraded:<digest>``).
  11. ``unhealthy`` -> Broken(``<cid>:<first sorted reason key | unhealthy>:<digest>``).
@@ -397,6 +399,26 @@ def _slug_problem(domain: str, claimed: dict) -> "str | None":
     return None
 
 
+def _reach_fault(cid: str, fault_id: object) -> bool:
+    """T-7578: a reachability fault of component ``cid`` (rows 4/5): ``<cid>:collector-read-*`` or
+    ``session-bus-down:*``. Not ``status-unreadable`` (row 6, reach ok) and no status fault."""
+    return isinstance(fault_id, str) and (fault_id.startswith(f"{cid}:collector-read-")
+                                          or fault_id.startswith("session-bus-down:"))
+
+
+def _only_reach_faults(cid: str, state_dir) -> bool:
+    """T-7578: True when the domain has a pending run or an active episode, and EVERY one is a reachability
+    fault. Read-only (episode_store.load_domain); any read error is False (no healthy is fed: fail safe)."""
+    try:
+        doc = es.load_domain(domain_key(cid), state_dir)
+    except Exception:  # noqa: BLE001
+        return False
+    ids = [r.get("fault_id") for r in (doc.get("runs") or {}).values() if isinstance(r, dict)]
+    ids += [ep.get("fault_id") for ep in (doc.get("episodes") or {}).values()
+            if isinstance(ep, dict) and ep.get("state") != es.RESOLVED]
+    return bool(ids) and all(_reach_fault(cid, f) for f in ids)
+
+
 def feed(state: dict, *, path, now_epoch: float, ctx: Ctx, ports: "es.Ports", state_dir, runner_account: str,
          page_once: "Callable | None" = None, errors: "list | None" = None, log: Callable = _log) -> dict:
     """One runner cycle's worth of observes. Mutates ``state`` (enrollment); the caller saves it. Returns the
@@ -404,7 +426,7 @@ def feed(state: dict, *, path, now_epoch: float, ctx: Ctx, ports: "es.Ports", st
     enrolled = state.setdefault(STATE_KEY, {})
     snap = verdicts(path, now_epoch, ctx, enrolled)
     counts = {"fed": 0, **{k: 0 for k in _COUNT_KEYS}, "deduped": 0, "refused": 0, "unsubscribed": 0,
-              "source": snap.status}
+              "reach_cleared": 0, "source": snap.status}
     errs = errors if errors is not None else []
 
     def observe(spec, verdict, key=None):
@@ -436,6 +458,17 @@ def feed(state: dict, *, path, now_epoch: float, ctx: Ctx, ports: "es.Ports", st
                           f"{cid}: {problem}. Not fed; never truncated.")
             continue
         counts[o.kind] += 1
+        if o.kind == "not_measured" and _only_reach_faults(cid, state_dir):
+            # T-7578: reach ok IS a measurement of the only faults this domain can hold while its status is
+            # unmeasured. Without it, isolated no_service blips (a controller's normal session-end restart)
+            # accumulated across days into an open (n) and a stale-watch reopen chain (nh_run), because no
+            # healthy sample ever reset either counter. Fed ONLY when every pending run / active episode is
+            # a reachability fault, so an unmeasured sample can never close a status (degraded/unhealthy) one.
+            enrolled[cid] = o.info
+            observe(spec_for(cid, o.info, runner_account), es.Healthy(), key)
+            counts["reach_cleared"] += 1
+            counts["fed"] += 1
+            continue
         if o.verdict is None:
             log(f"{o.kind} {cid}: {o.note}")
             continue

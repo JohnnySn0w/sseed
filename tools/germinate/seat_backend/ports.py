@@ -31,6 +31,20 @@ from typing import Final, Mapping, Sequence
 from tools._organ_lifecycle import CommandRunner
 from tools.germinate.engine.backend import BackendRefused
 
+#: T-6738: the root-anchored published-standing tree both live backends READ (engine/standing_fs.py is the only
+#: reader/writer; it lives here, not in engine/, because the engine lints out production path literals).
+#: T-7445: NOT under /var/lib/pantheon. That tree is root:pantheon-shared 2775 (setgid + group write, and seats
+#: create their own dirs in it), so it fails standing_fs's ancestor check by design: any group member could
+#: rename a root-owned child and swap in its own. /, /var and /var/lib are root:root 0755; standing_fs.ensure_leaf
+#: (root, at bootstrap) lays the missing pantheon-germinate/ and standing/ anchor-owned 0755.
+STANDING_ROOT: Final = Path("/var/lib/pantheon-germinate/standing")
+
+#: T-6808: the ONE shared gate tree (ORG-080 C1) every live backend reads and writes its admission claims under, so a
+#: second admission from any scope or uid refuses. Same anchor as STANDING_ROOT (never under the group-writable
+#: /var/lib/pantheon, T-7445). Laid root-owned at bootstrap (leaf = <instance>/<component>, mode 1777); a backend
+#: never creates it (see shared_gates.py).
+GATES_ROOT: Final = Path("/var/lib/pantheon-germinate/gates")
+
 #: persona -> its literal pin. T-5940 lands dark: every value is False.
 LIVE_ACTUATION_ENABLED: Final = MappingProxyType({"artisan": False})
 

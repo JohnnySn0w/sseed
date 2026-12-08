@@ -7,6 +7,7 @@
 # Exit codes: 10 usage, 20 file checks, 21 owner, 23 name already present,
 #   24 rollback copy malformed, 30 pre-mv verification failed.
 set -euo pipefail
+set +x
 export LC_ALL=C
 umask 077
 G=/usr/bin/grep
@@ -16,10 +17,10 @@ die() { echo "STOP: $2" >&2; exit "$1"; }
 ENVF=""; VARNAME=""; RB=""; OWNER=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --env-file) ENVF=${2-}; shift 2 ;;
-    --var)      VARNAME=${2-}; shift 2 ;;
-    --rollback) RB=${2-}; shift 2 ;;
-    --owner)    OWNER=${2-}; shift 2 ;;
+    --env-file) [ $# -ge 2 ] || die 10 "missing value for --env-file"; ENVF=$2; shift 2 ;;
+    --var)      [ $# -ge 2 ] || die 10 "missing value for --var"; VARNAME=$2; shift 2 ;;
+    --rollback) [ $# -ge 2 ] || die 10 "missing value for --rollback"; RB=$2; shift 2 ;;
+    --owner)    [ $# -ge 2 ] || die 10 "missing value for --owner"; OWNER=$2; shift 2 ;;
     *) die 10 "unknown argument" ;;
   esac
 done
@@ -37,10 +38,17 @@ for f in "$ENVF" "$RB"; do
   { [ -f "$f" ] && [ ! -L "$f" ]; } || die 20 "not a regular non-symlink file"
   [ "$(stat -c '%U %h' -- "$f")" = "$OWNER 1" ] || die 20 "file must be owned by $OWNER with link count 1"
 done
+[ "$(stat -c '%a' -- "$ENVF")" = 600 ] || die 20 "env file must have mode 600"
 { [ "$(cnt_l "$RB")" = 1 ] && [ "$(cnt_e "$PAT" "$RB")" = 1 ]; } || die 24 "rollback copy is not exactly one assignment line"
 [ "$(cnt_f "$VARNAME" "$ENVF")" = 0 ] || die 23 "env file already mentions the name"
+if [ -s "$ENVF" ]; then
+  LASTHEX=$(tail -c2 -- "$ENVF" | od -An -tx1 | tr -d ' \n')
+  case "$LASTHEX" in
+    *5c|5c0a) die 20 "env file last line ends in a backslash" ;;
+  esac
+fi
 
-TMP=$(mktemp "$ENVF.restore.XXXXXX")
+TMP=$(mktemp "$ENVF.restore.XXXXXX") || die 30 "could not create temporary file"
 trap 'rm -f -- "$TMP"' EXIT
 
 cat -- "$ENVF" > "$TMP"

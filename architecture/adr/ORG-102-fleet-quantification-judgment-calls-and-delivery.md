@@ -91,3 +91,22 @@ Ratified by the operator via Telegram 13201 (2026-11-09). Decision item 2's fiel
 3. `ref` accepts one or more of `T-NNNN`, `repo#PR`, or a 7-40 hex commit sha, comma-separated.
 
 Why: in the 2026-10-09..11-09 WARN month 26% of structured lines were malformed, flat, and about two-thirds of those were legitimate citations the literal grammar could not express. Enforcing the literal grammar would push seats to drop citations, a P4 traceability loss. The WARN-to-REFUSE sentence is unchanged: the flip happens only when the re-measured malformed rate is under 10% (T-6300) and this amendment is ratified (now true). Draft: mason on T-4819 (2026-11-09).
+
+## Amendment 2026-12-07 (Proposed) — DECISIONS-line grammar, second widening (T-7779)
+
+**Status:** Proposed by Orchestrator on 2026-12-07. It takes effect only when the operator ratifies it, through the same gate as the 2026-11-09 amendment. Decision item 2's field descriptions widen again, and no other decision changes:
+
+1. **`ref` may be a code anchor**, alone or alongside the existing tokens. A code anchor names a real file in the repo the line concerns, or carries a repo prefix for another repo. It may add a line, a line range or a symbol, and it counts as the ref class "code". Placeholder words (`n/a`, `none`) are not anchors, and `#` stays reserved for PRs. `T-NNNN`, `repo#PR` and commit shas keep their classes.
+2. **`via` accepts a locating qualifier after a valid base id**, beyond the 2026-11-09 section qualifiers. Examples: `ORG-107 A-2(3)`, `ORG-080 C1`, `T-7753 item 6`. A qualifier locates a part of its base id (a section, item, clause or amendment). It is not justification prose, so prose after an id stays malformed. A token that is itself a valid id starts a new id, never a qualifier. The base id is counted, and the qualifier is kept as data.
+3. **`via` accepts a review-finding cite**, `review:T-NNNN` or `review:T-NNNN:<item>`, counted as the class "review". Use it when a reviewer's REBOUND or finding is the authority for the call. Cite a ticket's own Ask or ruling as the ticket id with an item qualifier (2). The class split is informational, and both forms are well-formed.
+
+The exact token shapes go to the T-7779 build, which must keep the existing drift cases malformed. These are prose via, slash-joined ids and missing ref.
+
+Why: the T-7017 measurement (2026-11-21..12-06) kept the flip at WARN. 45.6% of ticket lines and 55.0% of PR lines were malformed, and most of that is again a format gap, not drift. A looser re-parse of the same window gives these rates:
+
+- accepting any non-empty ref: tickets 24.6%, PRs 20.8%;
+- also accepting any qualifier after a valid base id: tickets 3.5%, PRs 16.8%.
+
+The drafted grammar is narrower than that re-parse, so it lands at or above these rates. The T-7779 build re-measures with the real parser before any flip test. The PR residue at the looser bound is real drift, which the WARN is there to catch. (3) gives review-driven calls a citation with a class, instead of a prose via. As in 2026-11-09, enforcing the narrower grammar would push seats to drop citations, a P4 loss.
+
+The WARN-to-REFUSE condition is unchanged, as set on T-7017. It needs both: under 10% malformed on both applicable surfaces (tickets and pantheon-config PRs), and zero unstructured false positives. After ratification the parser change lands at WARN. A 14-day re-measure starts once the delivery fix T-7778 has landed, and then the flip test is applied again.

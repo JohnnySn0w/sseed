@@ -17,9 +17,9 @@ component:
   steward: codex
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:37f59b5daea0da1c8573f59b2d1726248bee66edf5c600535f8b462ffe9b2292
+  handlers_digest: sha256:e1dcce80e62820cc1f33b9282cd9125a5ed186378b7426d6409eba4a48897844
+  planner_digest: sha256:7a2834fb14681b47b05ce5c44e7fb9f43aaac31b2c43c828eba729e9ae0021a9
   # Empty on purpose (T-5948 D3). The broker's substrate family entries go through
   # host-substrate's RootHelper INSIDE the T-2920 supervised run, not through an
   # engine host-substrate install. Declaring host-substrate now would make

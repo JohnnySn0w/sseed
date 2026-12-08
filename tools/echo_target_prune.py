@@ -56,7 +56,9 @@ profile, never partial: EVERY cargo lock file in a profile (.cargo-lock, held sh
 .cargo-build-lock / .cargo-artifact-lock, held exclusive by cargo 1.97) is kept, since
 unlinking one would let a new build lock a fresh inode while an old holder keeps the old
 one; so is anything outside the profile dirs. It also skips when any cargo/rustc process
-is running on the host (a test binary can run after cargo releases .cargo-lock), and when
+is running that is not PROVEN to build into another target (T-6957: only readable
+cwd/CARGO_TARGET_DIR evidence clears it; cross-uid unknown counts as busy, since all
+cargo locks are free while test binaries run) or the echo wrapper lock is held, and when
 the pre-lock size walk itself fails (files churning under a build). On any skip the run
 deletes nothing, releases what it got, logs "SKIP cap" and still exits 0 (the disk
 monitor, tools/disk_usage_monitor.py, is the alert for the busy case). The noatime refusal still comes first, so the cap does not run
@@ -77,6 +79,7 @@ import shutil
 import sys
 import tempfile
 import time
+from functools import partial
 
 DEFAULT_TARGET = "/var/lib/pantheon/echo-target"
 EVIDENCE_TARGETS = "/var/lib/pantheon/echo-evidence-targets"
@@ -433,8 +436,9 @@ def prune_profile(profile, days, dry_run, lock_timeout, now=None, log=print,
 
 class Results(list):
     """Per-profile result dicts, plus `.cap`: None (cap off) or a dict with
-    status in under-cap | cleared | would-clear | skipped-locked | skipped-busy |
-    skipped-measure, size/freed bytes."""
+    status in under-cap | cleared | would-clear | external-pressure | ineffective |
+    skipped-locked | skipped-busy | skipped-measure | skipped-empty |
+    skipped-reservation, size/freed bytes."""
     cap = None
 
 
@@ -442,12 +446,49 @@ def _target_bytes(real):
     return walk_stats(real)[1]
 
 
-def _scan_cargo(proc_root):
-    """First running cargo/rustc as 'comm (pid N)', else None. Unreadable entries are skipped."""
+def _uses_target(proc_root, pid, real_target):
+    """True/False when pid demonstrably does/doesn't build into real_target, None if unknown.
+
+    Evidence: cwd inside the target, else CARGO_TARGET_DIR in its environ (echo-cargo.sh
+    always exports it). environ/cwd of another uid are unreadable (ptrace_scope=1): that
+    is unknown (None), and the caller treats unknown as busy."""
+    base = os.path.join(proc_root, pid)
+    try:
+        cwd = os.readlink(os.path.join(base, "cwd"))
+    except OSError:
+        cwd = None
+    if cwd and _is_under(cwd, real_target):
+        return True
+    try:
+        with open(os.path.join(base, "environ"), "rb") as fh:
+            env = fh.read()
+    except OSError:
+        return None
+    for item in env.split(b"\0"):
+        name, _, raw = item.partition(b"=")
+        if name in (b"CARGO_TARGET_DIR", b"CARGO_BUILD_TARGET_DIR"):
+            val = os.fsdecode(raw)
+            if not os.path.isabs(val):
+                if cwd is None:
+                    return None
+                val = os.path.join(cwd, val)
+            return _is_under(val, real_target)
+    return False
+
+
+def _scan_cargo(proc_root, target=None):
+    """First running cargo/rustc as 'comm (pid N)', else None. Unreadable entries are skipped.
+
+    With `target`, a process counts unless it is PROVEN to build elsewhere (readable
+    same-uid environ/cwd naming another target). Unknown (cross-uid, unreadable) counts as
+    busy: fail closed. The lock fallback is not enough, since all cargo locks are free
+    while `cargo test` runs test binaries, and a whole-profile clear then breaks them.
+    A false busy is harmless: busy skips are never counted toward the latch (T-6779)."""
     try:
         pids = [p for p in os.listdir(proc_root) if p.isdigit()]
     except OSError:
         return None
+    real_target = os.path.realpath(target) if target else None
     for pid in pids:
         try:
             with open(os.path.join(proc_root, pid, "comm")) as fh:
@@ -455,14 +496,38 @@ def _scan_cargo(proc_root):
         except OSError:
             continue
         if comm in ("cargo", "rustc") or comm.startswith("cargo-"):
+            if real_target is not None and _uses_target(proc_root, pid, real_target) is False:
+                continue
             return "%s (pid %s)" % (comm, pid)
     return None
 
 
-def cargo_process_running():
+def _wrapper_lock_held(target):
+    """True when a wrapped echo build holds <target>/.echo-wrapper-lock (echo-cargo.sh holds
+    it exclusively for the whole run, test phase included). Readable cross-uid. Never
+    creates the file, never blocks: a non-blocking shared probe, released at once."""
+    try:
+        fd = os.open(os.path.join(target, ".echo-wrapper-lock"), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def cargo_process_running(target=None):
     """Belt-and-braces for the cap (review of #1634): a test binary can run while cargo
-    no longer holds .cargo-lock, so any live cargo/rustc on the host skips the clear."""
-    return _scan_cargo("/proc")
+    no longer holds .cargo-lock. With `target` (T-6957): busy if the wrapper lock is held,
+    or any cargo/rustc is not proven to use another target (unknown = busy, fail closed).
+    No `target` = any cargo on the host."""
+    if target and _wrapper_lock_held(target):
+        return "echo wrapper lock held"
+    return _scan_cargo("/proc", target)
 
 
 def _available_bytes(real):
@@ -470,8 +535,47 @@ def _available_bytes(real):
     return st.f_bavail * st.f_frsize
 
 
+def _clearable_profile_entries(profiles):
+    """List cap candidates without treating an unreadable profile as empty."""
+    nested = {os.path.realpath(profile) for profile in profiles}
+    entries = []
+    for profile in profiles:
+        for name in sorted(os.listdir(profile)):
+            path = os.path.join(profile, name)
+            if not CARGO_LOCK_RE.match(name) and os.path.realpath(path) not in nested:
+                entries.append((profile, path))
+    return entries
+
+
+def _external_pressure(out, log):
+    out["status"] = "external-pressure"
+    log("cap: host free-space pressure is outside the clearable Echo profiles")
+
+
+def _check_cap_result(out, real, profiles, log):
+    try:
+        out["post_size"] = _target_bytes(real)
+        out["post_available"] = _available_bytes(real)
+        over_cap = out["cap"] is not None and out["post_size"] > out["cap"]
+        below_floor = out["floor"] is not None and out["post_available"] < out["floor"]
+        if not over_cap and not below_floor:
+            return
+        if not over_cap and not _clearable_profile_entries(profiles):
+            _external_pressure(out, log)
+        else:
+            out["status"] = "ineffective"
+            log("INEFFECTIVE cap: post target=%d cap=%s available=%d floor=%s" %
+                (out["post_size"], out["cap"], out["post_available"], out["floor"]))
+    except OSError as ex:
+        # A clear already ran. An unknown result must still spend the
+        # attempt, or an unreadable metric could permit unlimited clears.
+        out["status"] = "ineffective"
+        out["post_error"] = str(ex)
+        log("INEFFECTIVE cap: post-clear measurement failed (%s)" % ex)
+
+
 def enforce_cap(real, profiles, max_gb, min_free_gb, dry_run, lock_timeout, log,
-                already_freed=0):
+                already_freed=0, before_cap_clear=None):
     """Whole-profile clear on target-cap OR host-floor pressure, only when idle."""
     cap_bytes = int(max_gb * (1 << 30)) if max_gb is not None else None
     floor_bytes = int(min_free_gb * (1 << 30)) if min_free_gb is not None else None
@@ -495,7 +599,7 @@ def enforce_cap(real, profiles, max_gb, min_free_gb, dry_run, lock_timeout, log,
         log("bound: target=%d cap=%s available=%d floor=%s, nothing to do" %
             (size, cap_bytes, available, floor_bytes))
         return out
-    busy = cargo_process_running()
+    busy = cargo_process_running(real)
     if busy:
         log("SKIP cap: pressure (target=%d cap=%s available=%d floor=%s) but %s is running; "
             "nothing deleted" % (size, cap_bytes, available, floor_bytes, busy))
@@ -512,38 +616,40 @@ def enforce_cap(real, profiles, max_gb, min_free_gb, dry_run, lock_timeout, log,
                 out["status"] = "skipped-locked"
                 return out
             fds.append(fd)
-        pre = "would clear" if dry_run else "clear"
-        nested = {os.path.realpath(q) for q in profiles}
-        freed = 0
-        for prof in profiles:
-            for e in _ls(prof):
-                q = os.path.join(prof, e)
-                if CARGO_LOCK_RE.match(e) or os.path.realpath(q) in nested:
-                    continue
-                try:
-                    freed += walk_stats(q)[1]
-                    log("cap: %s %s" % (pre, q))
-                    if not dry_run:
-                        safe_remove(q, prof)
-                except OSError as ex:
-                    out["errors"] = out.get("errors", 0) + 1
-                    log("ERROR cap %s: %s (continuing)" % (q, ex))
-        out["status"] = "would-clear" if dry_run else "cleared"
-        out["freed"] = freed
-        if not dry_run:
+        try:
+            entries = _clearable_profile_entries(profiles)
+        except OSError as ex:
+            log("SKIP cap: profile listing failed (%s); nothing deleted" % ex)
+            out["status"] = "skipped-measure"
+            return out
+        if not entries:
+            if over_cap:
+                out["status"] = "skipped-empty"
+                log("SKIP cap: no clearable Echo profile entries")
+            else:
+                _external_pressure(out, log)
+            return out
+        if not dry_run and before_cap_clear is not None:
             try:
-                out["post_size"] = _target_bytes(real)
-                out["post_available"] = _available_bytes(real)
-                effective = ((cap_bytes is None or out["post_size"] <= cap_bytes)
-                             and (floor_bytes is None or out["post_available"] >= floor_bytes))
-                if not effective:
-                    out["status"] = "ineffective"
-                    log("INEFFECTIVE cap: post target=%d cap=%s available=%d floor=%s" %
-                        (out["post_size"], cap_bytes, out["post_available"], floor_bytes))
+                before_cap_clear()
             except OSError as ex:
-                out["status"] = "ineffective"
-                out["post_error"] = str(ex)
-                log("INEFFECTIVE cap: post-clear measurement failed (%s)" % ex)
+                log("ERROR cap: cannot reserve cadence recovery (%s); nothing deleted" % ex)
+                out["status"] = "skipped-reservation"
+                out["errors"] = 1
+                return out
+        pre = "would clear" if dry_run else "clear"
+        for prof, path in entries:
+            try:
+                out["freed"] += walk_stats(path)[1]
+                log("cap: %s %s" % (pre, path))
+                if not dry_run:
+                    safe_remove(path, prof)
+            except OSError as ex:
+                out["errors"] = out.get("errors", 0) + 1
+                log("ERROR cap %s: %s (continuing)" % (path, ex))
+        out["status"] = "would-clear" if dry_run else "cleared"
+        if not dry_run:
+            _check_cap_result(out, real, profiles, log)
         return out
     finally:
         for fd in fds:
@@ -551,7 +657,7 @@ def enforce_cap(real, profiles, max_gb, min_free_gb, dry_run, lock_timeout, log,
 
 
 def prune_target(target, days=7.0, dry_run=False, lock_timeout=5.0, now=None, log=print,
-                 superseded_hours=None, max_gb=None, min_free_gb=None):
+                 superseded_hours=None, max_gb=None, min_free_gb=None, before_cap_clear=None):
     if days < MIN_DAYS:
         raise Refused("refusing --days %s: minimum is %d" % (days, MIN_DAYS))
     if superseded_hours is not None and superseded_hours < MIN_SUPERSEDED_HOURS:
@@ -570,62 +676,71 @@ def prune_target(target, days=7.0, dry_run=False, lock_timeout=5.0, now=None, lo
                       for p in profiles)
     if max_gb is not None or min_free_gb is not None:
         results.cap = enforce_cap(real, profiles, max_gb, min_free_gb, dry_run, lock_timeout, log,
-                                  already_freed=sum(r["freed"] for r in results))
+                                  already_freed=sum(r["freed"] for r in results),
+                                  before_cap_clear=before_cap_clear)
     return results
 
 
-def update_ineffective_state(cap, state_path, limit=2):
-    """Persist consecutive ineffective pressure fires; True only on bound transition.
+_LEGACY_DEFERRALS = ("skipped-locked", "skipped-busy", "skipped-measure")
 
-    Effective/idle observations reset the counter. A transition at ``limit`` is emitted
-    once; later cadence fires remain quiet until an effective observation resets state.
-    """
-    if limit < 1:
-        raise Refused("refusing ineffective limit %s: must be positive" % limit)
-    path = os.path.abspath(os.path.expanduser(state_path))
-    ineffective = bool(cap and cap.get("trigger") and cap.get("status") in {
-        "skipped-locked", "skipped-busy", "skipped-measure", "ineffective",
-    })
-    if not ineffective:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        return False
-    state = {}
+
+def _cadence_state(path):
     try:
         with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
-    except (OSError, ValueError, TypeError):
-        state = {}
-    count = int(state.get("consecutive", 0)) + 1
-    already = bool(state.get("escalated"))
-    transition = count >= limit and not already
-    doc = {"consecutive": count, "escalated": already or transition,
-           "last_status": cap.get("status"), "trigger": cap.get("trigger")}
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(state, dict) or state.get("last_status") in _LEGACY_DEFERRALS:
+        # Old versions counted deferrals. A skipped last status is not
+        # reliable evidence of any preceding genuine failure streak.
+        return {}
+    return state
+
+
+def _clear_cadence_state(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _write_cadence_state(path, doc):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, path)
+
+
+def update_ineffective_state(cap, state_path, limit=2):
+    """Record completed failures and return True once when the bound is hit."""
+    if limit < 1:
+        raise Refused("refusing ineffective limit %s: must be positive" % limit)
+    status = cap.get("status", "") if cap else ""
+    if status.startswith("skipped-"):
+        return False
+    path = os.path.abspath(os.path.expanduser(state_path))
+    if status != "ineffective" or not cap.get("trigger"):
+        _clear_cadence_state(path)
+        return False
+    state = _cadence_state(path)
+    count = int(state.get("consecutive", 0)) + 1
+    already = bool(state.get("escalated"))
+    transition = count >= limit and not already
+    doc = {"consecutive": count, "escalated": already or transition,
+           "last_status": status, "trigger": cap.get("trigger"),
+           "recovery_attempted": already}
+    _write_cadence_state(path, doc)
     return transition
 
 
-def cadence_gate_blocks(state_path, target, max_gb, min_free_gb):
-    """Pre-action gate once the ineffective bound was crossed.
-
-    While pressure still holds (or cannot be observed), suppress remediation. A clean
-    recovery observation clears the bound but still skips this fire; the next cadence
-    may act normally. This keeps the observation strictly before any prune/delete path.
-    """
+def cadence_gate_blocks(state_path, target, max_gb, min_free_gb, *, state=None):
+    """An escalated episode permits one idle cap clear, reserved before deletion."""
     path = os.path.abspath(os.path.expanduser(state_path))
-    try:
-        with open(path, encoding="utf-8") as fh:
-            state = json.load(fh)
-    except (OSError, ValueError, TypeError):
-        return False
-    if not isinstance(state, dict) or not state.get("escalated"):
+    if state is None:
+        state = _cadence_state(path)
+    if not state.get("escalated"):
         return False
     try:
         real = os.path.realpath(target)
@@ -636,13 +751,36 @@ def cadence_gate_blocks(state_path, target, max_gb, min_free_gb):
         pressure = ((cap_bytes is not None and size > cap_bytes)
                     or (floor_bytes is not None and available < floor_bytes))
     except OSError:
-        return True  # unknown recovery observation: remain bounded, do not act
+        return True
     if not pressure:
+        _clear_cadence_state(path)
+        return True  # recovery observation only
+    return bool(state.get("recovery_attempted") or cargo_process_running(real))
+
+
+def _run_with_cadence(args):
+    if not args.ineffective_state or args.dry_run:
+        return _run(args)
+
+    path = os.path.abspath(os.path.expanduser(args.ineffective_state))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lock = open(path + ".lock", "ab")
+    except OSError as ex:
+        print("echo_target_prune: cannot open cadence lock (%s)" % ex, file=sys.stderr)
+        return 3
+    # Keep a stable lock inode across state resets and hold it around the
+    # pre-action gate, prune and outcome for timer and post-build callers.
+    with lock:
         try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-    return True
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("echo_target_prune: another cadence run holds the state lock")
+            return 0
+        except OSError as ex:
+            print("echo_target_prune: cannot acquire cadence lock (%s)" % ex, file=sys.stderr)
+            return 3
+        return _run(args)
 
 
 def main(argv=None):
@@ -663,14 +801,31 @@ def main(argv=None):
     ap.add_argument("--ineffective-state", default=None,
                     help="persist consecutive ineffective pressure fires here; emit rc 4 once "
                          "when two consecutive fires cannot restore the bound")
-    a = ap.parse_args(argv)
-    if (a.ineffective_state and not a.dry_run
-            and cadence_gate_blocks(a.ineffective_state, a.target, a.max_gb, a.min_free_gb)):
-        return 0
+    return _run_with_cadence(ap.parse_args(argv))
+
+
+def _run(a):
+    before_cap_clear = None
+    if a.ineffective_state and not a.dry_run:
+        path = os.path.abspath(os.path.expanduser(a.ineffective_state))
+        try:
+            state = _cadence_state(path)
+            if cadence_gate_blocks(path, a.target, a.max_gb, a.min_free_gb, state=state):
+                return 0
+        except OSError as ex:
+            print("echo_target_prune: cannot read or reset cadence state (%s)" % ex,
+                  file=sys.stderr)
+            return 3
+        if state.get("escalated"):
+            # The cap invokes this only after all pre-action deferrals.
+            # A process interrupted during deletion leaves the trial spent.
+            before_cap_clear = partial(
+                _write_cadence_state, path, {**state, "recovery_attempted": True}
+            )
     try:
         results = prune_target(a.target, a.days, a.dry_run, a.lock_timeout,
                                superseded_hours=a.superseded_hours, max_gb=a.max_gb,
-                               min_free_gb=a.min_free_gb)
+                               min_free_gb=a.min_free_gb, before_cap_clear=before_cap_clear)
     except Refused as e:
         print("echo_target_prune: %s" % e, file=sys.stderr)
         return 2
@@ -688,12 +843,14 @@ def main(argv=None):
         print("cap: %s (size %s, cap %s, available %s, floor %s, %s %d bytes)"
               % (cap["status"], size, cap["cap"], cap["available"], cap["floor"],
                  verb, cap["freed"]))
-    if any(r["errors"] for r in results) or (cap and cap.get("errors")):
-        return 3
-    if (a.ineffective_state and not a.dry_run
-            and update_ineffective_state(cap, a.ineffective_state)):
+    escalated = (a.ineffective_state and not a.dry_run
+                 and update_ineffective_state(cap, a.ineffective_state))
+    if escalated:
         print("echo_target_prune: bounded after 2 consecutive ineffective pressure fires",
               file=sys.stderr)
+    if any(r["errors"] for r in results) or (cap and cap.get("errors")):
+        return 3
+    if escalated:
         return 4
     return 1 if any(r["repaired"] for r in results) else 0
 

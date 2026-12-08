@@ -85,6 +85,15 @@ class TestEssentials(RealHome):
         self.assertEqual(kept, src[:len(kept)])  # whole lines, from the head
 
     def test_trim_is_deterministic_and_cap_is_honoured_when_small(self):
+        # Keep real orientation text while holding changing ticket and quota
+        # inputs fixed between the two renders.
+        config = self.home / "pantheon-config"
+        config.unlink()
+        config.mkdir()
+        for name in ("README.md", "notes", "rulebook", "sop"):
+            (config / name).symlink_to(REPO_ROOT / name)
+        (config / "tools").mkdir()
+        (config / "tools" / "ticket.py").write_text("print('T-6687')\n", encoding="utf-8")
         a = run(["bash", str(ESSENTIALS)], self.home, HOOK_OUTPUT_CAP=5000)
         b = run(["bash", str(ESSENTIALS)], self.home, HOOK_OUTPUT_CAP=5000)
         self.assertEqual(a, b)

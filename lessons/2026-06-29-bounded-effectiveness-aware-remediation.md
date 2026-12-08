@@ -33,6 +33,6 @@ A cyber-classifier-blocked session keeps **emitting refusals**, so its jsonl *ad
 
 ## Cross-reference
 
-Captured operationally in the agent-autonomy / trust-posture lineage and Recovery's memory `feedback_bounded_repeating_remediation`. Sibling to "ships green while incomplete" in spirit: both are about a *signal that looks like success but isn't* — there, smoke-green ≠ done; here, the-loop-fired ≠ the-fix-worked.
+Captured operationally in the agent-autonomy / trust-posture lineage (it began as a Recovery-private rule). Sibling to "ships green while incomplete" in spirit: both are about a *signal that looks like success but isn't* — there, smoke-green ≠ done; here, the-loop-fired ≠ the-fix-worked.
 
 **Promoted as load-bearing** to [`sop/standard/cadence-fired-remediation-design.md`](../sop/standard/cadence-fired-remediation-design.md) (Adopted 2026-06-30 by Orchestrator (HO) under ORG-012 lesson→SOP, principles-as-ratification; T-1463). This lesson stays as the originating evidence; the live design contract now rides the org SOP + a tool-author's read-order.

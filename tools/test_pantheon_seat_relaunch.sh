@@ -698,6 +698,9 @@ run_sut 0 "queued handoff prompt waits for the ack, then relaunches" -- "${REQ[@
 assert_contains "prompt queued on agent_sub1-main:0.0" "queued submit logged"
 assert_contains "waiting up to 60s for the ack" "ack window raised to the queued timeout"
 assert_contains "handoff ack: mtime 1000 -> 2000" "ack witnessed after a queued submit"
+# T-6772: the graceful-relaunch handoff prompt carries the rule-preservation clause.
+if grep -qF "never turn a prohibition into a permission" "$SBX/paste_log"; then PASS=$((PASS+1));
+else FAIL=$((FAIL+1)); FAILED_TESTS+=("handoff prompt carries rule-preservation clause"); echo "FAIL: handoff prompt carries rule-preservation clause"; fi
 if [[ "$(grep -c 'ctxfill graceful relaunch' "$SBX/paste_log")" == "1" ]]; then PASS=$((PASS+1));
 else FAIL=$((FAIL+1)); FAILED_TESTS+=("queued prompt pasted exactly once"); echo "FAIL: queued prompt pasted exactly once"; fi
 if [[ "$LAST_OUT" != *"delivery/submit failed"* ]]; then PASS=$((PASS+1));
@@ -786,6 +789,24 @@ write_instance claude-opus-5-5 xhigh
 printf '%s\0--model\0claude-opus-4-8\0--effort\0high\0' "$CLAUDE_BIN" > "$SBX/proc/4242/cmdline"
 run_sut 0 "role effort replaces captured effort" -- "${REQ[@]}" --skip-ack
 assert_logged systemd_run_log "$CLAUDE_BIN --model claude-opus-5-5 --effort xhigh" "effort replaced"
+teardown_sandbox
+
+# T-7917: a replay never reuses the ended session's --session-id (claude refuses an id with a
+# transcript); both spellings get a fresh uuid, an argv without the flag is untouched.
+setup_sandbox
+write_instance claude-opus-5-5
+printf '%s\0--model\0claude-opus-4-8\0--session-id\0aaaaaaaa-1111-4222-8333-444444444444\0--permission-mode\0bypassPermissions\0' "$CLAUDE_BIN" > "$SBX/proc/4242/cmdline"
+run_sut 0 "T-7917: captured --session-id is replaced on respawn" -- "${REQ[@]}" --skip-ack
+assert_contains "argv --session-id aaaaaaaa-1111-4222-8333-444444444444 -> " "session-id substitution logged"
+assert_not_logged systemd_run_log "aaaaaaaa-1111-4222-8333-444444444444" "the ended session's id is gone from the respawn"
+assert_logged systemd_run_log "claude-opus-5-5 --session-id " "a fresh --session-id still rides the respawn"
+teardown_sandbox
+setup_sandbox
+write_instance claude-opus-5-5
+printf '%s\0--model\0claude-opus-4-8\0--session-id=aaaaaaaa-1111-4222-8333-444444444444\0' "$CLAUDE_BIN" > "$SBX/proc/4242/cmdline"
+run_sut 0 "T-7917: --session-id=<v> form is replaced too" -- "${REQ[@]}" --skip-ack
+assert_not_logged systemd_run_log "aaaaaaaa-1111-4222-8333-444444444444" "= form: the ended id is gone"
+assert_logged systemd_run_log "claude-opus-5-5 --session-id=" "= form keeps its spelling"
 teardown_sandbox
 
 # Role declares no model (null) => captured --model kept.

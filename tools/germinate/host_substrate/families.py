@@ -19,14 +19,74 @@ use the shape later) when another reviewed family owns that resource.
 from __future__ import annotations
 
 import hashlib
-import json
 import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Mapping
 
+import yaml
+
 from tools.host_control.envelope import ORG082_SUBSTRATE_FAMILIES
+from tools.germinate.host_substrate.manifest_merge import (  # noqa: F401 -- the pure core; re-exported, one implementation (T-6809)
+    MANIFEST_SCHEMA,
+    ROOT_EQUIVALENT_GROUPS,
+    ManifestError,
+    _MODE_RE,
+    _NAME_RE,
+    _SHELLS,
+    _mode,
+    _name,
+    _norm_abs,
+    canonical,
+    is_observe,
+    manifest_digest,
+    sha256_text,
+)
+
+def base_acl(mode: str) -> list[str]:
+    """T-7640: the BASE ACL ``getfacl`` answers for a path of ``mode`` that carries no extended ACL: the sorted
+    ``user::`` / ``group::`` / ``other::`` entries of the last three mode digits (a setuid/setgid/sticky leading
+    digit is not part of an ACL). ONE pure implementation, used by the planner (the expected observation of an
+    ``acl.converge`` on a same-plan create) and by ``helper.preimage_like_getfacl`` (the rollback preimage)."""
+
+    digits = str(mode).zfill(3)[-3:]
+    bits = lambda d: "".join(c if int(d) & v else "-" for c, v in (("r", 4), ("w", 2), ("x", 1)))  # noqa: E731
+    return sorted([f"user::{bits(digits[0])}", f"group::{bits(digits[1])}", f"other::{bits(digits[2])}"])
+
+
+def _group_class_bits(mode: str) -> tuple[str, str, str]:
+    digits = str(mode).zfill(3)[-3:]
+    bits = lambda d: "".join(c if int(d) & v else "-" for c, v in (("r", 4), ("w", 2), ("x", 1)))  # noqa: E731
+    return bits(digits[0]), bits(digits[1]), bits(digits[2])
+
+
+def acl_after_chmod(entries: list[str], mode: str) -> list[str]:
+    """T-7693: the sorted entries ``getfacl --no-effective`` answers once ``chmod <mode>`` has run on a path whose ACL
+    was ``entries`` (POSIX.1e / acl(5)): ``user::`` takes the new owner bits and ``other::`` the new other bits; with a
+    ``mask::`` entry the MASK takes the new group bits and ``group::`` is unchanged, otherwise ``group::`` takes them.
+    Named ``user:``/``group:`` entries and every ``default:`` entry are unchanged. The leading setuid/setgid/sticky
+    digit touches no ACL entry (the same last-three-digits rule as ``base_acl``). Pure: an entry kind that is absent
+    is not invented. ``acl_after_chmod(base_acl(a), b) == base_acl(b)``."""
+
+    user, group, other = _group_class_bits(mode)
+    has_mask = any(e.startswith("mask::") for e in entries)
+    group_tag = "mask::" if has_mask else "group::"
+    new = {"user::": user, "other::": other, group_tag: group}
+    return sorted(next((tag + bits for tag, bits in new.items() if e.startswith(tag)), e) for e in entries)
+
+
+def acl_matches_mode(entries: list[str], mode: str) -> bool:
+    """T-7693: True when an ACCESS ``entries`` list is exactly what a chmod to ``mode`` leaves (it carries ``user::``
+    and ``other::``, and ``mask::`` or else ``group::``, equal to ``mode``'s bits). The planner's gate for expecting
+    the effect of a same-plan mode change on an observed ACL: an ACL that does not agree with the path's observed
+    mode is not something a chmod explains, so it is left as observed and halts as ``drifted``."""
+
+    tags = {e[: e.rfind(":") + 1] for e in entries}
+    if not {"user::", "other::"} <= tags or not ({"mask::"} <= tags or "group::" in tags):
+        return False
+    return acl_after_chmod(entries, mode) == sorted(entries)
+
 
 #: The closed root op enum. Literal on purpose: a new family is a reviewed edit
 #: here AND in ORG-082 §1 (ORG-082 says the same commit); the check below
@@ -81,72 +141,24 @@ STATES: Final[Mapping[str, frozenset[str]]] = {
     "unit.system.enable": frozenset({"enabled", "disabled"}),
 }
 
-MANIFEST_SCHEMA = "pantheon-host-substrate-manifest/v0"
 UNIT_DIR = "/etc/systemd/system/"
 DBUS_DIR = "/etc/dbus-1/system.d/"
 SUDOERS_DIR = "/etc/sudoers.d/"
 
-_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")  # POSIX-portable account/group name
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$")
-_MODE_RE = re.compile(r"^0?[0-7]{3,4}$")
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-_ACL_RE = re.compile(r"^(?:default:)?(?:user|group):[a-z_][a-z0-9_-]{0,31}:[r-][w-][x-]$|^(?:default:)?(?:user|group|mask|other)::[r-][w-][x-]$")
-_SHELLS = frozenset({"/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/sbin/nologin"})
-_SUDOERS_BASENAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # sudoers.d skips names with '.' or '~'
-_SUDO_CMD_RE = re.compile(r"^/[A-Za-z0-9_./-]+(?: [A-Za-z0-9_./@=-]+)*$")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}\Z")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_ACL_RE = re.compile(r"^(?:default:)?(?:user|group):[a-z_][a-z0-9_-]{0,31}:[r-][w-][x-]\Z|^(?:default:)?(?:user|group|mask|other)::[r-][w-][x-]\Z")
+_SUDOERS_BASENAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")  # sudoers.d skips names with '.' or '~'
+_SUDO_CMD_RE = re.compile(r"^/[A-Za-z0-9_./-]+(?: [A-Za-z0-9_./@=-]+)*\Z")
 #: sudoers glob/escape/separator characters that never appear in a command
 #: (the codex_recovery_sudoers._FORBIDDEN_CHARS discipline, re-stated).
 _SUDO_FORBIDDEN = frozenset("*?[]\\,:\"'!&|;$`<>(){}")
-
-
-class ManifestError(ValueError):
-    """The manifest (the server-side registry of values) is refused."""
-
-
-def is_observe(spec: Any) -> bool:
-    """True only for the exact reference-only account shape.
-
-    ``type(...) is bool`` is load-bearing: Python considers ``1 == True`` and
-    ``1.0 == True``. Every consumer shares this predicate so planners and the
-    resolver cannot disagree on which accounts are mutation-excluded.
-    """
-
-    return (isinstance(spec, Mapping) and set(spec) == {"observe"}
-            and type(spec["observe"]) is bool and spec["observe"] is True)
-
-
-def canonical(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _norm_abs(where: str, path: Any) -> str:
-    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
-        raise ManifestError(f"{where}: {path!r} is not an absolute path")
-    if posixpath.normpath(path) != path or "/../" in f"{path}/" or path.endswith("/"):
-        raise ManifestError(f"{where}: {path!r} is not a normalized path")
-    return path
 
 
 def _under(where: str, path: str, root: str) -> str:
     if not path.startswith(root) or "/" in path[len(root):]:
         raise ManifestError(f"{where}: {path!r} must be a direct child of {root}")
     return path
-
-
-def _name(where: str, value: Any) -> str:
-    if not isinstance(value, str) or not _NAME_RE.match(value):
-        raise ManifestError(f"{where}: {value!r} is not an allowlisted account/group name shape")
-    return value
-
-
-def _mode(where: str, value: Any) -> str:
-    if not isinstance(value, str) or not _MODE_RE.match(value):
-        raise ManifestError(f"{where}: mode {value!r} must be an octal string")
-    return value.zfill(4)
 
 
 def _rwx(digit: int) -> str:
@@ -207,9 +219,9 @@ def check_sudoers_template(where: str, template: Mapping[str, Any], accounts: Ma
         raise ManifestError(f"{where}: grantee {grantee!r} is not a manifest account")
     if not isinstance(runas, str) or (runas != "root" and runas not in accounts):
         raise ManifestError(f"{where}: run-as {runas!r} is neither root nor a manifest account")
-    if not (isinstance(template.get("ticket"), str) and re.match(r"^T-\d{4,}$", template["ticket"])):
+    if not (isinstance(template.get("ticket"), str) and re.match(r"^T-\d{4,}\Z", template["ticket"])):
         raise ManifestError(f"{where}: owning ticket must be a T-NNNN id")
-    if not (isinstance(template.get("expiry"), str) and re.match(r"^\d{4}-\d{2}-\d{2}$", template["expiry"])):
+    if not (isinstance(template.get("expiry"), str) and re.match(r"^\d{4}-\d{2}-\d{2}\Z", template["expiry"])):
         raise ManifestError(f"{where}: expiry must be YYYY-MM-DD")
     commands = template.get("commands")
     if not isinstance(commands, list) or not commands:
@@ -233,6 +245,36 @@ class Manifest:
         return self.doc.get(name) or {}
 
 
+def is_instance_unit(spec: Any) -> bool:
+    """T-7649: a units entry that enables an instance of a template unit declared elsewhere in ``units``
+    (``instance_of``/``instance``); it has no file, so no install step."""
+
+    return isinstance(spec, Mapping) and "instance_of" in spec
+
+
+def instance_unit_name(where: str, uid_: Any, spec: Any, units: Mapping[str, Any]) -> str:
+    """Validate an instance entry against the merged ``units`` and return the instance unit name
+    (``pantheon-x@acct.timer``). A template absent from the merged units refuses here, never later."""
+
+    if not isinstance(uid_, str) or not _ID_RE.match(uid_):
+        raise ManifestError(f"{where}: bad id")
+    spec = _entry(where, spec, required=frozenset({"instance_of", "instance"}), optional=frozenset({"enable"}))
+    if "enable" in spec and not isinstance(spec["enable"], bool):
+        raise ManifestError(f"{where}.enable: must be a boolean")
+    template = units.get(spec["instance_of"]) if isinstance(spec["instance_of"], str) else None
+    if not isinstance(template, Mapping) or is_instance_unit(template):
+        raise ManifestError(f"{where}.instance_of: {spec['instance_of']!r} is not a template unit in the merged units")
+    base = posixpath.basename(str(template.get("path")))
+    stem, at, suffix = base.partition("@.")
+    if not at or ".d/" in str(template.get("path")) or not suffix:
+        raise ManifestError(f"{where}.instance_of: {spec['instance_of']!r} is not an '@.' template unit")
+    _name(f"{where}.instance", spec["instance"])
+    name = f"{stem}@{spec['instance']}.{suffix}"
+    if uid_ != name:
+        raise ManifestError(f"{where}: the id must be the instance unit name {name!r}")
+    return name
+
+
 def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
     """Validate a manifest document. ``repo_root`` resolves unit/policy sources
     and checks their pinned hashes (planner and helper both pass it)."""
@@ -252,9 +294,15 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
     group_gids: dict[int, str] = {}
     for g, spec in groups.items():
         _name(f"groups.{g}", g)
-        spec = _entry(f"groups.{g}", spec, required=frozenset({"gid"}))
-        if not isinstance(spec["gid"], int) or isinstance(spec["gid"], bool) or spec["gid"] < 1000:
-            raise ManifestError(f"groups.{g}: gid must be an int >= 1000")
+        spec = _entry(f"groups.{g}", spec, required=frozenset({"gid"}), optional=frozenset({"external"}))
+        floor = 1000
+        if "external" in spec:  # T-7648: reference-only group born elsewhere; only its gid floor is waived
+            if g in ROOT_EQUIVALENT_GROUPS:  # the waiver admits system gids; never a root-equivalent one (Recovery D15)
+                raise ManifestError(f"groups.{g}: {g!r} is root-equivalent; never a reference-only group")
+            _check_external(f"groups.{g}.external", spec["external"], repo_root)
+            floor = 1
+        if not isinstance(spec["gid"], int) or isinstance(spec["gid"], bool) or spec["gid"] < floor:
+            raise ManifestError(f"groups.{g}: gid must be an int >= {floor}")
         prior = group_gids.get(spec["gid"])
         if prior is not None:
             raise ManifestError(f"groups.{g}.gid: duplicate gid {spec['gid']} also used by {prior}")
@@ -262,6 +310,7 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
 
     accounts = _mapping_section(doc, "accounts")
     uids: dict[int, str] = {}
+    private_gids: dict[int, str] = {}
     observe_accounts: set[str] = set()
     for a, spec in accounts.items():
         _name(f"accounts.{a}", a)
@@ -279,8 +328,15 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
             observe_accounts.add(a)
             continue
         spec = _entry(
-            f"accounts.{a}", spec, required=frozenset({"uid", "home", "shell"}), optional=frozenset({"linger", "groups"})
+            f"accounts.{a}", spec, required=frozenset({"uid", "home", "shell"}),
+            optional=frozenset({"linger", "groups", "gid"})
         )
+        gid = spec.get("gid", spec["uid"])  # T-7648: absent => the user-private gid == uid
+        if "gid" in spec and (not isinstance(gid, int) or isinstance(gid, bool) or gid < 1000):
+            raise ManifestError(f"accounts.{a}.gid: must be an int >= 1000")
+        if gid in private_gids:
+            raise ManifestError(f"accounts.{a}.gid: duplicate private gid {gid} also used by {private_gids[gid]}")
+        private_gids[gid] = a
         if (not isinstance(spec["uid"], int) or isinstance(spec["uid"], bool) or spec["uid"] < 1000
                 or spec["uid"] in uids):
             raise ManifestError(f"accounts.{a}: uid must be a unique int >= 1000")
@@ -302,10 +358,10 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
                 raise ManifestError(f"accounts.{a}: group {g!r} is not allowlisted")
         if len(set(memberships)) != len(memberships):
             raise ManifestError(f"accounts.{a}.groups: duplicate memberships are refused")
-    for uid, account in uids.items():
-        if uid in group_gids:
+    for gid, account in private_gids.items():
+        if gid in group_gids:
             raise ManifestError(
-                f"accounts.{account}.uid: private-group gid {uid} collides with allowlisted group {group_gids[uid]!r}"
+                f"accounts.{account}: private-group gid {gid} collides with allowlisted group {group_gids[gid]!r}"
             )
 
     roots = [_norm_abs(f"installer_roots[{index}]", root)
@@ -442,12 +498,18 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
             raise ManifestError(f"mailbox_dirs.{m}.path: {spec['path']!r} duplicates mailbox_dirs.{dir_paths[spec['path']]}")
         dir_paths[spec["path"]] = m
 
+    unit_entries = _mapping_section(doc, "units")
+    for uid_, spec in unit_entries.items():  # T-7649: instance entries are checked against the merged templates
+        if is_instance_unit(spec):
+            instance_unit_name(f"units.{uid_}", uid_, spec, unit_entries)
     for section, root in (("units", UNIT_DIR), ("dbus_policies", DBUS_DIR)):
         entries = _mapping_section(doc, section)
         for uid_, spec in entries.items():
             where = f"{section}.{uid_}"
             if not isinstance(uid_, str) or not _ID_RE.match(uid_):
                 raise ManifestError(f"{where}: bad id")
+            if section == "units" and is_instance_unit(spec):
+                continue  # validated above; it has no file of its own
             optional = frozenset({"enable"}) if section == "units" else frozenset()
             spec = _entry(where, spec, required=frozenset({"path", "source", "sha256"}), optional=optional)
             if "enable" in spec and not isinstance(spec["enable"], bool):
@@ -456,7 +518,7 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
             if section == "units":
                 rel = dest[len(root):] if dest.startswith(root) else None
                 # a unit file or ONE drop-in level (<unit>.d/<name>.conf)
-                if rel is None or not re.match(r"^[A-Za-z0-9@_.-]+(?:\.d/[A-Za-z0-9_.-]+\.conf)?$", rel):
+                if rel is None or not re.match(r"^[A-Za-z0-9@_.-]+(?:\.d/[A-Za-z0-9_.-]+\.conf)?\Z", rel):
                     raise ManifestError(f"{where}: {dest!r} is not a unit file or drop-in under {root}")
             else:
                 _under(where, dest, root)
@@ -508,11 +570,21 @@ def load_manifest(doc: Any, *, repo_root: Path | None = None) -> Manifest:
 
     for index, raw in enumerate(_list_section(doc, "legacy_requirements")):
         where = f"legacy_requirements[{index}]"
-        requirement = _entry(where, raw, required=frozenset({"path", "note"}))
+        requirement = _entry(where, raw, required=frozenset({"path", "note"}),
+                             optional=frozenset({"source", "sha256"}))
         _norm_abs(f"{where}.path", requirement["path"])
         if not isinstance(requirement["note"], str) or not requirement["note"]:
             raise ManifestError(f"{where}.note: must be a non-empty string")
-    return Manifest(doc, hashlib.sha256(canonical(doc).encode("ascii")).hexdigest())
+        # T-7742: an optional pin (no executable-install family exists): HS10 then also compares content.
+        if ("source" in requirement) != ("sha256" in requirement):
+            raise ManifestError(f"{where}: source and sha256 go together (both or neither)")
+        if "sha256" in requirement:
+            if not (isinstance(requirement["sha256"], str) and _SHA_RE.match(requirement["sha256"])):
+                raise ManifestError(f"{where}: sha256 must be a 64-hex digest")
+            src = requirement["source"]
+            if not isinstance(src, str) or not src or src.startswith("/") or ".." in src.split("/"):
+                raise ManifestError(f"{where}: source must be a repo-relative path")
+    return Manifest(doc, manifest_digest(doc))
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +602,31 @@ class Resolved:
     subject: str            # the one piece of host state this op converges
     after: Any              # its desired value (None = absent)
     entry: Mapping[str, Any]  # the manifest entry every value came from
+
+
+def private_gid(spec: Mapping[str, Any]) -> int:
+    """An account's user-private gid: its declared ``gid``, else ``uid`` (T-7648)."""
+
+    return spec.get("gid", spec["uid"])
+
+
+def _check_external(where: str, value: Any, repo_root: Path | None) -> None:
+    """``external`` names the registry component that creates a reference-only group (T-7648)."""
+
+    if not isinstance(value, str) or not value:
+        raise ManifestError(f"{where}: must be a non-empty string naming the creating component")
+    if not _NAME_RE.fullmatch(value):
+        raise ManifestError(f"{where}: {value!r} is not a valid component id")
+    if repo_root is None:
+        return
+    reg = repo_root / "registry" / "systems.yaml"
+    try:
+        ids = {s.get("id") for s in (yaml.safe_load(reg.read_text(encoding="utf-8")) or {}).get("systems") or []
+               if isinstance(s, dict)}
+    except (OSError, yaml.YAMLError):
+        raise ManifestError(f"{where}: registry/systems.yaml is unreadable; cannot verify {value!r}") from None
+    if value not in ids:
+        raise ManifestError(f"{where}: {value!r} is not a component id in registry/systems.yaml")
 
 
 def _need(section: Mapping[str, Any], key: str, what: str) -> Mapping[str, Any]:
@@ -557,10 +654,13 @@ def resolve(family: str, params: Mapping[str, str], manifest: Manifest) -> Resol
     if family in ("account.ensure", "account.retire"):
         spec = _need(m.section("accounts"), params["account"], "account")
         refuse_observe(params["account"], "account mutation")
-        after = {"uid": spec["uid"], "gid": spec["uid"], "home": spec["home"], "shell": spec["shell"], "locked": family == "account.retire"}
+        after = {"uid": spec["uid"], "gid": private_gid(spec), "home": spec["home"], "shell": spec["shell"], "locked": family == "account.retire"}
         return Resolved(family, f"passwd:{params['account']}", after, spec)
     if family == "group.ensure":
         spec = _need(m.section("groups"), params["group"], "group")
+        if "external" in spec:
+            raise ParamError(f"group.ensure: group {params['group']!r} is reference-only (created by "
+                             f"{spec['external']}); creating or changing it is refused")
         return Resolved(family, f"group:{params['group']}", {"gid": spec["gid"]}, spec)
     if family == "group.member":
         acct = _need(m.section("accounts"), params["account"], "account")
@@ -595,6 +695,11 @@ def resolve(family: str, params: Mapping[str, str], manifest: Manifest) -> Resol
         return Resolved(family, f"linger:{params['account']}", True if family == "linger.enable" else None, spec)
     if family in ("unit.system.install", "unit.system.enable"):
         spec = _need(m.section("units"), params["unit"], "unit")
+        if is_instance_unit(spec):  # T-7649: enable only; the template is installed by its own base entry
+            if family == "unit.system.install":
+                raise ParamError(f"unit.system.install: {params['unit']} is a template instance; it has no file")
+            name = instance_unit_name(f"units.{params['unit']}", params["unit"], spec, m.section("units"))
+            return Resolved(family, f"enabled:{name}", True if params["state"] == "enabled" else None, spec)
         if family == "unit.system.enable":
             if ".d/" in spec["path"]:
                 raise ParamError(f"unit.system.enable: {params['unit']} is a drop-in, not an enableable unit")

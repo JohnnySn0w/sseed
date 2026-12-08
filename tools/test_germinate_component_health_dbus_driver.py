@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tools import mailbox_onboard
+from tools import pantheon_config_health_dbus
 from tools._organ_lifecycle import CommandResult
+from tools.checkout_spec import CheckoutEntry, CheckoutMode, CheckoutSpec
 from tools.germinate.components import health1_dbus as health_dbus
 from tools.germinate.components import germination_engine_health_exporter as engine_exporter
 from tools.germinate.components import health1_observers as observers
@@ -41,6 +43,32 @@ class FixtureTimedRunner:
         if call and call[0] == "getfacl":
             return CommandResult(1, "", "No such file or directory")
         return CommandResult(1, "", "fixture has no observation for command")
+
+
+class PantheonConfigFixtureRunner:
+    def __init__(self, checkout: Path, remote: str, target: str) -> None:
+        self.checkout, self.remote, self.target = checkout, remote, target
+
+    def run(self, argv, *, timeout: float) -> CommandResult:
+        if timeout <= 0:
+            raise RuntimeError("fixture received an expired command deadline")
+        call = tuple(argv)
+        prefix = call[:3] if call[:2] == ("git", "-C") else ("git", "-C", str(self.checkout))
+        bound_checkout = Path(os.path.realpath(prefix[2]))
+        replies = {
+            prefix + ("rev-parse", "--show-toplevel"): CommandResult(0, f"{bound_checkout}\n", ""),
+            prefix + ("remote", "get-url", "origin"): CommandResult(0, self.remote + "\n", ""),
+            ("git", "ls-remote", "--", self.remote):
+                CommandResult(0, f"{self.target}\trefs/heads/main\n", ""),
+            prefix + ("rev-parse", "HEAD"): CommandResult(0, self.target + "\n", ""),
+            prefix + ("symbolic-ref", "--short", "-q", "HEAD"): CommandResult(0, "main\n", ""),
+            prefix + ("status", "--porcelain"): CommandResult(0, "", ""),
+            prefix + ("cat-file", "-e", f"{self.target}^{{commit}}"): CommandResult(0, "", ""),
+            prefix + ("rev-list", "--count", f"{self.target}..HEAD"): CommandResult(0, "0\n", ""),
+            prefix + ("rev-list", "--count", f"HEAD..{self.target}"): CommandResult(0, "0\n", ""),
+            prefix + ("config", "--get", "core.hooksPath"): CommandResult(0, ".githooks\n", ""),
+        }
+        return replies.get(call, CommandResult(1, "", "fixture has no observation for command"))
 
 
 class FixtureIdentity:
@@ -122,6 +150,30 @@ def _watch_provider(config: dict, repo: Path, registration) -> ComponentHealthPr
     )
 
 
+def _pantheon_config_provider(config: dict, repo: Path, registration) -> ComponentHealthProvider:
+    checkout = Path(config["pantheon_checkout"])
+    remote = "ssh://git@example.invalid/studio/pantheon-config.git"
+    target = "a" * 40
+    spec = CheckoutSpec({
+        "pantheon-config-fixture": CheckoutEntry(
+            checkout_id="pantheon-config-fixture",
+            logical_repo="pantheon-config",
+            remote_ref="manifest",
+            target_account="fixture-owner",
+            target_path=str(checkout),
+            mode=CheckoutMode(tracking="main"),
+            update_policy="ff-only",
+        )
+    })
+    return pantheon_config_health_dbus.build_provider(
+        repo,
+        spec=spec,
+        remote_resolver=lambda _logical, _deadline: remote,
+        runner=PantheonConfigFixtureRunner(checkout, remote, target),
+        verify=registration.verify,
+    )
+
+
 def main() -> None:
     import dbus
     import dbus.bus
@@ -138,6 +190,7 @@ def main() -> None:
     providers = {
         "host-substrate": _host_provider(repo, registrations["host-substrate"]),
         "mailbox": _mailbox_provider(config, repo, registrations["mailbox"]),
+        "pantheon-config": _pantheon_config_provider(config, repo, registrations["pantheon-config"]),
         "watch": _watch_provider(config, repo, registrations["watch"]),
     }
     engine_backend = None

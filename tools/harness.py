@@ -307,6 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     quarantine_p.add_argument("action", choices=("list", "land", "drop"))
     quarantine_p.add_argument("entry_id", nargs="?", default=None, help="Quarantined entry id (land/drop).")
+    quarantine_p.add_argument(
+        "--index", type=int, default=None, metavar="N",
+        help="Select the 1-based row number shown by `quarantine list` (land/drop).",
+    )
     quarantine_p.add_argument("--reason", default=None, help="Required for land/drop.")
 
     return parser
@@ -390,12 +394,19 @@ def validate_args(args: argparse.Namespace) -> None:
         _validate_pause_args(args, state=seat_state.STATE_DEEP_SLEEP)
 
     if args.command == "quarantine" and args.action in ("land", "drop"):
-        if not args.entry_id:
-            raise HarnessCliError(f"quarantine {args.action} requires <entry-id>")
+        selectors = int(args.entry_id is not None) + int(args.index is not None)
+        if selectors != 1:
+            raise HarnessCliError(
+                f"quarantine {args.action} requires exactly one of <entry-id> or --index N"
+            )
+        if args.index is not None and args.index < 1:
+            raise HarnessCliError("quarantine --index must be at least 1")
         if not args.reason:
             raise MissingReasonError(f"quarantine {args.action}")
-    if args.command == "quarantine" and args.action == "list" and args.entry_id:
-        raise HarnessCliError("quarantine list takes no <entry-id>")
+    if args.command == "quarantine" and args.action == "list" and (
+        args.entry_id is not None or args.index is not None
+    ):
+        raise HarnessCliError("quarantine list takes neither <entry-id> nor --index")
 
     hs.validate_persona(args.persona)
     # T-4737: a role id shared by several seats cannot say whose override this
@@ -489,7 +500,9 @@ def _kill_tmux_session(session: str, *, dry_run: bool) -> bool:
     if live and not dry_run:
         pane_pid, pane_command = _tmux_pane_identity(session)
         if "appserver_supervise.py" in pane_command and "--controller-owned" in pane_command.split():
-            _graceful_controller_owned_shutdown(session, pane_pid, pane_command)
+            report = _graceful_controller_owned_shutdown(session, pane_pid, pane_command)
+            if report:
+                print(f"harness: {report}", file=sys.stderr)
         else:
             subprocess.run(["tmux", "kill-session", "-t", tmux_exact.session_target(session)], capture_output=True)
     return live
@@ -561,18 +574,65 @@ def _is_controller_owned_wrapper_argv(argv: tuple[str, ...]) -> bool:
     )
 
 
+_FIRST_BOOT_CLAUDE_BASENAMES = frozenset({"claude", "claude.exe"})
+
+
+def _is_first_boot_claude_argv(argv: tuple[str, ...]) -> bool:
+    """T-7631: the controller-owned wrapper exec'd into the first-boot claude binary."""
+    return bool(argv) and Path(argv[0]).name in _FIRST_BOOT_CLAUDE_BASENAMES
+
+
+def _pgroup_survivors(pgid: int, *, proc_root: Path = Path("/proc")) -> list[tuple[int, str]]:
+    """T-7631: live (non-zombie) processes still in process group ``pgid``, as (pid, comm).
+
+    Read-only /proc scan, no signal of any kind, so it cannot affect a process. An unreadable
+    entry is skipped (it exited mid-scan or is not ours to read)."""
+    found: list[tuple[int, str]] = []
+    try:
+        entries = sorted(proc_root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+            comm = text[text.index("(") + 1 : text.rindex(")")]
+            fields = text[text.rindex(")") + 2 :].split()
+            state, pgrp = fields[0], int(fields[2])
+        except (OSError, ValueError, IndexError):
+            continue
+        if pgrp == pgid and state not in {"Z", "X"}:
+            found.append((int(entry.name), comm))
+    return found
+
+
 def _graceful_controller_owned_shutdown(
     session: str, pane_pid: int, pane_command: str, *, timeout: float = 45.0
-) -> None:
-    """Ask the app-server wrapper to reap its children before tmux disappears.
+) -> str:
+    """Ask the pinned pane process to exit gracefully before tmux disappears.
 
-    The wrapper's SIGTERM handler unwinds through ``Supervisor.shutdown``.
-    That method refuses to exit when any recorded process-group identity is
-    unknown or reused, so session disappearance is the cleanup receipt.  A
-    timeout is a HOLD: never fall back to ``tmux kill-session``.
+    Two shapes are accepted, both identified by the LIVE argv (``pane_start_command`` is tmux
+    launch history, not proof) and pinned by pidfd + /proc starttime around ``pidfd_open``:
+
+    * the codex app server wrapper (``appserver_supervise.py --controller-owned``): its SIGTERM
+      handler unwinds through ``Supervisor.shutdown``, which refuses to exit when any recorded
+      process-group identity is unknown or reused, so session disappearance is the receipt;
+    * T-7631: a ``claude`` / ``claude.exe`` pane.  Claude runtimes are NOT launched through the
+      wrapper; the controller starts them directly with tmux's new session command.  The safety here
+      does not rest on the pane's start command.  It rests on the scope the controller JUST
+      created (the caller, ``runtime_controller._cleanup_failed_created_runtime``, only gets
+      here for ``started.created_scope``), the pidfd + starttime pin, SIGTERM only, and
+      timeout = HOLD.  Anything whose live argv is neither shape is refused.
+
+    A timeout is a HOLD: never fall back to ``tmux kill-session`` or SIGKILL.  For the claude
+    shape, after the pinned process exits the pane's process group is scanned (read-only, no
+    signal) and the returned string reports any survivor as an orphan ("" when clean or for the
+    wrapper shape).  The caller must surface it.
     """
     before_identity = _live_process_identity(pane_pid)
-    if not _is_controller_owned_wrapper_argv(before_identity[1]):
+    first_boot_claude = _is_first_boot_claude_argv(before_identity[1])
+    if not (first_boot_claude or _is_controller_owned_wrapper_argv(before_identity[1])):
         raise hs.HarnessStateError(
             "restart refused: tmux reports a controller-owned wrapper but the live pane "
             f"argv does not match appserver_supervise.py --controller-owned (pid {pane_pid})"
@@ -611,15 +671,26 @@ def _graceful_controller_owned_shutdown(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                subject = "first-boot claude" if first_boot_claude else "wrapper"
                 raise hs.HarnessStateError(
-                    "restart refused: controller-owned wrapper cleanup did not complete; "
-                    "the pinned wrapper remained live and no hard-kill fallback was attempted"
+                    f"restart refused: controller-owned {subject} cleanup did not complete; "
+                    f"the pinned {subject} remained live and no hard-kill fallback was attempted"
                 )
             readable, _, _ = select.select([pidfd], [], [], min(0.25, remaining))
             if readable:
-                return
+                break
     finally:
         os.close(pidfd)
+    if not first_boot_claude:
+        return ""
+    survivors = _pgroup_survivors(pane_pid)
+    if not survivors:
+        return ""
+    listed = ", ".join(f"{pid}({comm})" for pid, comm in survivors)
+    return (
+        f"orphan: process group {pane_pid} still has live process(es) after session {session!r} "
+        f"went away: {listed}; none were signalled"
+    )
 
 
 def _request_handoff_first(persona: str) -> Any:
@@ -780,8 +851,19 @@ def _print_launch_config_status(
 
 def _txt(value: Any, limit: int = 120) -> str:
     """T-6707: a record-sourced value for a `status` line: one line, ASCII-escaped (so no newline, ESC
-    or non-ASCII can forge or hide a line), truncated. Plain identifiers and numbers print unchanged."""
-    return json.dumps(str(value)[:limit], ensure_ascii=True)[1:-1]  # truncate BEFORE escaping: no partial \\u
+    or non-ASCII can forge or hide a line), truncated. T-6713 bounds the escaped text itself, while
+    adding only whole JSON escape atoms. Plain identifiers and numbers print unchanged."""
+    if limit <= 0:
+        return ""
+    parts: list[str] = []
+    used = 0
+    for char in str(value)[:limit]:
+        atom = json.dumps(char, ensure_ascii=True)[1:-1]
+        if used + len(atom) > limit:
+            break
+        parts.append(atom)
+        used += len(atom)
+    return "".join(parts)
 
 
 def _print_seat_state(persona: str, *, root: Path) -> None:
@@ -1279,6 +1361,15 @@ def _quarantine_row(root: Path, entry_id: str) -> dict[str, Any]:
     return rows[-1]
 
 
+def _quarantine_row_by_index(root: Path, index: int) -> dict[str, Any]:
+    rows = _open_quarantine(root)
+    if index > len(rows):
+        raise hs.HarnessStateError(
+            f"no open quarantined entry at index {index}; run `quarantine list` again"
+        )
+    return rows[index - 1]
+
+
 def _quarantine_id_lock(root: Path, entry_id: str) -> int:
     """Non-blocking exclusive flock for one quarantined id; the caller closes it."""
     import hashlib
@@ -1319,13 +1410,27 @@ def _do_quarantine(args: argparse.Namespace, *, operator: str, root: Path, dry_r
     shape); `drop` lands a record of the drop. Either way the quarantine row is
     tombstoned only after the ledger step landed or spooled the new entry."""
     del operator
+    # Resolve a copy-safe list index under the spool lock, then pin its id. A concurrent
+    # land/drop can invalidate the selection, so the open-row lookup is repeated after
+    # the per-id lock is held and fails closed if that row is no longer open.
+    spool_fd = _spool_lock(root)
+    try:
+        selected = (
+            _quarantine_row_by_index(root, args.index)
+            if args.index is not None
+            else _quarantine_row(root, args.entry_id)
+        )
+        entry_id = str(selected["entry"].get("id"))
+    finally:
+        os.close(spool_fd)
+
     # T-5028 review MINOR 3: one land/drop per id at a time (held until the
     # tombstone step), and the open-row lookup under the spool flock.
-    id_lock = _quarantine_id_lock(root, args.entry_id)
+    id_lock = _quarantine_id_lock(root, entry_id)
     try:
         spool_fd = _spool_lock(root)
         try:
-            row = _quarantine_row(root, args.entry_id)
+            row = _quarantine_row(root, entry_id)
         finally:
             os.close(spool_fd)
     except BaseException:
@@ -1337,12 +1442,12 @@ def _do_quarantine(args: argparse.Namespace, *, operator: str, root: Path, dry_r
     original_text = json.dumps(original, sort_keys=True)[:2000]
     if args.action == "land":
         summary = (
-            f"quarantine land on {args.persona}: re-landed quarantined entry {_txt(args.entry_id)} as {new_id} "
+            f"quarantine land on {args.persona}: re-landed quarantined entry {_txt(entry_id)} as {new_id} "
             f"(quarantined because: {_txt(row.get('reason'))}) — original: {original_text} — reason: {args.reason}"
         )
     else:
         summary = (
-            f"quarantine drop on {args.persona}: dropped quarantined entry {_txt(args.entry_id)} "
+            f"quarantine drop on {args.persona}: dropped quarantined entry {_txt(entry_id)} "
             f"(quarantined because: {_txt(row.get('reason'))}) — original: {original_text} — reason: {args.reason}"
         )
     runtime = next(
@@ -1354,7 +1459,7 @@ def _do_quarantine(args: argparse.Namespace, *, operator: str, root: Path, dry_r
         try:
             if status in ("landed", "spooled"):
                 _append_tombstone(
-                    root, args.entry_id, action="landed" if args.action == "land" else "dropped",
+                    root, entry_id, action="landed" if args.action == "land" else "dropped",
                     reason=args.reason, landed_as=new_id if args.action == "land" else None,
                 )
         finally:
@@ -1364,7 +1469,7 @@ def _do_quarantine(args: argparse.Namespace, *, operator: str, root: Path, dry_r
         os.close(id_lock)
     return OverrideResult(
         action_slug=slug, summary=summary, runtime=runtime if isinstance(runtime, str) else None,
-        extra_links=({"type": "ledger", "ref": str(args.entry_id)},),
+        extra_links=({"type": "ledger", "ref": entry_id},),
         after_landing=None if dry_run else tombstone,
     )
 
@@ -1375,11 +1480,11 @@ def _do_quarantine_list(args: argparse.Namespace, *, root: Path) -> int:
         print(f"quarantine: none open (at {quarantine_path(root)})")
         return 0
     print(f"quarantine: {len(rows)} open (at {quarantine_path(root)})")
-    for row in rows:
+    for index, row in enumerate(rows, start=1):
         entry = row["entry"]
         personas = [l.get("ref") for l in entry.get("links", []) if isinstance(l, dict) and l.get("type") == "persona"]
         print(
-            f"  {_txt(entry.get('id'))}: persona={','.join(_txt(x) for x in personas) or '?'} "
+            f"  [{index}] {_txt(entry.get('id'))}: persona={','.join(_txt(x) for x in personas) or '?'} "
             f"quarantined_at={_txt(row.get('quarantined_at'))} reason={_txt(row.get('reason'))!r}"
         )
     return 0
@@ -1571,7 +1676,7 @@ def _sleep_preflight(args: argparse.Namespace) -> None:
         raise hs.HarnessStateError(
             f"sleep refused: {persona} is not supervised by the harness control plane "
             f"(supervisor: {supervisor or 'none'}); deep-sleep only drains and holds control-plane "
-            "seats. A bespoke seat (the codex daemon) is not put to sleep with this verb"
+            "seats. A bespoke seat is not put to sleep with this verb"
         )
     ttl = None if args.indefinite else (
         parse_duration(args.for_duration) if args.for_duration is not None

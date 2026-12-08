@@ -58,7 +58,7 @@ Then these sections, in this order:
    - D7 (decision flow) — 3-REBOUND budget; propagate chain-of-justification to anyone you sub-dispatch
    - D11 (third-party surface) — READ THE SPEC; fixtures from real surface, never invented   [outbound-API class only]
    - <project-extension Ds, e.g. EX-1 / ED-2, if the cwd project defines them>
-   Always in force: D2 (don't edit hand-curated docs — propose instead), D6 (plan-first; no push/merge), HERMES byte-sequence rule, chain-of-justification.
+   Always in force: D2 (workers don't edit hand-curated docs; they return exact as-built prose, and only an orchestrator or seat explicitly assigned D2 authorship by the current brief or ratification authors it on the same agent branch before review; otherwise return it to the Head for that commit), D6 (plan-first; no push/merge), HERMES byte-sequence rule, chain-of-justification.
    ~~~
 
 5. **§Delegation invariants** — three-line checklist for every worker/subagent brief:
@@ -69,7 +69,7 @@ Then these sections, in this order:
 
 6. **§DECISIONS minimums** — list of choice points the implementer must justify-via, **intent-first** (per `architecture/adr/ORG-034`): each material call names the arc-intent / goal served FIRST (or "goal-neutral maintenance" honestly), with P/D ids as **the how** — methodology compliance, no longer carrying the why. When methodology and intent genuinely conflict mid-arc, intent binds and the deviation is FLAGGED per D6 (the licensed-deviation seam — the flag is mandatory, not an escape hatch). Don't enumerate every possible choice; list the architecturally-load-bearing ones. Implementer adds more as they encounter.
 
-7. **§Acceptance** — smoke loops + test-count delta + byte-sequence-guard + hand-curated-doc-protection + scope-bounds + project/purpose-chain mechanical-resolve check. The last means: the reviewer can mechanically resolve the same `project_id`/`nearest_intent_ref` chain the brief names, and the brief does not infer project identity from repository, persona, or daemon naming. One bulleted list. Refer to standing discipline in `~/CLAUDE.md` + memory pins instead of restating.
+7. **§Acceptance** — smoke loops + test-count delta + byte-sequence-guard + hand-curated-doc-protection + scope-bounds + project/purpose-chain mechanical-resolve check. The last means: the reviewer can mechanically resolve the same `project_id`/`nearest_intent_ref` chain the brief names, and the brief does not infer project identity from repository, persona, or daemon naming. When implementation changes behavior covered by hand-curated prose, §Acceptance names each affected prose path and requires the worker to return exact proposed as-built text with code/test references, not edit the path. Before reviewer dispatch, an orchestrator or seat explicitly assigned D2 authorship by the current brief or ratification authors and commits that prose on the same agent branch; otherwise the proposal and branch return to the Head for the authorized pre-review commit. The reviewer contract names the combined code-and-prose head and requires claim-by-claim consistency review. One bulleted list. Refer to standing discipline in `~/CLAUDE.md` + memory pins instead of restating.
 
 8. **§Plan-first contract** — implementer returns plan inline FULL BODY (per `rulebook/directives.md` D6 — plan-first protocol + locked-answer-deviation handling; D5 — smoke verification discipline / literal output rule). Plan = (a) file paths, (b) test-name→body-shape mapping, (c) DECISIONS list, intent-first (arc-intent/goal served + P/D-as-how, per ORG-034), (d) plan-flags.
 
@@ -88,6 +88,10 @@ That's the whole brief. ~1-2 pages typical.
 - **"Explicitly NOT in scope" enumeration of 12 items**. State the 2-3 most-likely-misread items; trust the implementer for the rest.
 
 ## Hard rules (load-bearing)
+
+### As-built prose is part of the reviewed implementation
+
+A code-changing brief must not leave behavior-describing prose to a later documentation ticket. The worker proposes; the D2-authorized dispatching orchestrator or seat authors and commits on the same branch; the reviewer checks the combined head against the implementation.
 
 ### Detect-and-reset on sticky-belief drift (within 2 REBOUNDs)
 
@@ -157,10 +161,10 @@ The one-line principle: directives.md is canonical; the skill summarizes it; the
 - `rulebook/principles.md` P1 (architecture over policy), P2 (principles-first, re-grounded as intent-first per ORG-034), P3, P4, P5
 - `rulebook/directives.md` D1 (the operator's bandwidth), D2 (hand-curated docs), D3 (autonomy bar), D4 (brief quality bar — verify symbols at source; coverage cross-check; e2e smoke for read-paths), D5 (smoke verification discipline — literal output, orchestrator runs smokes directly, IPC wet-run), D6 (plan-first protocol + locked-answer-deviation handling), D7 (decision flow execution — Team-pattern dispatch; D2 dynamic scope-split; 3-REBOUND budget; bubble-up criteria), D8 (HO self-discipline — sticky-belief at N=2 → fresh-context redispatch), D9 (orchestrator response contract + inbox discipline), D10 (context-frugality / minimum-traversal-to-precise-info), D11 (third-party / outbound-API surface — read the authoritative spec; fixtures from the real surface, never hand-invented)
 - `~/CLAUDE.md` §Chain of justification (recursive propagation)
-- Auto-memory (user-scope `~/.claude/projects/-home-claude/memory/`):
-  - `user_no_time_pressure_in_architecture.md` — strip time-pressure framing from architectural messages
-  - `feedback_self_reference_drift.md` — say "I'll write" not "HO writes"
-  - Other reference / project / user pins (see MEMORY.md index)
+- Standing rules (formerly per-seat memory pins):
+  - Strip wall-clock / time-pressure framing from architectural messages (D12; D8's time-pressure smell test)
+  - Self-reference: say "I'll write", not "HO writes", when the actor is you
+  - Your own seat's memory pins, where you have them (per-seat; not readable by other seats)
 - `bugs/` — gotcha catalog (grep-keyword filenames; reference, not inline)
 
 ## Authoring discipline

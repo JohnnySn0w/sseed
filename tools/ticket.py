@@ -42,7 +42,9 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -232,6 +234,10 @@ FRONT_MATTER_FIELD_ORDER = (
     # `dropped_reason` is REQUIRED when substate==dropped (ORG-021 §substates);
     # `dropped_from_state` records the open dir the drop came from (inbox|active).
     "appetite",
+    "appetite_value",  # T-7705 / ORG-089 sub-scores + provenance
+    "appetite_alignment",
+    "appetite_reversibility",
+    "appetite_source",
     "bet_ref",
     "substate",
     "dropped_reason",
@@ -310,6 +316,10 @@ OPTIONAL_FRONT_MATTER = (
     "serves",
     "retest_status",
     "appetite",  # T-3440 / ORG-089
+    "appetite_value",  # T-7705
+    "appetite_alignment",
+    "appetite_reversibility",
+    "appetite_source",
     "bet_ref",
     "substate",
     "dropped_reason",
@@ -1051,7 +1061,10 @@ def _appetite_applicable(fields: dict, created_iso: str | None) -> bool:
     )
 
 
-def _apply_appetite_at_file_time(fields: dict, raw_appetite, created_iso: str | None) -> None:
+def _apply_appetite_at_file_time(
+    fields: dict, raw_appetite, created_iso: str | None,
+    raw_subscores: tuple = (None, None, None), raw_source=None,
+) -> None:
     """Resolve the appetite field at file-time (T-3440 Scope A).
 
     - appetite supplied → normalize to int and set.
@@ -1066,15 +1079,30 @@ def _apply_appetite_at_file_time(fields: dict, raw_appetite, created_iso: str | 
         APPETITE_MEDIUM_DEFAULT,
     )
 
+    from tools.ticket_purpose import APPETITE_SOURCES, resolve_appetite_scores
+
+    # T-7705: sub-scores derive/validate appetite; source marks provenance.
     try:
-        normalized = normalize_appetite(raw_appetite)
+        normalized, subs = resolve_appetite_scores(raw_appetite, *raw_subscores)
     except AppetiteError as exc:
         raise TicketRefusal(str(exc)) from exc
+    source = raw_source.strip() if isinstance(raw_source, str) and raw_source.strip() else None
+    if source is not None and source not in APPETITE_SOURCES:
+        raise TicketRefusal(f"--appetite-source must be one of {list(APPETITE_SOURCES)}, got {source!r}")
+    if source == "default" and subs:
+        raise TicketRefusal("--appetite-source default contradicts the supplied sub-scores")
+    if source == "scored" and normalized is None:
+        raise TicketRefusal("--appetite-source scored needs --appetite or the three sub-scores")
     if normalized is not None:
         fields["appetite"] = normalized
+        fields.update(subs)
+        if source is not None:
+            fields["appetite_source"] = source
         return
     if _is_hygiene(fields) or _created_is_legacy(created_iso):
+        # The blanket medium stamp is a default, not a score (T-7705).
         fields["appetite"] = APPETITE_MEDIUM_DEFAULT
+        fields["appetite_source"] = "default"
         return
     if _appetite_applicable(fields, created_iso):
         raise AppetiteRequired(
@@ -3418,7 +3446,7 @@ def _security_gate_fields(*, title, ask, labels, threat_chain=None,
 def _validate_new_filing_serves(
     *, title: str, raw_serves: object, nearest_intent_ref: str | None,
     automated_filer: object, raw_appetite: object = None,
-    labels: list[str] | None = None,
+    labels: list[str] | None = None, raw_subscores: tuple = (None, None, None),
 ) -> str | None:
     """Validate and normalize the ORG-034 signal for one filing attempt.
 
@@ -3484,7 +3512,9 @@ def _validate_new_filing_serves(
         # hygiene skips only the "missing appetite" item (default is stamped).
         hygiene = bool(set(labels or ()) & HYGIENE_LABELS)
         try:
-            appetite_missing = normalize_appetite(raw_appetite) is None
+            appetite_missing = normalize_appetite(raw_appetite) is None and not any(
+                v is not None for v in raw_subscores  # T-7705: sub-scores derive it
+            )
         except AppetiteError as exc:
             problems.append(f"--appetite is invalid: {exc}")
         else:
@@ -3579,6 +3609,11 @@ def cmd_file(args: argparse.Namespace) -> int:
         automated_filer=getattr(args, "automated_filer", None),
         raw_appetite=getattr(args, "appetite", None),
         labels=labels,
+        raw_subscores=(
+            _opt_arg(args, "appetite_value"),
+            _opt_arg(args, "appetite_alignment"),
+            _opt_arg(args, "appetite_reversibility"),
+        ),
     )
 
     # T-4090: auto-add the justifying project label (or, in enforce mode,
@@ -4021,7 +4056,13 @@ def cmd_file(args: argparse.Namespace) -> int:
                 if isinstance(raw_bet_ref, str) and raw_bet_ref.strip():
                     fields["bet_ref"] = raw_bet_ref.strip()
                 _apply_appetite_at_file_time(
-                    fields, getattr(args, "appetite", None), created
+                    fields, getattr(args, "appetite", None), created,
+                    raw_subscores=(
+                        _opt_arg(args, "appetite_value"),
+                        _opt_arg(args, "appetite_alignment"),
+                        _opt_arg(args, "appetite_reversibility"),
+                    ),
+                    raw_source=_opt_arg(args, "appetite_source"),
                 )
 
                 # T-3168: syntax is already fail-closed above.  During the approved
@@ -4296,6 +4337,22 @@ def _add_successor_arg(sp: argparse.ArgumentParser) -> None:
              "ticket (re-cited + system-coverage.md re-rendered in the same commit). Required "
              "when the registry still cites this ticket as an open gap's owner.",
     )
+    sp.add_argument(
+        "--allow-pinned-tests", dest="allow_pinned_tests", default=None, metavar="REASON",
+        help="T-6804: with --successor, pass a test that compares a registry ticket cell to the "
+             "old id literally (reason + hits recorded in the transition note); use only when "
+             "the flagged tests are not registry-cell pins.",
+    )
+
+
+def _pinned_tests_reason(args: argparse.Namespace) -> str | None:
+    """T-6804: the validated --allow-pinned-tests reason (None when absent; refuses an empty one)."""
+    raw = getattr(args, "allow_pinned_tests", None)
+    if not isinstance(raw, str):  # MagicMock namespaces synthesize attributes
+        return None
+    if not raw.strip():
+        raise TicketRefusal("--allow-pinned-tests requires a non-empty reason")
+    return raw.strip()
 
 
 def _add_register_args(sp: argparse.ArgumentParser) -> None:
@@ -4386,7 +4443,7 @@ def _append_register_row(row: dict) -> Path:
     return path
 
 
-def _plan_registry_gate(tid: str, verb: str, successor: str | None):
+def _plan_registry_gate(tid: str, verb: str, successor: str | None, allow_pinned_tests: bool = False):
     """T-5496: refuse a done-transition that registry/systems.yaml still depends on.
 
     Returns the planned registry edit (None when the ticket owns no gap). Raises
@@ -4426,7 +4483,13 @@ def _plan_registry_gate(tid: str, verb: str, successor: str | None):
             f"{verb} refused: --successor {successor} is already done and cannot own the gap"
         )
     try:
-        return ticket_registry_gate.plan_registry_edit(REPO_ROOT, tid, successor)
+        return ticket_registry_gate.plan_registry_edit(
+            REPO_ROOT, tid, successor, allow_pinned_tests=allow_pinned_tests
+        )
+    except ticket_registry_gate.PinnedTestsError as exc:  # T-6804: refuse before any mutation
+        raise TicketRefusal(
+            ticket_registry_gate.pinned_tests_message(verb, tid, exc.hits, exc.warnings)
+        ) from None
     except ticket_registry_gate.RecitationError:
         raise TicketRefusal(
             f"{verb} refused: could not re-cite safely; edit registry/systems.yaml by hand"
@@ -4448,6 +4511,8 @@ def _do_transition(
     appetite_outcome: str | None = None,
     register_row: dict | None = None,
     successor: str | None = None,
+    allow_unmerged_agent_branch: bool = False,
+    allow_pinned_tests: str | None = None,
 ) -> int:
     """Shared implementation for claim / block / unblock / resolve / drop / reopen.
 
@@ -4558,6 +4623,18 @@ def _do_transition(
         old_path = current
         new_path = new_dir / old_path.name
 
+        # T-6692: a pushed agent/<ticket> branch carrying code must not be
+        # orphaned by resolving its ticket before that code reaches main. Run
+        # after the pull (fresh origin/main) and inside the mutation lock, but
+        # before any ticket/registry/ledger write. The explicit override is
+        # reserved for genuine no-merge dispositions and is recorded by
+        # cmd_resolve in the transition detail.
+        if verb == "resolve" and not allow_unmerged_agent_branch:
+            _refuse_resolve_if_unmerged_agent_branch(
+                tid,
+                refresh=not no_push,
+            )
+
         # 0b'. T-5015: re-check the decision register INSIDE the lock (the pull
         # above can change it); still before any mutation, so nothing to unwind.
         if register_row is not None:
@@ -4567,7 +4644,29 @@ def _do_transition(
         # ticket as an open gap's owner (`registry validate` would go red on main).
         registry_edit = None
         if new_state == "done":
-            registry_edit = _plan_registry_gate(tid, verb, successor)
+            registry_edit = _plan_registry_gate(
+                tid, verb, successor, allow_pinned_tests=bool(allow_pinned_tests)
+            )
+            if registry_edit is not None:
+                # T-6804: warnings/flags are printed now, before later gates run; "(pending
+                # close)" marks that a later refusal can still abort this close.
+                for w in registry_edit.warnings:
+                    print(f"warning: test scan skipped {w}", file=sys.stderr)
+                for h in registry_edit.pinned_other:
+                    print(f"warning: (pending close) test holds the literal {tid} outside a "
+                          f"registry-cell comparison: {h}", file=sys.stderr)
+                if registry_edit.overridden:
+                    note = (f"pinned-tests guard overridden (--allow-pinned-tests): "
+                            f"{allow_pinned_tests}; hits: {', '.join(registry_edit.overridden)}")
+                    detail = f"{detail}; {note}" if detail else note
+                if registry_edit.prose_flags:
+                    print(f"FLAG (pending close): registry prose still names {tid} "
+                          f"(reword by hand; not auto-rewritten):")
+                    for f_ in registry_edit.prose_flags:
+                        print(f"  - {f_}")
+                    keys = ", ".join(f_.split(":", 1)[0] for f_ in registry_edit.prose_flags)
+                    detail = f"{detail}; " if detail else ""
+                    detail += f"FLAG registry prose still names {tid}: {keys}"
 
         # 0c. Closure-validation gate + receipt attach (T-2842 / ORG-065 BT2,
         # §3.3) — BEFORE the git mv, so a gate-mode refusal leaves no trace
@@ -4617,6 +4716,12 @@ def _do_transition(
                     fields.pop(key, None)
                 else:
                     fields[key] = value
+        # Use the post-pull fields under the mutation lock. A peer can set
+        # awaiting-merge while this close is waiting to pull.
+        if new_state == "done":
+            if fields.get("substate") == "awaiting-merge":
+                fields.pop("substate")
+            fields.pop("awaiting_merge_ref", None)
         # T-3081: strip auto_delivered / auto_delivered_at when the transition
         # is a re-shelve/defer (e.g. cmd_unclaim: active→inbox). Same rationale
         # as the cmd_block strip + T-0971 arm-A (cascade-unblock) + T-2350
@@ -4647,11 +4752,7 @@ def _do_transition(
         if verb == "unclaim" and str(stripped_ad).lower() == "true":
             seat = _claiming_persona()
             if pre_strip_holder is not None and pre_strip_holder == seat:
-                declined = fields.get("auto_declined_by") or []
-                if isinstance(declined, str):
-                    declined = [declined]
-                if seat not in declined:
-                    fields["auto_declined_by"] = list(declined) + [seat]
+                if _record_inert_decline(fields, seat):
                     detail = f"{detail}; recorded inert auto-dispatch for {seat}"
         log_verb = _LOG_VERB.get(verb, verb)
         body = append_transition(body, actor, log_verb, detail)
@@ -4875,6 +4976,19 @@ def ticket_holder(fields: dict) -> str | None:
     return _resolve_persona(target)
 
 
+def _record_inert_decline(fields: dict, seat: str) -> bool:
+    """T-6671: add *seat* to `auto_declined_by` (list, bare string coerced).
+    Returns True if it was newly recorded. Shared by the active->inbox unclaim
+    and the T-6824 inbox-delivery release so the two stay consistent."""
+    declined = fields.get("auto_declined_by") or []
+    if isinstance(declined, str):
+        declined = [declined]
+    if seat in declined:
+        return False
+    fields["auto_declined_by"] = list(declined) + [seat]
+    return True
+
+
 def _release_pool_holder(fields: dict, *, in_inbox: bool) -> bool:
     """T-4698: drop a pool ticket's taker (`delivered_to`) alongside the auto_delivered
     strip, but ONLY when the ticket ends up in inbox/. In active/ the taker is the
@@ -4989,6 +5103,15 @@ def _local_ticket_target(tid: str) -> str:
         return ""
 
 
+def _local_ticket_is_watch_dispatch(tid: str) -> bool:
+    """T-7182: is the local copy a watch-dispatch ticket? False on any read error
+    (fail closed: an unreadable ticket gets no cap exemption)."""
+    try:
+        return is_watch_dispatch(parse_ticket(_find_ticket(tid)).fields.get("labels"))
+    except Exception:
+        return False
+
+
 def _role_claim_field_updates(tid: str, persona: str) -> dict | None:
     """T-4695: `{delivered_to: <claimant>}` when *tid* is role-targeted, else None.
     Fail-safe: a read error returns None (the claim itself must not be blocked)."""
@@ -5001,6 +5124,23 @@ def _role_claim_field_updates(tid: str, persona: str) -> dict | None:
     return None
 
 
+# T-7182: the ORG-025 daily watch-dispatch ticket (filed by watch_runner
+# --file-watch-ticket) is time-critical. It is exempt from the one-active WIP cap
+# (claim side + active_holdings) and bypasses the inbox_consumer dispatch mutex.
+# ONE constant; inbox_consumer and watch_runner's filer must agree with it.
+WATCH_DISPATCH_LABEL = "watch-dispatch"
+
+
+def is_watch_dispatch(labels_field) -> bool:
+    """T-7182: EXACT-membership test for WATCH_DISPATCH_LABEL, the single predicate
+    shared by the claim cap, active_holdings and inbox_consumer's mutex bypass.
+    `labels: x` parses to a bare string (one label, never a substring match); a
+    list/tuple is used as is; any other shape is unreadable -> no exemption."""
+    if isinstance(labels_field, str):
+        labels_field = [labels_field]
+    elif not isinstance(labels_field, (list, tuple)):
+        return False
+    return WATCH_DISPATCH_LABEL in labels_field
 _WIP_CAP_ENV = "PANTHEON_MAX_ACTIVE_TICKETS"
 _WIP_CAP_MAX_HORIZON = timedelta(days=7)
 _WIP_CAP_FORM = f"{_WIP_CAP_ENV}=<N>@<ISO-UTC expiry>, e.g. {_WIP_CAP_ENV}=5@2026-10-14T17:00:00Z"
@@ -5017,6 +5157,9 @@ def active_holdings(tickets) -> dict[str, list[str]]:
         if t.fields.get("state") != "active":
             continue
         if t.fields.get("substate") == "awaiting-merge":
+            continue
+        # T-7182: an active watch-dispatch ticket is exempt from the cap.
+        if is_watch_dispatch(t.fields.get("labels")):
             continue
         holder = ticket_holder(t.fields)
         if not holder or holder == "operator":
@@ -5111,8 +5254,9 @@ def cmd_claim(args: argparse.Namespace) -> int:
         _me = _claiming_persona()
         if _taker and _taker != _me and _resolve_persona(_taker) != _me:
             raise TicketRefusal(
-                f"pool ticket {args.ticket} already taken by {_taker}; ask that "
-                f"seat or its orchestrator to unclaim/retarget"
+                f"pool ticket {args.ticket} already taken by {_taker}; ask "
+                f"{_taker} to run `ticket.py unclaim {args.ticket}` (releases an "
+                f"inbox delivery), or wait for the 8h stale release"
             )
         # T-6598: a manual claim of a role:<R> pool ticket must pass the same
         # membership predicate as ready/list and inbox delivery (R ∈
@@ -5156,7 +5300,9 @@ def cmd_claim(args: argparse.Namespace) -> int:
         # and does not count. One predicate shared with the grooming drift
         # check (active_holdings) so the two can't diverge.
         held = active_holdings(_iter_all_tickets()).get(persona, [])
-        if len(held) >= max_active:
+        # T-7182: the time-critical watch-dispatch ticket is claimable on top of
+        # the cap (its own presence is also excluded from `held` above).
+        if len(held) >= max_active and not _local_ticket_is_watch_dispatch(args.ticket):
             raise TicketRefusal(
                 f"WIP cap ({max_active} active per agent): {persona} already "
                 f"holds active {', '.join(held)}. Finish (resolve), retarget, or "
@@ -5220,6 +5366,80 @@ def cmd_claim(args: argparse.Namespace) -> int:
     return rc
 
 
+def _release_inbox_delivery(args: argparse.Namespace) -> int:
+    """T-6824: hand back a role-pool ticket the inbox consumer delivered to the
+    CALLER while it still sits in inbox/. Clears delivered_to + auto_delivered +
+    auto_delivered_at in place (no state move) and records the caller as an inert
+    decline (T-6671). Refuses when the ticket carries no delivery stamp or the
+    stamp is another seat's: the T-5845 claim-side guard stays the exactly-once
+    mutex, this is only the holder's own way out of it. Re-verifies on origin/main
+    (like the claim path) that the stamp is still the caller's before clearing."""
+    tid = args.ticket
+    me = _claiming_persona()
+
+    def _mine(holder: str | None) -> bool:
+        return bool(holder) and (holder == me or _resolve_persona(holder) == me)
+
+    def _refuse_not_holder(holder: str | None) -> TicketRefusal:
+        who = f"delivered to {holder}" if holder else "not delivered to anyone"
+        return TicketRefusal(
+            f"state-mismatch: {tid} is in `inbox` and {who}; unclaim needs an "
+            f"active ticket, or an inbox ticket auto-delivered to you (only the "
+            f"delivery holder can release it)."
+        )
+
+    path = _find_ticket(tid)
+    pre_holder = str(parse_front_matter(path.read_text(encoding="utf-8"))[0]
+                     .get("delivered_to", "") or "").strip() or None
+    if not _mine(pre_holder):
+        raise _refuse_not_holder(pre_holder)
+
+    with git_mutation_lock(label=f"unclaim {tid}"):
+        _pull_if_needed(args.no_push)
+        path = _find_ticket(tid)  # the pull may have moved or rewritten it
+        if path.parent.name != "inbox":
+            raise TicketRefusal(
+                f"concurrent-claim conflict: {tid} is in `{path.parent.name}` "
+                f"after pull; re-evaluate before unclaiming."
+            )
+        text = path.read_text(encoding="utf-8")
+        fields, body = parse_front_matter(text)
+        old_fields = _fm_snapshot(fields)
+        holder = str(fields.get("delivered_to", "") or "").strip() or None
+        if not _mine(holder):
+            raise _refuse_not_holder(holder)
+        # Origin re-check (fail-open, as the claim guard): the stamp there must
+        # still be ours, and the ticket must still be in inbox/.
+        origin_state = _origin_state_of_ticket(tid)
+        if origin_state is not None and origin_state != "inbox":
+            raise TicketRefusal(
+                f"concurrent-claim conflict: {tid} is in `{origin_state}` on "
+                f"origin/main; pull and re-evaluate before unclaiming."
+            )
+        origin_taker = _origin_pool_taker(tid)
+        if origin_taker and not _mine(origin_taker):
+            raise TicketRefusal(
+                f"pool ticket {tid} is now delivered to {origin_taker} on "
+                f"origin/main; not yours to release."
+            )
+
+        stripped_ad = fields.pop("auto_delivered", None)
+        fields.pop("auto_delivered_at", None)
+        fields.pop("delivered_to", None)
+        detail = f"delivered_to cleared (released by {me}); auto_delivered stamp cleared"
+        if _record_inert_decline(fields, me):
+            detail += f"; recorded inert auto-dispatch for {me}"
+        body = append_transition(body, _actor(), _LOG_VERB.get("unclaim", "unclaim"), detail)
+        path.write_text(_build_ticket_text(fields, body, old_fields=old_fields),
+                        encoding="utf-8")
+        _commit_and_push(
+            [path], _build_commit_message("unclaim", tid, _extract_title(body), detail),
+            no_push=args.no_push,
+        )
+    print(f"unclaim {tid} → tickets/inbox/{tid}.md (delivery released; file stays in place)")
+    return 0
+
+
 def cmd_unclaim(args: argparse.Namespace) -> int:
     """Move a ticket from active/ back to inbox/. Inverse of cmd_claim.
 
@@ -5238,6 +5458,9 @@ def cmd_unclaim(args: argparse.Namespace) -> int:
     substate (e.g. appetite-overrun) is left untouched — not this verb's to
     touch.
     """
+    # T-6824: an INBOX ticket is releasable only as an auto-delivery hand-back.
+    if _find_ticket(args.ticket).parent.name == "inbox":
+        return _release_inbox_delivery(args)
     field_updates = _resolve_field_updates_for_awaiting_merge(args.ticket)
     return _do_transition(
         tid=args.ticket,
@@ -5854,25 +6077,7 @@ def _refuse_resolve_if_sop_stub(
 
 
 def _resolve_field_updates_for_awaiting_merge(tid: str) -> dict | None:
-    """T-4119: when resolving a ticket in `substate: awaiting-merge`, strip both
-    the substate and its `awaiting_merge_ref` pointer in the SAME atomic write
-    as the done-transition — the merge this substate was holding a WIP slot
-    open for is realized by the resolve itself, so the pointer must not
-    survive into done/.
-
-    Returns None when there is nothing to strip. `appetite-overrun` can never
-    reach this call (already refused earlier in cmd_resolve by
-    _refuse_resolve_if_overrun), and `dropped` is only ever written
-    atomically with the very done-transition that creates it (cmd_drop), so
-    it can never be present on a ticket resolve is about to act on —
-    `awaiting-merge` is the only substate value this function can observe in
-    practice, but the check is still by VALUE (not "substate is present") so
-    a future substate this function doesn't know about is left alone rather
-    than silently stripped.
-
-    Fail-safe: any read error returns None rather than blocking a legitimate
-    resolve on a corrupt/missing field (same posture as
-    _refuse_resolve_if_overrun / _warn_unmet_deps)."""
+    """Clear merge metadata on claim or unclaim, while preserving other substates."""
     try:
         fields = parse_ticket(_find_ticket(tid)).fields
     except Exception:
@@ -5976,6 +6181,23 @@ def cmd_await_merge(args: argparse.Namespace) -> int:
 
 def cmd_resolve(args: argparse.Namespace) -> int:
     detail = getattr(args, "with_summary", None)
+    raw_allow_unmerged = getattr(args, "allow_unmerged_agent_branch", None)
+    # Older in-process callers use a MagicMock namespace and therefore synthesize
+    # arbitrary attributes on getattr. Only the parser's real string value is an
+    # override; any other type is equivalent to the flag being absent.
+    if not isinstance(raw_allow_unmerged, str):
+        raw_allow_unmerged = None
+    allow_unmerged_reason = (raw_allow_unmerged or "").strip()
+    if raw_allow_unmerged is not None:
+        if not allow_unmerged_reason:
+            raise TicketRefusal(
+                "resolve --allow-unmerged-agent-branch requires a non-empty "
+                "reason explaining why this is a genuine no-merge case"
+            )
+        override_note = (
+            "unmerged agent-branch guard overridden: " + allow_unmerged_reason
+        )
+        detail = "; ".join([detail, override_note]) if detail else override_note
     register_row = _register_gate(args, "resolve")  # T-5015: before any mutation
     _warn_decision_line_shape(detail, surface=f"{args.ticket} resolve --with")
     _warn_unmet_deps(args.ticket, "resolving")
@@ -5997,9 +6219,6 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     receipts_to_attach = _parse_receipt_entries(
         "receipts", getattr(args, "receipt", None) or []
     )
-    # T-4119: strip substate: awaiting-merge + awaiting_merge_ref in the same
-    # atomic write as the done-transition, when present.
-    field_updates = _resolve_field_updates_for_awaiting_merge(args.ticket)
     rc = _do_transition(
         tid=args.ticket,
         expected_state="active",
@@ -6009,9 +6228,10 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         no_push=getattr(args, "no_push", False),
         cascade_callback=_cascade_unblock_dependants,
         receipts_to_attach=receipts_to_attach,
-        field_updates=field_updates,
         register_row=register_row,
         successor=getattr(args, "successor", None),
+        allow_pinned_tests=_pinned_tests_reason(args),
+        allow_unmerged_agent_branch=bool(allow_unmerged_reason),
         # T-3440 / ORG-089: log the shipped outcome for the calibration
         # warm-up. T-3451: folded into _do_transition's own commit (was a
         # disconnected post-transition call that left the shard uncommitted).
@@ -6024,6 +6244,172 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         _warn_recurrence_prediction(detail or "", args.ticket)
         _warn_leftover_worktree(args.ticket)
     return rc
+
+
+def _ticket_agent_remote_refs(
+    tid: str,
+    root: Path | None = None,
+    *,
+    refresh: bool = False,
+) -> list[str]:
+    """Return exact ``origin/agent/<tid>[-*]`` remote-tracking refs.
+
+    A normal pushing resolve refreshes and prunes only the ticket-id prefix.
+    ``--no-push`` remains network-free and inspects the locally known refs.
+    The prefix fetch can also see e.g. T-90 while looking for T-9, so the
+    Python predicate below is the authoritative exact/suffixed boundary.
+    """
+    repo = root or REPO_ROOT
+    if refresh:
+        refspec = (
+            f"+refs/heads/agent/{tid}*:"
+            f"refs/remotes/origin/agent/{tid}*"
+        )
+        fetched = _git("fetch", "--no-tags", "--prune", "origin", refspec, cwd=repo)
+        if fetched.returncode != 0:
+            detail = (fetched.stderr or fetched.stdout).strip()
+            raise TicketError(
+                f"resolve could not refresh origin agent branches for {tid}: "
+                f"{detail or 'git fetch failed'}"
+            )
+
+    listed = _git(
+        "for-each-ref",
+        "--format=%(refname:short)",
+        f"refs/remotes/origin/agent/{tid}",
+        cwd=repo,
+    )
+    if listed.returncode != 0:
+        detail = (listed.stderr or listed.stdout).strip()
+        raise TicketError(
+            f"resolve could not inspect origin agent branches for {tid}: "
+            f"{detail or 'git for-each-ref failed'}"
+        )
+    exact = f"origin/agent/{tid}"
+    return sorted(
+        ref
+        for ref in listed.stdout.splitlines()
+        if ref == exact or ref.startswith(exact + "-")
+    )
+
+
+def _branch_nonticket_patch(branch: str, repo: Path) -> bytes:
+    """Binary patch introduced by *branch*, excluding ticket/ledger records."""
+    base = _git("merge-base", "origin/main", branch, cwd=repo)
+    if base.returncode != 0 or not base.stdout.strip():
+        detail = (base.stderr or base.stdout).strip()
+        raise TicketError(
+            f"resolve could not find merge-base(origin/main, {branch}): "
+            f"{detail or 'no merge base'}"
+        )
+    try:
+        diff = subprocess.run(
+            [
+                "git", "diff", "--binary", "--full-index",
+                f"{base.stdout.strip()}..{branch}", "--", ".",
+                ":(exclude)tickets/**", ":(exclude)ledger/**",
+            ],
+            cwd=repo,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TicketError(f"resolve could not diff {branch}: {exc!r}") from exc
+    if diff.returncode != 0:
+        raise TicketError(
+            f"resolve could not diff {branch}: "
+            f"{diff.stderr.decode(errors='replace').strip() or 'git diff failed'}"
+        )
+    return diff.stdout
+
+
+def _patch_reverse_applies_to_origin_main(patch: bytes, repo: Path) -> bool:
+    """Check *patch* against origin/main without touching the live index/tree."""
+    if not patch:
+        return True
+    with tempfile.TemporaryDirectory(prefix="ticket-resolve-index-") as td:
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(Path(td) / "index")
+        try:
+            read_tree = subprocess.run(
+                ["git", "read-tree", "origin/main"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            if read_tree.returncode != 0:
+                raise TicketError(
+                    "resolve could not load origin/main into the isolated merge "
+                    "check index: "
+                    + read_tree.stderr.decode(errors="replace").strip()
+                )
+            applied = subprocess.run(
+                [
+                    "git", "apply", "--cached", "--reverse", "--check",
+                    "--whitespace=nowarn", "-",
+                ],
+                cwd=repo,
+                env=env,
+                input=patch,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise TicketError(
+                f"resolve could not verify branch content against origin/main: {exc!r}"
+            ) from exc
+    return applied.returncode == 0
+
+
+def _unmerged_ticket_agent_branches(
+    tid: str,
+    root: Path | None = None,
+    *,
+    refresh: bool = False,
+) -> list[str]:
+    """Remote ticket branches whose non-record patch is absent from main."""
+    repo = root or REPO_ROOT
+    main = _git("rev-parse", "--verify", "origin/main^{commit}", cwd=repo)
+    if main.returncode != 0:
+        # Hermetic/offline ticket.py fixtures may intentionally have no origin.
+        # The production pushing path already requires origin/main in
+        # _pull_if_needed; local-only --no-push preserves its established
+        # network-free semantics when there is no remote-tracking namespace.
+        return []
+    unmerged: list[str] = []
+    for branch in _ticket_agent_remote_refs(tid, repo, refresh=refresh):
+        patch = _branch_nonticket_patch(branch, repo)
+        if patch and not _patch_reverse_applies_to_origin_main(patch, repo):
+            unmerged.append(branch)
+    return unmerged
+
+
+def _refuse_resolve_if_unmerged_agent_branch(
+    tid: str,
+    root: Path | None = None,
+    *,
+    refresh: bool = False,
+) -> None:
+    """Refuse resolve while a matching remote branch still owns unmerged code."""
+    repo = root or REPO_ROOT
+    unmerged = _unmerged_ticket_agent_branches(tid, repo, refresh=refresh)
+    if not unmerged:
+        return
+    branch_lines = "\n".join(f"  - {branch}" for branch in unmerged)
+    first = unmerged[0].removeprefix("origin/")
+    raise TicketRefusal(
+        f"resolve refused: {tid} has non-ticket/ledger code on an agent branch "
+        f"that is not present on origin/main:\n{branch_lines}\n"
+        f"Keep the ticket active and point it at the merge:\n"
+        f"  python3 tools/ticket.py await-merge {tid} "
+        f"--ref pantheon-config:{first}\n"
+        f"After the merge lands, rerun resolve. For a genuine no-merge case "
+        f"only, use --allow-unmerged-agent-branch REASON."
+    )
 
 
 def _leftover_worktrees(tid: str, root: Path | None = None) -> list[tuple[str, str]]:
@@ -6103,6 +6489,16 @@ def _record_appetite_outcome(tid: str, outcome: str) -> Path | None:
             appetite = normalize_appetite(t.fields.get("appetite"))
         except AppetiteError:
             appetite = None
+        # T-7705: sub-scores + provenance ride along; absent reads as unknown.
+        subs: dict = {}
+        for key in ("appetite_value", "appetite_alignment", "appetite_reversibility"):
+            try:
+                subs[key] = normalize_appetite(t.fields.get(key))
+            except AppetiteError:
+                subs[key] = None
+        source = t.fields.get("appetite_source")
+        if source not in ("scored", "default"):
+            source = None
         spend_s = ticket_grooming.active_spend_from_transition_log(t, now=now)
         # Pass an explicit ledger_root derived from ticket.REPO_ROOT (the root
         # ticket lifecycle tests patch) rather than letting the writer fall back
@@ -6111,10 +6507,72 @@ def _record_appetite_outcome(tid: str, outcome: str) -> Path | None:
         return ticket_grooming._appetite_outcome_log(
             tid=tid, appetite=appetite, outcome=outcome, now=now,
             active_spend_s=spend_s,
+            subscores=subs, appetite_source=source,
             ledger_root=REPO_ROOT / "ledger" / "appetite",
         )
     except Exception:  # noqa: BLE001 — outcome logging must never break a verb
         return None
+
+
+def _opt_arg(args: argparse.Namespace, name: str):
+    """Optional scalar CLI arg (T-7705): the value when it is a str/int, else
+    None. Absent attributes (older callers building a bare Namespace) and
+    non-scalar stand-ins read as 'not supplied', never as a bogus score."""
+    v = getattr(args, name, None)
+    return v if isinstance(v, (str, int)) and not isinstance(v, bool) else None
+
+
+def _resolve_edit_scores(
+    raw_appetite, args: argparse.Namespace, verb: str,
+) -> "tuple[int, dict[str, int]]":
+    """Resolve --appetite and the optional sub-score flags for a re-decision
+    verb (T-7705). Returns (appetite, subscores); subscores is {} when none were
+    given. Derives appetite from the sub-scores when --appetite is absent;
+    refuses a mismatch, a partial set, or nothing at all."""
+    from tools.ticket_purpose import AppetiteError, resolve_appetite_scores
+    try:
+        appetite, subs = resolve_appetite_scores(
+            raw_appetite,
+            _opt_arg(args, "appetite_value"),
+            _opt_arg(args, "appetite_alignment"),
+            _opt_arg(args, "appetite_reversibility"),
+        )
+    except AppetiteError as exc:
+        raise TicketRefusal(str(exc)) from exc
+    if appetite is None:
+        raise TicketRefusal(
+            f"{verb} requires --appetite <1-10> or all three of "
+            f"--appetite-value/--appetite-alignment/--appetite-reversibility"
+        )
+    return appetite, subs
+
+
+def _appetite_field_updates(appetite: int, subs: dict) -> dict:
+    """Frontmatter updates for a human re-score: the new appetite, sub-scores
+    set (or cleared when absent, since stale ones no longer describe the score),
+    and appetite_source: scored (T-7705)."""
+    from tools.ticket_purpose import APPETITE_SUBSCORE_FIELDS
+    updates: dict = {"appetite": appetite, "appetite_source": "scored"}
+    for k in APPETITE_SUBSCORE_FIELDS:
+        updates[k] = subs[k] if k in subs else _DELETE_FIELD
+    return updates
+
+
+def _add_appetite_subscore_args(parser: argparse.ArgumentParser) -> None:
+    """The three optional ORG-089 sub-score flags (T-7705)."""
+    for flag, what in (
+        ("value", "value-if-it-works"),
+        ("alignment", "strategic alignment"),
+        ("reversibility", "reversibility"),
+    ):
+        parser.add_argument(
+            f"--appetite-{flag}", dest=f"appetite_{flag}", default=None,
+            metavar="1-10",
+            help=f"T-7705 / ORG-089: {what} sub-score (integer 1-10). All three "
+                 f"sub-scores or none; with all three, appetite is their "
+                 f"rounded mean (derived when --appetite is absent, refused "
+                 f"when --appetite disagrees).",
+        )
 
 
 def _inplace_appetite_edit(
@@ -6126,6 +6584,7 @@ def _inplace_appetite_edit(
     no_push: bool,
     require_overrun: bool,
     clear_overrun: bool,
+    subscores: dict | None = None,
 ) -> int:
     """Shared in-place (no dir move) frontmatter edit for re-earn / adjust-appetite.
 
@@ -6157,7 +6616,11 @@ def _inplace_appetite_edit(
                 f"re-earn is a re-decision on an overrun bet; use adjust-appetite "
                 f"to correct a score outside overrun."
             )
-        fields["appetite"] = appetite
+        for key, val in _appetite_field_updates(appetite, subscores or {}).items():
+            if val is _DELETE_FIELD:
+                fields.pop(key, None)
+            else:
+                fields[key] = val
         if clear_overrun and fields.get("substate") == "appetite-overrun":
             fields.pop("substate", None)
         actor = _actor()
@@ -6169,32 +6632,26 @@ def _inplace_appetite_edit(
 
 
 def cmd_re_earn(args: argparse.Namespace) -> int:
-    from tools.ticket_purpose import normalize_appetite, AppetiteError
-    try:
-        appetite = normalize_appetite(args.appetite)
-    except AppetiteError as exc:
-        raise TicketRefusal(str(exc)) from exc
+    appetite, subs = _resolve_edit_scores(args.appetite, args, "re-earn")
     rationale = (args.rationale or "").strip()
     if not rationale:
         raise TicketRefusal("re-earn requires a non-empty --rationale")
     return _inplace_appetite_edit(
         args.ticket, verb="re-earn", appetite=appetite, rationale=rationale,
+        subscores=subs,
         no_push=getattr(args, "no_push", False),
         require_overrun=True, clear_overrun=True,
     )
 
 
 def cmd_adjust_appetite(args: argparse.Namespace) -> int:
-    from tools.ticket_purpose import normalize_appetite, AppetiteError
-    try:
-        appetite = normalize_appetite(args.appetite)
-    except AppetiteError as exc:
-        raise TicketRefusal(str(exc)) from exc
+    appetite, subs = _resolve_edit_scores(args.appetite, args, "adjust-appetite")
     rationale = (args.rationale or "").strip()
     if not rationale:
         raise TicketRefusal("adjust-appetite requires a non-empty --rationale")
     return _inplace_appetite_edit(
         args.ticket, verb="adjust-appetite", appetite=appetite, rationale=rationale,
+        subscores=subs,
         no_push=getattr(args, "no_push", False),
         require_overrun=False, clear_overrun=True,
     )
@@ -6534,6 +6991,7 @@ def cmd_drop(args: argparse.Namespace) -> int:
         field_updates=field_updates,
         skip_closure_gate=True,  # dropped != satisfied (D-N)
         successor=getattr(args, "successor", None),
+        allow_pinned_tests=_pinned_tests_reason(args),
         # T-3451: folded into _do_transition's own commit — see cmd_resolve.
         appetite_outcome="dropped",
     )
@@ -6543,13 +7001,7 @@ def cmd_drop(args: argparse.Namespace) -> int:
 
 
 def cmd_reopen(args: argparse.Namespace) -> int:
-    from tools.ticket_purpose import normalize_appetite, AppetiteError
-    try:
-        appetite = normalize_appetite(args.re_earn_appetite)
-    except AppetiteError as exc:
-        raise TicketRefusal(str(exc)) from exc
-    if appetite is None:
-        raise TicketRefusal("reopen requires --re-earn-appetite <1-10>")
+    appetite, subs = _resolve_edit_scores(args.re_earn_appetite, args, "reopen")
     rationale = (args.rationale or "").strip()
     if not rationale:
         raise TicketRefusal("reopen requires a non-empty --rationale")
@@ -6570,7 +7022,7 @@ def cmd_reopen(args: argparse.Namespace) -> int:
         "substate": _DELETE_FIELD,
         "dropped_reason": _DELETE_FIELD,
         "dropped_from_state": _DELETE_FIELD,
-        "appetite": appetite,
+        **_appetite_field_updates(appetite, subs),
     }
     rc = _do_transition(
         tid=args.ticket,
@@ -6823,6 +7275,7 @@ def cmd_close_noodle(args: argparse.Namespace) -> int:
         no_push=getattr(args, "no_push", False),
         cascade_callback=_close_lifecycle_cascade(spawn_fn),
         successor=getattr(args, "successor", None),
+        allow_pinned_tests=_pinned_tests_reason(args),
     )
 
 
@@ -6881,6 +7334,7 @@ def cmd_close_action(args: argparse.Namespace) -> int:
         no_push=getattr(args, "no_push", False),
         cascade_callback=_close_lifecycle_cascade(make_review),
         successor=getattr(args, "successor", None),
+        allow_pinned_tests=_pinned_tests_reason(args),
     )
 
 
@@ -7188,6 +7642,7 @@ def cmd_cascade(args: argparse.Namespace) -> int:
     the standalone trigger. T-4186: it is now driven by `tools/cascade_sweep.py`
     (level-triggered, seat-side timer) for every stale tid it finds; the
     diff-walk Action that used to invoke it per PR-merge could never push
+    (read-only GITHUB_TOKEN) and
     was retired.
 
     Reuses `_cascade_unblock_dependants` VERBATIM (T-3288's diagnosis: the
@@ -9064,6 +9519,27 @@ def _iter_all_tickets() -> list[Ticket]:
         for name in names:
             out.append(parse_ticket(d / name))
     return out
+
+
+def cmd_held(args: argparse.Namespace) -> int:
+    """Print active awaiting-merge tickets and their refs for a fleet account."""
+    persona = _OS_USER_PERSONA.get(args.actor)
+    if persona is None:
+        raise TicketRefusal(f"unknown fleet OS account: {args.actor!r}")
+    held = []
+    for path in sorted((TICKETS_ROOT / "active").glob("T-*.md")):
+        if not TICKET_FILENAME_RE.fullmatch(path.name):
+            continue
+        try:
+            fields = parse_ticket(path).fields
+        except FileNotFoundError:
+            continue  # The ticket moved out of active during the scan.
+        if fields.get("substate") == "awaiting-merge" and ticket_holder(fields) == persona:
+            ref = str(fields.get("awaiting_merge_ref") or "(missing merge ref)")
+            held.append(f"{path.stem} awaiting-merge {' '.join(ref.split())}")
+    if held:
+        print("\n".join(held))
+    return 0
 
 
 def compute_unblocks(tickets: list[Ticket]) -> dict[str, list[str]]:
@@ -11004,6 +11480,17 @@ def _build_parser() -> argparse.ArgumentParser:
              "(e.g. an ADR id). Its presence marks the ticket a bet for the "
              "appetite-applicability check.",
     )
+    _add_appetite_subscore_args(f)
+    f.add_argument(
+        "--appetite-source",
+        dest="appetite_source",
+        default=None,
+        choices=("scored", "default"),
+        help="T-7705 / ORG-089: provenance of the appetite. 'default' marks a "
+             "medium or fixed value stamped without scoring (automation "
+             "constants); 'scored' marks a judged score. Omitted = unknown "
+             "(the hygiene medium default is stamped 'default' automatically).",
+    )
     f.set_defaults(func=cmd_file)
 
     purpose = sub.add_parser(
@@ -11029,7 +11516,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="commit locally but skip git push; the next pushing op (or a manual push) carries it to origin")
     c.set_defaults(func=cmd_claim)
 
-    uc = sub.add_parser("unclaim", help="move ticket active/ → inbox/ (inverse of claim)")
+    uc = sub.add_parser("unclaim", help="move ticket active/ → inbox/ (inverse of claim); on an inbox ticket auto-delivered to you, releases the delivery in place")
     uc.add_argument("ticket")
     uc.add_argument("--no-push", dest="no_push", action="store_true", default=False,
                     help="commit locally but skip git push; the next pushing op (or a manual push) carries it to origin")
@@ -11187,6 +11674,17 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-push", dest="no_push", action="store_true", default=False,
                    help="commit locally but skip git push; the next pushing op (or a manual push) carries it to origin")
     r.add_argument(
+        "--allow-unmerged-agent-branch",
+        dest="allow_unmerged_agent_branch",
+        default=None,
+        metavar="REASON",
+        help=(
+            "explicit exception for a genuine no-merge disposition when a "
+            "matching origin/agent/<ticket>[-*] branch still carries code; "
+            "the non-empty reason is recorded in the resolve transition"
+        ),
+    )
+    r.add_argument(
         "--receipt",
         action="append",
         default=None,
@@ -11250,8 +11748,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "(stays active; restarts the overrun clock)",
     )
     re_earn.add_argument("ticket")
-    re_earn.add_argument("--appetite", required=True, metavar="1-10",
-                         help="new appetite score (integer 1-10)")
+    re_earn.add_argument("--appetite", default=None, metavar="1-10",
+                         help="new appetite score (integer 1-10); optional when "
+                              "all three sub-score flags are given")
+    _add_appetite_subscore_args(re_earn)
     re_earn.add_argument("--rationale", required=True,
                          help="why the bet is still worth it at the new score")
     re_earn.add_argument("--no-push", dest="no_push", action="store_true", default=False,
@@ -11264,8 +11764,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "was wrong; does not restart the clock)",
     )
     adj.add_argument("ticket")
-    adj.add_argument("--appetite", required=True, metavar="1-10",
-                     help="corrected appetite score (integer 1-10)")
+    adj.add_argument("--appetite", default=None, metavar="1-10",
+                     help="corrected appetite score (integer 1-10); optional when "
+                          "all three sub-score flags are given")
+    _add_appetite_subscore_args(adj)
     adj.add_argument("--rationale", required=True,
                      help="why the original score was wrong")
     adj.add_argument("--no-push", dest="no_push", action="store_true", default=False,
@@ -11371,8 +11873,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "re-earned appetite; restarts the overrun clock",
     )
     ro.add_argument("ticket")
-    ro.add_argument("--re-earn-appetite", dest="re_earn_appetite", required=True,
-                    metavar="1-10", help="new appetite score for the reopened bet")
+    ro.add_argument("--re-earn-appetite", dest="re_earn_appetite", default=None,
+                    metavar="1-10", help="new appetite score for the reopened bet "
+                    "(optional when all three sub-score flags are given)")
+    _add_appetite_subscore_args(ro)
     ro.add_argument("--rationale", required=True,
                     help="why the dropped bet is worth reopening")
     ro.add_argument("--no-push", dest="no_push", action="store_true", default=False,
@@ -11568,6 +12072,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "the normal row listing.",
     )
     ls.set_defaults(func=cmd_list)
+
+    held = sub.add_parser("held", help="list active awaiting-merge tickets and refs held by an account")
+    held.add_argument("--actor", required=True, metavar="OSACCOUNT", help="fleet OS account")
+    held.set_defaults(func=cmd_held, off_main_ok=True)
 
     rdy = sub.add_parser(
         "ready",

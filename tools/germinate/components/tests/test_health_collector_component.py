@@ -309,7 +309,7 @@ def test_hc8_passes_with_exactly_the_expected_set_unreachable(running):
     _repo_, eng = running
     agg = _state(eng)["aggregate"]
     unreachable = {e["component_id"] for e in agg["entries"] if e["reachability"] != "ok"}
-    assert unreachable == EXPECTED_UNREACHABLE and len(agg["entries"]) == 13
+    assert unreachable == EXPECTED_UNREACHABLE and len(agg["entries"]) == 14  # T-7517: + persona-controller.herald
     _state_, inv = _verify(_state(eng), eng)
     assert inv["HC8-reachability"]["status"] == "pass"
 
@@ -492,7 +492,7 @@ def test_configure_attests_the_subscription_then_reruns_empty(running):
     assert outcome.state == "SATISFIED"
     [op] = _ops(plan)
     assert op.kind == "health-collector.subscription-attest"
-    assert op.desired["entry_count"] == "13" and op.desired["declared"] == "germination-engine,harness-manager"
+    assert op.desired["entry_count"] == "14" and op.desired["declared"] == "germination-engine,harness-manager"
     assert _ops(eng.plan("configure", SCOPE, CID)) == ()
     assert eng.verify(SCOPE, CID)[0]["ok"]
 
@@ -509,7 +509,7 @@ def test_configure_attests_a_declared_health1_emitter_with_endpoints(tmp_path):
     sub = _handler(eng).context()["subscription"]
     assert "mailbox-health|mailbox|system" in sub["entries"] and sub["unsubscribable"] == []
     [op] = _ops(eng.plan("configure", SCOPE, CID))
-    assert op.desired["entry_count"] == "14"
+    assert op.desired["entry_count"] == "15"
     assert op.desired["declared"] == "germination-engine,harness-manager,mailbox"
 
 

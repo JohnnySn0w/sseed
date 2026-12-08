@@ -6,6 +6,7 @@ from typing import Literal, Mapping, Protocol
 
 from .artifacts import (
     INTENT_SCHEMA,
+    MAX_INTENT_ARTIFACT_BYTES,
     MANIFEST_SCHEMA,
     RECEIPT_SCHEMA,
     ArtifactError,
@@ -179,7 +180,7 @@ class WalStore:
                     name,
                     expected_uid=self._expected_uid,
                     expected_mode=0o600,
-                    max_bytes=65536,
+                    max_bytes=MAX_INTENT_ARTIFACT_BYTES,
                 )
             except AuthorityError as exc:
                 raise WalStoreError(str(exc)) from exc
@@ -198,7 +199,7 @@ class WalStore:
                 name,
                 expected_uid=self._expected_uid,
                 expected_mode=0o600,
-                max_bytes=65536,
+                max_bytes=MAX_INTENT_ARTIFACT_BYTES,
             )
             record = IntentRecord.from_json_bytes(data)
         except (AuthorityError, ArtifactError, Exception) as exc:

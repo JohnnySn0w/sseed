@@ -1255,10 +1255,10 @@ class AckRecordsTheActorTest(unittest.TestCase):
         """THE POINT: 'which consumer acked these' must be answerable. Two drains
         with different labels must not be conflatable after the fact."""
         mailbox.send(self.inbox, {"n": 1}, sender="peer")
-        mailbox.consume(self.inbox, lambda m: None, label="bridge")
+        mailbox.consume(self.inbox, lambda m: None, label="agent_herald")
         mailbox.send(self.inbox, {"n": 2}, sender="peer")
         mailbox.consume(self.inbox, lambda m: None, label="hand-drain")
-        self.assertEqual([r["label"] for r in self._acks()], ["bridge", "hand-drain"])
+        self.assertEqual([r["label"] for r in self._acks()], ["agent_herald", "hand-drain"])
 
     def test_a_failed_ack_log_cannot_fail_the_ack(self):
         """The message is already in cur/ when this runs; bookkeeping must never

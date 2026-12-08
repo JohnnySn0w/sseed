@@ -26,7 +26,7 @@ The arc's design flip-flop happened because a lock was reversed on an *unverifie
 
 - **Verify the load-bearing fact in source before locking** — don't lock or reverse a lock on a message-asserted premise.
 - **Treat stale inbound instructions as suspect, not authoritative** — especially ones that predate an adjudication.
-- **Once adjudicated on verified facts, do not re-litigate** on messages that predate the adjudication. (Pairs with `feedback_isolating_test_before_root_cause_claim` — ground-truth over narrative.)
+- **Once adjudicated on verified facts, do not re-litigate** on messages that predate the adjudication. (Pairs with `../../lessons/2026-07-28-name-the-other-hypothesis-before-asserting-a-state.md` — ground-truth over narrative.)
 
 ## Where this worked
 

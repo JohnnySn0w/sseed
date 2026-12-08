@@ -65,7 +65,8 @@ from tools.persona_installer import (
     PreflightResult,
 )
 
-from .ports import LiveActuationDisabled, LiveSeatPort, is_live
+from .ports import STANDING_ROOT, LiveActuationDisabled, LiveSeatPort, is_live
+from .shared_gates import SharedGates, verify_leaf
 
 EVIDENCE_SCOPE = "live-seat"
 HANDLER_TIER = "live-seat"
@@ -146,6 +147,17 @@ def resolve_identity(
     return SeatIdentity(persona, account, uid, root)
 
 
+def _manifest_hub_owner() -> str:
+    """The hub owner's account, lazily, from the SAME loader the hub-owner backend binds (``ctx.hub_owner`` via
+    ``MO.load_mailbox_context``, which ``mailbox_legacy.load_context`` wraps; T-6758): no second manifest parser.
+    Calls the loader directly so the seat child's import closure does not grow by ``mailbox_legacy``."""
+
+    from tools import mailbox_onboard as MO
+
+    repo_root = Path(__file__).resolve().parents[3]
+    return MO.load_mailbox_context(repo_root / "instance.yaml", repo_root).hub_owner
+
+
 class _SeatBackendCore:
     """The backend for one bound seat. No pin check here: ``LiveSeatBackend`` is the
     only production subclass and its constructor is the dark gate (structural test)."""
@@ -157,15 +169,22 @@ class _SeatBackendCore:
         *,
         op_registry: OpRegistry,
         handlers: Sequence[Any] = (),
+        shared_gates: SharedGates | None = None,
     ) -> None:
         self.identity = identity
         self.port = port
+        #: T-6808 (ORG-080 C1): admission claims live in ONE shared tree, not this seat's home.
+        self.shared_gates = shared_gates or SharedGates()
         self.root = Path(identity.state_root) / "germinate"
         self.op_registry = op_registry
         self.loaded_op_registry_digest = op_registry.digest
         self.evidence_scope = EVIDENCE_SCOPE
         self.privilege_ceiling = PRIVILEGE_CEILING
         self.bound_account: str | None = identity.account
+        #: T-6738: read-only view of the root-anchored published-standing tree (engine/standing.py; None = off, and
+        #: the engine consults it only while STANDING_READ_ENABLED). The seat never writes it.
+        self.standing_root: Path | None = STANDING_ROOT
+        self.standing_hub_owner: Callable[[], str] = _manifest_hub_owner
         self._handlers: dict[str, Any] = {}
         self._by_kind: dict[str, Any] = {}
         for handler in handlers:
@@ -177,9 +196,15 @@ class _SeatBackendCore:
     def scope(self) -> str:
         return _SEAT_PREFIX + self.identity.account
 
+    #: T-6808: the engine must not lazily bootstrap this backend's gate leaves (it verifies them pre-laid).
+    gates_root_is_shared = True
+
     @property
     def gates_root(self) -> Path:
-        return self.root / "gates"
+        return self.shared_gates.root
+
+    def verify_gates_leaf(self, instance: str, component: str) -> None:
+        verify_leaf(self.shared_gates, instance, component)
 
     @property
     def postboot_marker_path(self) -> Path:

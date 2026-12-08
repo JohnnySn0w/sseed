@@ -927,6 +927,7 @@ class _KinoBackendCore:
     # --- roots -----------------------------------------------------------------------------------------------
     @property
     def gates_root(self) -> Path:
+        # T-6808: exempt from the shared gate tree (ORG-080 C1): kino is a single-backend component, so no other scope or uid can admit it.
         return self.root / "gates"
 
     @property

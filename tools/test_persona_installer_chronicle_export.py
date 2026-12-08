@@ -94,6 +94,25 @@ class PlanShapeTests(ExportCase):
     def test_claude_persona_plan(self) -> None:
         self.check_plan("recovery", "recovery", "agent-recovery")
 
+    def test_seat_dir_values_equal_the_host_substrate_fragment_entry(self) -> None:
+        """T-7649 (c): the installer plan and the host-substrate seat fragment converge ONE dir; they must
+        carry identical path, owner, group and mode (both read manifest_merge.chronicle_seat_dir)."""
+        from tools.germinate.host_substrate import manifest_merge as MM
+
+        projection = self.root / "projection"
+        seat_op = self.op(self.plan("recovery", projection), "chronicle-export.seat")
+        instance = {
+            "persona_installer": {"chronicle_export": dict(CFG)},
+            "roles": {"r": {"persona": "recovery", "account": "agent-recovery", "harness": "claude-code",
+                            "identity": {"uid": 1002, "shell": "/bin/bash", "home_mode": "0750", "groups": [],
+                                         "acl": [], "root_half": "managed"}}},
+        }
+        fragment = MM.fragment_for(MM.identities(instance)["r"])
+        entry = fragment["paths"][f"{EXPORT_ROOT}/recovery"]
+        self.assertEqual(Path(seat_op.target), Path(str(projection) + f"{EXPORT_ROOT}/recovery"))
+        self.assertEqual(dict(seat_op.desired), entry)
+        self.assertIn(f"{EXPORT_ROOT}/recovery", fragment["installer_roots"])
+
     def test_codex_persona_maps_to_appserver_seat_name(self) -> None:
         self.check_plan("consultant", "consultant", "codex")
 

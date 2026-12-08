@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -27,6 +28,11 @@ class BarrierLiveGuardTests(unittest.TestCase):
         self.fallback = _binding(self.root, harness="codex", profile="fallback")
         mailbox.provision(self.primary.mailbox)
         self.persona = self.primary.persona
+        containment = mock.patch.object(
+            persona_bringup, "_codex_containment_ready", return_value=(True, "")
+        )
+        containment.start()
+        self.addCleanup(containment.stop)
 
     def check(self):
         probe = _quota_probe_result(self.primary, self.state)
@@ -50,6 +56,9 @@ class BarrierLiveGuardTests(unittest.TestCase):
     def refused_events(self):
         return [e for e in self.events() if e.get("event") == persona_bringup.BARRIER_REFUSED_EVENT]
 
+    def barrier_events(self):
+        return [e for e in self.events() if e.get("event") == "planned_transition_barrier_started"]
+
     def assert_refused(self, reason: str):
         self.rig_result = self.check()
         self.assertEqual(self.rig_result.decision, "unknown")
@@ -59,6 +68,7 @@ class BarrierLiveGuardTests(unittest.TestCase):
         refused = self.refused_events()
         self.assertEqual(len(refused), 1)
         self.assertEqual(json.dumps(refused[0]).count(f'"reason": "{reason}"'), 1, refused[0])
+        self.assertIn("live_match_basis", refused[0])
         skip = persona_bringup.load_policy_skip(self.state, self.persona)
         self.assertEqual(skip["reason"], persona_bringup.BARRIER_REFUSED_SKIP_REASON)
         self.assertEqual(skip["count"], 1)
@@ -91,12 +101,82 @@ class BarrierLiveGuardTests(unittest.TestCase):
     def test_matched_live_primary_still_opens_barrier_and_clears_streak(self):
         self.rig()
         persona_bringup.bump_policy_skip(self.state, self.persona, persona_bringup.BARRIER_REFUSED_SKIP_REASON)
-        with mock.patch.object(rc, "_match_live_binding", return_value=(self.primary, 1, [])):
+        with mock.patch.object(
+            rc,
+            "_match_live_binding",
+            return_value=(self.primary, 1, [str(self.primary.launch.executable)]),
+        ):
             result = self.check()
         self.assertEqual(result.decision, "planned-transition-started")
         self.assertEqual(rc.transition_state(self.persona, state_root=self.state)["phase"], "preparing")
         self.assertEqual(persona_bringup.load_policy_skip(self.state, self.persona), {})
         self.assertEqual(self.refused_events(), [])
+        self.assertEqual(
+            self.barrier_events()[0]["live_match_basis"],
+            "full-configured-set:strict-model-match",
+        )
+
+    def test_model_less_codex_primary_opens_only_from_full_configured_set(self):
+        self.rig()
+        self.primary = _binding(
+            self.root,
+            harness="codex",
+            profile="primary",
+            fallbacks=("claude/fallback",),
+        )
+        self.primary.launch = dataclasses.replace(self.primary.launch, model="gpt-5.6-sol")
+        self.fallback = _binding(self.root, harness="claude", profile="fallback")
+        self.fallback.launch = dataclasses.replace(
+            self.fallback.launch, model="claude-opus-4-8"
+        )
+        proc = self.root / "proc"
+        cmdline = proc / "31337" / "cmdline"
+        cmdline.parent.mkdir(parents=True)
+        cmdline.write_bytes(
+            b"node\0/usr/bin/codex\0--remote\0unix:///run/user/1000/codex-appserver/as.sock\0"
+        )
+        with mock.patch.object(rc, "_session_exists", return_value=True), \
+             mock.patch.object(rc, "pane_exists", return_value=True), \
+             mock.patch.object(rc, "_pane_process_pid", return_value=31337), \
+             mock.patch.object(rc, "_pid_alive", return_value=True):
+            refusal, basis = persona_bringup._outgoing_live_verdict(
+                self.primary, (self.primary, self.fallback), proc_root=proc
+            )
+        self.assertIsNone(refusal)
+        self.assertEqual(basis, "full-configured-set:sole-harness:model-absent")
+
+    def test_model_less_profile_and_incomplete_set_refuse(self):
+        self.rig()
+        self.primary = _binding(
+            self.root,
+            harness="codex",
+            profile="primary",
+            fallbacks=("claude/fallback",),
+        )
+        self.primary.launch = dataclasses.replace(self.primary.launch, model="gpt-5.6-sol")
+        self.fallback = _binding(self.root, harness="claude", profile="fallback")
+        self.fallback.launch = dataclasses.replace(
+            self.fallback.launch, model="claude-opus-4-8"
+        )
+        refusal, basis = persona_bringup._outgoing_live_verdict(
+            self.primary, (self.primary,)
+        )
+        self.assertEqual(refusal[0], "matcher-error")
+        self.assertIn("candidate-set-mismatch", basis)
+
+        proc = self.root / "proc"
+        cmdline = proc / "31337" / "cmdline"
+        cmdline.parent.mkdir(parents=True)
+        cmdline.write_bytes(b"node\0/usr/bin/codex\0--profile\0production\0")
+        with mock.patch.object(rc, "_session_exists", return_value=True), \
+             mock.patch.object(rc, "pane_exists", return_value=True), \
+             mock.patch.object(rc, "_pane_process_pid", return_value=31337), \
+             mock.patch.object(rc, "_pid_alive", return_value=True):
+            refusal, basis = persona_bringup._outgoing_live_verdict(
+                self.primary, (self.primary, self.fallback), proc_root=proc
+            )
+        self.assertEqual(refusal[0], "zero-match")
+        self.assertEqual(basis, "full-configured-set:model-optional-if-sole-harness")
 
     def test_streak_counts_across_fires_and_other_streak_not_cleared(self):
         self.rig()

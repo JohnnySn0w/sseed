@@ -116,6 +116,35 @@ class RouteTests(unittest.TestCase):  # §6.6, §6.18
         return re_.resolve_route(faulted, cands, liveness=lambda c: c.name in live,
                                  page=lambda s, b: self.pages.append((s, b)), **kw)
 
+    def test_unknown_reading_never_changes_candidate_selection(self):  # T-6789 regression
+        """UNKNOWN is falsy: every (live-set, unknown-set) input routes exactly as plain not-live does."""
+        import itertools
+        names = ("recovery", "consultant", "orchestrator")
+        for faulted in ("claude", "codex"):
+            for live_bits in itertools.product((False, True), repeat=3):
+                live = {n for n, b in zip(names, live_bits) if b}
+                for unk_bits in itertools.product((False, True), repeat=3):
+                    unk = {n for n, b in zip(names, unk_bits) if b and n not in live}
+                    plain = self._route(faulted, [A, B, C], live)
+                    tri = re_.resolve_route(faulted, [A, B, C], page=lambda s, b: None,
+                                            liveness=lambda c: True if c.name in live
+                                            else (re_.UNKNOWN if c.name in unk else False))
+                    self.assertEqual((tri.kind, tri.target), (plain.kind, plain.target),
+                                     (faulted, live, unk))
+
+    def test_page_route_unknown_tag_is_any_candidate_unknown(self):  # T-6789
+        def route(readings, **kw):
+            return re_.resolve_route("claude", [A, B, C], page=lambda s, b: None,
+                                     liveness=lambda c: readings[c.name], **kw)
+        down = {"recovery": False, "consultant": False, "orchestrator": False}
+        self.assertEqual((route(down).kind, route(down).unknown), ("page", False))
+        one_unknown = dict(down, consultant=re_.UNKNOWN)
+        self.assertEqual((route(one_unknown).kind, route(one_unknown).unknown), ("page", True))
+        # A candidate dropped as the episode subject was never considered.
+        subj = route(dict(down, recovery=re_.UNKNOWN), episode_subject="recovery")
+        self.assertEqual((subj.kind, subj.unknown), ("page", False))
+        self.assertFalse(route({"recovery": True, "consultant": False, "orchestrator": False}).unknown)
+
     def test_prefers_other_harness(self):
         r = self._route("claude", [A, B, C], {"recovery", "consultant", "orchestrator"})
         self.assertEqual((r.kind, r.target), ("other_harness", B))

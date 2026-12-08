@@ -240,6 +240,22 @@ def _remove(path, size, dry_run, log, res):
     res["freed"] += size
 
 
+def _scan_error(d, e, res, log):
+    """T-7777: classify an OSError raised while scanning/removing one candidate dir. A FileNotFoundError means
+    the tree changed under us (pytest rotates its own basetemp dirs; a session may be cleaned concurrently):
+    if the dir itself is gone there is nothing to do; if it still exists it is in use, so keep it. Neither is
+    an error. Every other OSError (EACCES, EIO, ...) stays an error and the dir is kept unverified."""
+    if isinstance(e, FileNotFoundError):
+        if not os.path.lexists(d):
+            log("gone %s (vanished mid-scan; nothing to do)" % d)
+        else:
+            res["kept"] += 1
+            log("kept %s (a file vanished mid-scan: in use)" % d)
+        return
+    res["errors"] += 1
+    log("ERROR %s: %s (continuing)" % (d, e))
+
+
 def prune_sessions(root, projects_root, blob, hours, dry_run, now=None, log=print):
     now = time.time() if now is None else now
     cutoff = now - effective_hours(hours) * 3600
@@ -262,8 +278,7 @@ def prune_sessions(root, projects_root, blob, hours, dry_run, now=None, log=prin
                     continue
                 _remove(d, size, dry_run, log, res)
             except OSError as e:
-                res["errors"] += 1
-                log("ERROR %s: %s (continuing)" % (d, e))
+                _scan_error(d, e, res, log)
     return res
 
 
@@ -297,8 +312,7 @@ def prune_pytest(base, uid, blob, hours, dry_run, now=None, log=print):
                 continue
             _remove(d, size, dry_run, log, res)
         except OSError as e:
-            res["errors"] += 1
-            log("ERROR %s: %s (continuing)" % (d, e))
+            _scan_error(d, e, res, log)
     return res
 
 

@@ -21,7 +21,7 @@ Before T-4035 the launch path wrote only the cache, so every relaunch that bypas
 
 Two concrete harms from a stale/empty record (observed T-3995 / T-4022 on specialist):
 1. `context_fill_monitor.active_harness_monitor_gate` can misread the harness (an empty `{}` record → "missing schema" → **disables** Claude-only continuity monitors for a seat actually on claude — when the gate is evaluated in a context that reads the seat's own record).
-2. A future `ensure_runtime` / hand-move / cutover **safety-blocks** on the pane-vs-record mismatch (`_state_matches` False → see [[reference_handmove_fails_on_stale_recorded_runtime_scope]]).
+2. A future `ensure_runtime` / hand-move / cutover **safety-blocks** on the pane-vs-record mismatch (`_state_matches` False).
 
 Note the sibling case: `hand-moving-an-established-seat-onto-the-control-plane.md` **phase Q** (section 4, "quarantine ALL control-plane residue") deliberately moves the record aside, along with every other control-plane-written file, so a consume takeover bootstraps fresh. Its section 8 says why phase Q replaced the older step 3b. That is for a seat you are **tearing down + re-consuming**. THIS SOP is the opposite: a seat that **stayed running** whose record drifted — repair it to match the live pane, no restart.
 
@@ -68,5 +68,4 @@ Account map (persona → account): orchestrator→claude, specialist→agent-spe
 
 - **T-4023** — this SOP + the reconcile subcommand. **T-4022** — the hand-reconcile this tools (specialist, 2026-09-25). **T-3995** — the codex-fallback split-brain whose record-reconcile remainder T-4022 closed.
 - `hand-moving-an-established-seat-onto-the-control-plane.md` **phase Q** — the *quarantine-for-cutover* sibling (reset, not repair). It replaced the older step 3b (that SOP's section 8).
-- [[reference_handmove_fails_on_stale_recorded_runtime_scope]] — the safety-block a stale record causes.
 - **T-4035** (done, 2026-09-28, @71ebaf4bf): `controller_main` persists the record on launch (`_persist_runtime_record_on_launch`). It is best-effort and skips on a dirty controller worktree, which is the case this SOP still repairs.

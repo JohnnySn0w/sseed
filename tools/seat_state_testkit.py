@@ -11,7 +11,7 @@ from tools import seat_state as ss
 def eff(state: str = ss.STATE_ACTIVE, *, asleep: bool = False, oom: bool = False,
         maintenance: bool = False, fault: str | None = None,
         owner: str | None = "operator", reason: str | None = "r",
-        expires: str | None = None, run_state_pause: bool = False,
+        expires: str | None = None, run_state_pause: bool = False, operator_pause: bool = False,
         rollback_cmd: str = "python3 -m tools.germinate rollback --run 01HZZZZZZZZZZZZZZZZZZZZZZZ") -> ss.EffectiveSeatState:
     """state: active | paused-intake | deep-sleep. asleep => deep-sleep phase asleep
     (expected_down). oom / maintenance add those sources on top of the record.
@@ -40,6 +40,7 @@ def eff(state: str = ss.STATE_ACTIVE, *, asleep: bool = False, oom: bool = False
         expires=expires if sources else None,
         fault=fault,
         repair_vetoed=halted or (run_state_pause and state == ss.STATE_PAUSED_INTAKE),
+        operator_paused=operator_pause and state == ss.STATE_PAUSED_INTAKE and not run_state_pause,
         alertable=halted,
         rollback_cmd=rollback_cmd if halted else None,
     )

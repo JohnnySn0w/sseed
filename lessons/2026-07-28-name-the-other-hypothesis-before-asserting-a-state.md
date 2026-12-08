@@ -79,6 +79,6 @@ the wrong place.
   retraction; the retracted fault improved the follow-up detector more than a real one would.
 - T-2157 — the detector this rule reshaped: age-alone would have false-positived on the very
   agent I misdiagnosed.
-- `feedback_isolating_test_before_root_cause_claim` — the pre-existing memory pin this
+- The pre-existing per-seat rule "run an isolating test before a root-cause claim": the rule this
   generalises. That pin says run the falsifying test; this says the harder prior step is
   *knowing what would falsify it*, which requires naming the rival hypothesis first.

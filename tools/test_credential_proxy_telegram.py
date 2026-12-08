@@ -414,6 +414,22 @@ class TelegramAuditTests(TelegramBase):
 
 
 class UsageMonitorBrokerIntegrationTests(TelegramBase):
+    REF_ALPHA = "cred:telegram/usage-monitor-alpha"
+
+    def usage_monitor_rig(self, *, eligible=True):
+        up = kit.TLSUpstream(kit.get_pki(), kit.TELEGRAM_HOST)
+        self.addCleanup(up.stop)
+        entry = kit.telegram_entry(eligible_seats=["alpha"] if eligible else ["beta"])
+        rig = self.make_rig(
+            upstream=up,
+            creds={self.REF_ALPHA: entry},
+            values={self.REF_ALPHA: kit.TELEGRAM_VALUE},
+            resolver=kit.DictResolver({kit.TELEGRAM_HOST: ["93.184.216.34"]}),
+        )
+        rig.proxy._telegram_dial = lambda _host, _port, _address, timeout: socket.create_connection(
+            ("127.0.0.1", up.port), timeout)
+        return rig
+
     def test_real_usage_monitor_broker_client_reaches_proxy_and_fixed_fake_tls_wire(self):
         rig, _ = self.authorized()
         with mock.patch.dict("os.environ", {"PANTHEON_CREDPROXY_SOCKET": rig.data("alpha")}), \
@@ -424,6 +440,65 @@ class UsageMonitorBrokerIntegrationTests(TelegramBase):
         self.assertEqual(json.loads(request.body),
                          {"chat_id": kit.TELEGRAM_CHAT_ID, "text": "real local seam"})
         self.assertEqual((request.method, request.sni), ("POST", kit.TELEGRAM_HOST))
+
+    def test_no_preissued_grant_whoami_grant_resend_reaches_one_upstream(self):
+        rig = self.usage_monitor_rig()
+        self.assertEqual(rig.audit("grant_issued"), [])
+        calls = []
+        real_client = cp._client_json
+
+        def record(socket_path, method, path, body=None):
+            result = real_client(socket_path, method, path, body)
+            calls.append((method, path, body, result[0], (result[1] or {}).get("error")))
+            return result
+
+        with mock.patch.dict("os.environ", {"PANTHEON_CREDPROXY_SOCKET": rig.data("alpha")}), \
+                mock.patch.object(usage_monitor, "read_telegram_token",
+                                  side_effect=AssertionError("legacy token file read")), \
+                mock.patch.object(usage_monitor.credential_proxy, "_client_json",
+                                  side_effect=record):
+            self.assertTrue(usage_monitor.send_telegram("real regrant seam", "credential-proxy"))
+
+        self.assertEqual(calls, [
+            ("POST", "/v1/telegram/sendMessage", {"text": "real regrant seam"}, 403, "no_grant"),
+            ("GET", "/v1/whoami", None, 200, None),
+            ("POST", "/v1/grants", {
+                "cred": self.REF_ALPHA, "reason": "T-2870 usage_monitor alert"}, 201, None),
+            ("POST", "/v1/telegram/sendMessage", {"text": "real regrant seam"}, 200, None),
+        ])
+        self.assertEqual(len(rig.upstream.requests), 1)
+        request = rig.upstream.requests[0]
+        self.assertEqual((request.method, request.target),
+                         ("POST", f"/bot{kit.TELEGRAM_VALUE}/sendMessage"))
+        self.assertEqual(json.loads(request.body),
+                         {"chat_id": kit.TELEGRAM_CHAT_ID, "text": "real regrant seam"})
+        self.assertEqual([(row["error"], row["cred"]) for row in rig.audit("use_denied")],
+                         [("no_grant", self.REF_ALPHA)])
+        self.assertEqual([row["cred"] for row in rig.audit("grant_issued")], [self.REF_ALPHA])
+        self.assertEqual([row["cred"] for row in rig.audit("use")], [self.REF_ALPHA])
+        self.assertNotIn(kit.TELEGRAM_VALUE, rig.audit_path.read_text())
+
+    def test_ineligible_seat_does_not_regrant_or_resend(self):
+        rig = self.usage_monitor_rig(eligible=False)
+        calls = []
+        real_client = cp._client_json
+
+        def record(socket_path, method, path, body=None):
+            result = real_client(socket_path, method, path, body)
+            calls.append((method, path, result[0], (result[1] or {}).get("error")))
+            return result
+
+        with mock.patch.dict("os.environ", {"PANTHEON_CREDPROXY_SOCKET": rig.data("alpha")}), \
+                mock.patch.object(usage_monitor.credential_proxy, "_client_json",
+                                  side_effect=record), \
+                redirect_stderr(io.StringIO()):
+            self.assertFalse(usage_monitor.send_telegram("ineligible", "credential-proxy"))
+
+        self.assertEqual(calls,
+                         [("POST", "/v1/telegram/sendMessage", 403, "not_eligible")])
+        self.assertEqual(rig.upstream.connections, 0)
+        self.assertEqual(rig.audit("grant_issued"), [])
+        self.assertEqual([row["error"] for row in rig.audit("use_denied")], ["not_eligible"])
 
 
 if __name__ == "__main__":

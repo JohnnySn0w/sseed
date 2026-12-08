@@ -107,7 +107,7 @@ class TestOrder(unittest.TestCase):
         agents = {c[1] for c in rec.calls if c[0] in ("handoff", "repo", "driver")}
         self.assertEqual(agents, {
             "orchestrator", "specialist", "codex", "recovery",
-            "archivist", "mason", "artisan", "watchman",
+            "archivist", "mason", "artisan", "watchman", "herald",
         })
 
     def test_driver_archives_handoff(self):
@@ -211,7 +211,7 @@ class TestCodexServices(unittest.TestCase):
 class TestRegistry(unittest.TestCase):
     EXPECTED = {
         "orchestrator", "specialist", "codex", "recovery",
-        "archivist", "mason", "artisan", "watchman",
+        "archivist", "mason", "artisan", "watchman", "herald",
     }
 
     def test_registry_covers_every_current_control_plane_seat(self):
@@ -221,7 +221,7 @@ class TestRegistry(unittest.TestCase):
     def test_quiesce_order_is_exact_and_has_no_duplicates(self):
         self.assertEqual(fr.QUIESCE_ORDER, [
             "orchestrator", "specialist", "codex", "archivist", "mason", "artisan",
-            "watchman", "recovery",
+            "watchman", "herald", "recovery",
         ])
         self.assertEqual(len(fr.QUIESCE_ORDER), len(set(fr.QUIESCE_ORDER)))
 
@@ -408,6 +408,102 @@ class TestCLI(unittest.TestCase):
         finally:
             fr.reboot_safety = orig
         self.assertEqual(rc, 0)
+
+
+
+class TestT6621CodexServicesFollowTheMarker(unittest.TestCase):
+    """codex quiesce services key on `supervisor: control-plane` (inert until commit B)."""
+
+    def _services(self, binding):
+        orig = fr.agent_role_map.instance_binding
+        fr.agent_role_map.instance_binding = lambda persona: binding
+        try:
+            return fr._codex_services()
+        finally:
+            fr.agent_role_map.instance_binding = orig
+
+    def test_unmarked_codex_keeps_todays_units(self):
+        self.assertEqual(self._services({"account": "codex"}),
+                         ["codex-daemon.service", "codex-telegram-poller.service"])
+
+    CP_STOP_ORDER = [
+        "pantheon-persona-consume@codex.timer",
+        "pantheon-persona-consume@codex.service",
+        "pantheon-runtime-controller@codex.service",
+        "codex-telegram-poller.service",
+    ]
+
+    def test_marked_codex_stop_list_is_exactly_timer_service_controller_poller(self):
+        """No controller/consume path may relaunch the runtime after quiesce: the consume
+        timer goes first, then a possibly-running consume fire, then the controller, then the
+        standalone poller (stop, never disable, so the boot re-arms everything)."""
+        self.assertEqual(self._services({"account": "codex", "supervisor": "control-plane"}),
+                         self.CP_STOP_ORDER)
+
+    UNION_ORDER = [
+        "pantheon-persona-consume@codex.timer",
+        "pantheon-persona-consume@codex.service",
+        "pantheon-runtime-controller@codex.service",
+        "codex-seat-delivery.service",
+        "codex-daemon.service",
+        "codex-telegram-poller.service",
+    ]
+
+    def test_unknown_authority_stops_the_exact_ordered_union(self):
+        self.assertEqual(self._services({}), self.UNION_ORDER)
+        self.assertEqual(self._services({"account": "codex", "supervisor": "weird"}), self.UNION_ORDER)
+        self.assertEqual(self._services(None), self.UNION_ORDER)
+
+    def test_binding_lookup_raising_stops_the_exact_ordered_union(self):
+        orig = fr.agent_role_map.instance_binding
+
+        def boom(persona):
+            raise RuntimeError("manifest unreadable")
+        fr.agent_role_map.instance_binding = boom
+        try:
+            self.assertEqual(fr._codex_services(), self.UNION_ORDER)
+            calls = []
+            fr.quiesce_repo_clean("codex", fr.FLEET["codex"],
+                                  run=lambda argv: (calls.append(argv[-1]) or (0, "")),
+                                  dry_run=False, stop_services=True)
+        finally:
+            fr.agent_role_map.instance_binding = orig
+        self.assertEqual([c.rsplit("systemctl --user ", 1)[1] for c in calls],
+                         ["stop " + u for u in self.UNION_ORDER])
+
+    def test_live_fleet_entry_is_unmarked_today(self):
+        self.assertEqual(fr.FLEET["codex"]["services"],
+                         ["codex-daemon.service", "codex-telegram-poller.service"])
+
+    def _quiesce_actions(self, binding):
+        orig = fr.agent_role_map.instance_binding
+        fr.agent_role_map.instance_binding = lambda persona: binding
+        try:
+            res = fr.quiesce_repo_clean("codex", fr.FLEET["codex"], dry_run=True, stop_services=True)
+        finally:
+            fr.agent_role_map.instance_binding = orig
+        return res["action"]
+
+    def test_quiesce_resolves_the_units_at_call_time_for_both_states(self):
+        bespoke = self._quiesce_actions({"account": "codex"})
+        self.assertIn("stop codex-daemon.service", bespoke)
+        self.assertNotIn("runtime-controller", bespoke)
+        marked = self._quiesce_actions({"account": "codex", "supervisor": "control-plane"})
+        self.assertNotIn("codex-daemon.service", marked)
+
+    def test_marked_quiesce_issues_exact_ordered_stops_and_never_disables(self):
+        orig = fr.agent_role_map.instance_binding
+        fr.agent_role_map.instance_binding = lambda persona: {"account": "codex", "supervisor": "control-plane"}
+        calls = []
+        try:
+            fr.quiesce_repo_clean("codex", fr.FLEET["codex"], run=lambda argv: (calls.append(argv[-1]) or (0, "")),
+                                  dry_run=False, stop_services=True)
+        finally:
+            fr.agent_role_map.instance_binding = orig
+        self.assertEqual(
+            [c.rsplit("systemctl --user ", 1)[1] for c in calls],
+            ["stop " + u for u in self.CP_STOP_ORDER])
+        self.assertFalse([c for c in calls if "disable" in c or "mask" in c or " start " in c])
 
 
 if __name__ == "__main__":

@@ -928,7 +928,7 @@ class TestMaliciousExport(unittest.TestCase):
         self.assertIn("incident=SEAT_WEDGED persona=orchestrator", text)
         self.assertIn(rw.DATA_NOT_INSTRUCTIONS, text)
         written = text + (f.wdir / "watcher.json").read_text() + f.state.read_text()
-        for needle in ("ignore", "rm -rf", "\x1b", "0000000000", "ignore-previous-instructions"):
+        for needle in ("ignore", "rm -rf", "\x1b", "aaaaaaaaaa", "ignore-previous-instructions"):
             self.assertNotIn(needle, written, needle)
         for line in written.splitlines():
             self.assertTrue(line.isascii() and line.isprintable(), repr(line[:80]))
@@ -1156,7 +1156,7 @@ class TestSenders(unittest.TestCase):
                                 claude_members=CLAUDE_MEMBERS, expected_skips={})
 
     def _assert_clean(self, text: str):
-        for needle in ("ignore", "rm -rf", "\x1b", "0000000000", "acct-"):
+        for needle in ("ignore", "rm -rf", "\x1b", "aaaaaaaaaa", "acct-"):
             self.assertNotIn(needle, text)
 
     def test_page_sender_tag_body_target(self):
@@ -1367,7 +1367,7 @@ class TestRender(unittest.TestCase):
                                   personas=PERSONAS, claude_members=CLAUDE_MEMBERS,
                                   expected_skips={})
         text = "\n".join(lines)
-        for needle in ("ignore", "rm -rf", "\x1b", "0000000000"):
+        for needle in ("ignore", "rm -rf", "\x1b", "aaaaaaaaaa"):
             self.assertNotIn(needle, text)
 
     def test_render_and_live_are_exclusive(self):

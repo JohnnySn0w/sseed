@@ -93,6 +93,15 @@ def absent_runtime(claude_age):
                        CLAUDE_LOG: (NOW - claude_age, '{"type":"user"}\n')})
 
 
+def missing_persona_runtime(claude_age):
+    """Legacy claude seat: personas root exists, but this seat has no persona directory."""
+    return FakeReader({
+        f"{PERSONAS}/other/runtime-controller/runtime.json":
+            (0, runtime_json("codex", STARTED)),
+        CLAUDE_LOG: (NOW - claude_age, '{"type":"user"}\n'),
+    })
+
+
 class _Probes:
     """Every non-freeze gate says 'no known cause, pane animating'."""
 
@@ -183,6 +192,12 @@ class CheckTuiWedgeAfterSwap(_FrozenClock):
         self.assertTrue(fired, reason)
         lm.assert_called_once()
 
+    def test_missing_persona_dir_keeps_legacy_wedge_detection(self):
+        (fired, reason), lm, _ = wedge(missing_persona_runtime(3600),
+                                       legacy_mtime=NOW - 3600)
+        self.assertTrue(fired, reason)
+        lm.assert_called_once()
+
 
 class SamplerAfterSwap(_FrozenClock):
     def _sample(self, reader):
@@ -217,6 +232,9 @@ class SamplerAfterSwap(_FrozenClock):
 
     def test_runtime_json_absent_on_claude_seat_keeps_the_legacy_signal(self):
         self.assertEqual(self._sample(absent_runtime(99000))["mtime"], NOW - 99000)
+
+    def test_missing_persona_dir_keeps_the_legacy_signal(self):
+        self.assertEqual(self._sample(missing_persona_runtime(99000))["mtime"], NOW - 99000)
 
 
 if __name__ == "__main__":

@@ -228,7 +228,7 @@ class ParameterInjectionTests(Base):
     SHELL = ["main;touch @S@", "main$(touch @S@)", "main`touch @S@`", "main|touch @S@", "main&touch @S@",
              "main&&touch @S@", "main\ntouch @S@", "main\rtouch @S@", "main\x00touch", "main touch @S@",
              "main'touch @S@'", 'main"touch @S@"', "main>@S@", "main<@S@", "$(touch @S@)", "${IFS}@S@",
-             "main#x", "main!x", "ma*in", "main?", "main[", "main\ttab", "maén", "main‮txt", "main%0a",
+             "main#x", "main!x", "ma*in", "main?", "main[", "main\ttab", "maén", "main\u202etxt", "main%0a",
              "main\\x", "main:x", "main^x", "main~1", "main ", " main", "agent/\u0000", "mai\x7fn"]
     OPTIONS = ["--upload-pack=touch @S@", "--receive-pack=touch @S@", "-oProxyCommand=touch @S@",
                "-c core.sshCommand=touch @S@", "-x", "--", "-", "--exec=@S@", "--end-of-options",

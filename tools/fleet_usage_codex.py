@@ -55,12 +55,12 @@ COMMANDS.
           creates the top-level dir. With --commit, also refreshes turns/<seat>/quota.json from the
           app-server quota probe. Refuses unless --seat is the caller's own seat
           (PANTHEON_FLEET_USAGE_SEAT, then USER, then LOGNAME), and never replaces a day file
-          that holds a non-codex row. It creates turns/ 3775 (setgid + sticky) and turns/<seat>
-          2755 when missing, as the mod does.
+          that holds a non-codex row. It never creates turns/ or turns/<seat> (T-7743): a
+          missing one is refused with a message naming the installer step.
 
-INSTALLER CONTRACT (T-5986): persona_installer plans <fleet-usage-dir>/turns root-owned,
-group pantheon-shared, mode 3775 and turns/<seat> account-owned, mode 2755 before the timers
-are enabled. The mkdir path below remains a compatibility fallback for pre-contract installs.
+INSTALLER CONTRACT (T-5986, T-7743): persona_installer plans <fleet-usage-dir>/turns root-owned,
+group pantheon-shared, mode 2755 (not group-writable) and turns/<seat> account-owned, mode 2755
+before the timers are enabled. There is no runtime mkdir fallback: a missing dir is an error.
 It must run AS the codex account (its rollouts are
           private); scheduling it (a timer per codex account) is a rollout step, not done here.
 """
@@ -96,7 +96,7 @@ except ImportError:  # run as a script from tools/
         read_codex_app_server_rate_limits,
     )
 
-PINNED_CODEX_CLI_VERSION = "0.147.0"
+PINNED_CODEX_CLI_VERSION = "0.172.0"
 SEATS_FILE = REPO_ROOT / "harness" / "codex" / "appserver_seats.json"
 # Same filename pattern as codex_context_lifecycle._SESSION_FILENAME_RE.
 # Anchored with \Z (review N4: Python's $ also matches before a trailing newline).
@@ -405,7 +405,23 @@ def write_quota_gate_record(directory: Path, seat: str, snapshot, *, now: dateti
         except OSError:
             pass
         raise
+    _append_history(seat_dir, body)
     return target
+
+
+def _append_history(seat_dir: Path, body: str) -> None:
+    """T-7807: add the just-written gate record to the seat's reading history. Observability
+    only: whatever goes wrong here (import, write, anything) is swallowed so the gate-file
+    write above stays the only thing that can fail the export."""
+    try:
+        try:
+            from tools import fleet_usage_readings as readings
+        except ImportError:  # run as a script from tools/
+            import fleet_usage_readings as readings  # type: ignore
+        readings.append_reading(seat_dir, json.loads(body), "codex-export",
+                                log=lambda m: print(m, file=sys.stderr))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def read_live_quota_snapshot(*, now: datetime):
@@ -451,16 +467,16 @@ def export(sessions: Path, seat: str, directory: Path, *, days: int = 2, commit:
         raise ValueError(f"{directory} does not exist (it is provisioned, never created here)")
     turns = directory / "turns"
     seat_dir = turns / seat
-    # turns/ 3775 (setgid + sticky) as the mod creates it (review N2); seat dir 2755.
-    for path, mode in ((turns, 0o3775), (seat_dir, 0o2755)):
+    # T-7743: turns/ (root, 2755) and turns/<seat> (account, 2755) are provisioned by
+    # persona_installer; this never creates either, so turns/ needs no group write.
+    for path, step in ((turns, "fleet-usage.turns"), (seat_dir, "fleet-usage.seat")):
         if path.is_symlink():
             raise ValueError(f"{path} is a symlink; refusing")
         if not path.exists():
-            try:
-                path.mkdir()
-                os.chmod(path, mode)
-            except FileExistsError:
-                pass
+            raise ValueError(
+                f"{path} does not exist: fleet-usage dirs are provisioned by persona_installer "
+                f"({step}, T-5986); never created here"
+            )
     for day, day_rows in by_day.items():
         if not day_rows:
             continue

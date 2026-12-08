@@ -63,15 +63,27 @@ def _norm(url):
     return (url or "").rstrip("/").removesuffix(".git")
 
 
+def _sim_probe_failure(ck):
+    """T-6812: the sim knob ``probe_failure`` of a simulated checkout record (None when absent or clean).
+
+    Reads through ``_probe_failure_of``, so a mistyped knob fails closed rather than reading as a clean probe."""
+
+    return _probe_failure_of({"probe_failure": (ck or {}).get("probe_failure")})
+
+
 class _SimProbe:
     """CheckoutProbe over the simulated state (the reconciler's observer seam)."""
 
     def __init__(self, handler):
         self._h = handler
+        self.last_probe_failure = None
 
     def observe(self, entry, remote_url):
+        self.last_probe_failure = None
         raw = self._h.raw_observation(entry)
-        return CheckoutObservation(**{name: raw[name] for name in _OBS_FIELDS})
+        obs = CheckoutObservation(**{name: raw[name] for name in _OBS_FIELDS})
+        self.last_probe_failure = _probe_failure_of(raw)  # T-6812: the reconciler's seam, so verify() classifies a failed probe as probe-failed, never converged
+        return obs
 
 
 class PantheonConfigRepoSim:
@@ -166,6 +178,9 @@ class PantheonConfigRepoSim:
     def preflight(self, op):
         ck = self._ck(op)
         want = op.desired.get("head")
+        pf = _sim_probe_failure(ck)
+        if pf:  # T-6812: same refusal and wording as the real handler: a failed probe zeroes dirty/ahead/behind; never act on that
+            return PreflightResult(False, self.name, f"checkout state unknown: {pf}")
         if op.kind == "repo.clone":
             ok = ck is None and self.state["remote"]["reachable"] and bool(self._ancestors(want))
             return PreflightResult(ok, self.name, "absent, remote holds the target" if ok else "target present or remote lacks it")
@@ -346,7 +361,7 @@ def _manifest_validity(text):
 
 
 def _no_view(_cid):
-    return {"exists": False, "installed_sha": None}
+    return {"exists": False, "installed_sha": None, "probe_failure": None}  # T-6812: every view carries the key
 
 
 class PantheonConfigLocalSim:
@@ -393,11 +408,13 @@ class PantheonConfigLocalSim:
         def view(cid):
             obs = observe_repo()
             raw = (obs.get("checkouts") or {}).get(cid) or {}
+            pf = _probe_failure_of(raw) if raw else None  # T-6812: an observed checkout's missing or failed probe fact fails closed; no observation at all is `exists` False
             return {
                 "exists": bool(raw.get("exists")),
                 "installed_sha": raw.get("installed_sha"),
                 "head": raw.get("head_sha"),
-                "dirty": bool(raw.get("dirty")),
+                "dirty": bool(raw.get("dirty")) or pf is not None,  # a failed probe zeroes dirty; never read it as clean
+                "probe_failure": pf,
                 "origin": _norm(obs.get("remote_url")) if raw.get("is_managed") else None,
             }
 
@@ -414,6 +431,12 @@ class PantheonConfigLocalSim:
         v.setdefault("installed_sha", None)
         v["exists"] = bool(v.get("exists"))
         return v
+
+    def _probe_failure(self, cid):
+        """T-6812: the view's probe failure, None when clean. Every view carries the key; a view without it fails closed."""
+
+        v = self._v(cid)
+        return _probe_failure_of(v)
 
     def _fresh(self, entry, v):
         return entry is not None and v["exists"] and entry.get("identity") == v["installed_sha"]
@@ -498,6 +521,9 @@ class PantheonConfigLocalSim:
         cid, v, h = op.target, self._v(op.target), self._hooks(op.target)
         if not v["exists"]:
             return PreflightResult(False, self.name, "checkout absent")
+        pf = self._probe_failure(cid)
+        if pf:  # T-6812: same refusal and wording as the real repo handler; a failed probe zeroes dirty, so it is checked before it
+            return PreflightResult(False, self.name, f"checkout state unknown: {pf}")
         if v.get("dirty"):
             return PreflightResult(False, self.name, "checkout is dirty")
         if op.kind == "repo.hooks-activate":
@@ -568,6 +594,9 @@ class PantheonConfigLocalSim:
 
     def verify_operation(self, op):
         cid, h = op.target, self._hooks(op.target)
+        pf = self._probe_failure(cid)
+        if pf:  # T-6812: could not evaluate is not a pass; the planner and VERIFY say the same (_findings)
+            return OperationEvidence(op.operation_id, op.layer, op.kind, False, f"checkout state unknown: {pf} (could not evaluate)")
         if op.kind == "pantheon-config.manifest-attest":
             recorded, manifest = self._manifest_attestation(cid), self._manifest(cid)
             if recorded is None or recorded["digest"] != op.desired["digest"]:
@@ -650,11 +679,13 @@ def _repo_view(cid):
     ck = _REPO.state["checkouts"].get(cid)
     remote = _REPO.state["remote"]
     managed = ck is not None and _norm(ck.get("origin")) == _norm(remote["url"])
+    pf = _sim_probe_failure(ck)
     return {
         "exists": ck is not None,
         "installed_sha": (ck or {}).get("installed_sha"),
         "head": ck["head"] if managed else None,
-        "dirty": bool(managed and ck.get("dirty")),
+        "dirty": bool(managed and ck.get("dirty")) or pf is not None,  # T-6812: a failed probe never reads as a clean tree
+        "probe_failure": pf,
         "origin": _norm(remote["url"]) if managed else None,
     }
 

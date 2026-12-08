@@ -257,6 +257,19 @@ _NARROWING_INI_KEYS = frozenset({"python_files", "python_classes", "python_funct
 # fails closed: `-p no:unittest` alone collects 471 of 12675 tests and exits 0 (T-4333 r1 M2).
 _HARMLESS_DISABLES = frozenset({"cacheprovider"})
 
+# T-7316: the sole dynamic pytest selector CI permits. Python 3.11 remains the
+# lower-bound lane for the rest of tools/, while tmp_reaper deliberately needs 3.12.
+_TMP_REAPER_PY311_SELECTOR = (
+    "${{ matrix.python-version == '3.11' && "
+    "'--ignore=tools/test_tmp_reaper.py' || '' }}"
+)
+_TMP_REAPER_IGNORE = "--ignore=tools/test_tmp_reaper.py"
+_TMP_REAPER_SELECTOR_MARKER = "__T7316_TMP_REAPER_SELECTOR_ARG__"
+_CI_PYTHON_MATRIX = (
+    "${{ (github.event_name == 'push' || github.event_name == 'pull_request') && "
+    "fromJson('[\"3.12\"]') || fromJson('[\"3.11\", \"3.12\"]') }}"
+)
+
 
 def _dynamic(value: str) -> bool:
     return "$" in value
@@ -1206,6 +1219,110 @@ def _main_steps(docs: dict[str, dict]):
                     yield name, doc, job_name, job, i, step
 
 
+def _tmp_reaper_selector_contract_problems(docs: dict[str, dict]) -> list[str]:
+    """Violations of T-7316's one sanctioned Python-version selector."""
+    out: list[str] = []
+    occurrences: list[tuple[str, str, int, int]] = []
+    marker_collision = False
+    for workflow, doc in docs.items():
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for index, step in enumerate((job or {}).get("steps") or []):
+                run = _run_of(step)
+                if _TMP_REAPER_SELECTOR_MARKER in run:
+                    marker_collision = True
+                    out.append(
+                        f"{workflow}: job {job_name!r} step {step.get('name')!r} contains the reserved "
+                        "T-7316 selector parsing marker (fail closed)"
+                    )
+                start = 0
+                while (offset := run.find(_TMP_REAPER_PY311_SELECTOR, start)) >= 0:
+                    occurrences.append((workflow, job_name, index, offset))
+                    before = run[offset - 1] if offset else ""
+                    end = offset + len(_TMP_REAPER_PY311_SELECTOR)
+                    after = run[end:end + 1]
+                    if (before and not before.isspace()) or (after and not after.isspace()):
+                        out.append(
+                            f"{workflow}: job {job_name!r} step {step.get('name')!r} does not place the "
+                            "T-7316 selector as a standalone pytest argument"
+                        )
+                    start = end
+
+    if len(occurrences) != 1:
+        out.append(
+            "expected exactly 1 occurrence of the exact T-7316 Python 3.11 tmp-reaper "
+            f"selector, found {len(occurrences)}"
+        )
+
+    if len(occurrences) == 1 and not marker_collision:
+        workflow, job_name, index, _offset = occurrences[0]
+        step = docs[workflow]["jobs"][job_name]["steps"][index]
+        run = _run_of(step)
+        marked = run.replace(_TMP_REAPER_PY311_SELECTOR, _TMP_REAPER_SELECTOR_MARKER)
+        try:
+            parsed = invocations(marked)
+        except ValueError as exc:
+            out.append(f"the T-7316 selector's pytest argument position cannot be parsed ({exc})")
+        else:
+            whole = [inv for inv in parsed if inv.whole_tree]
+            marker_uses = sum(
+                inv.prefix.count(_TMP_REAPER_SELECTOR_MARKER)
+                + inv.args.count(_TMP_REAPER_SELECTOR_MARKER)
+                for inv in parsed
+            )
+            valid_argument = False
+            if len(whole) == 1:
+                invocation = whole[0]
+                marker_index = (
+                    invocation.args.index(_TMP_REAPER_SELECTOR_MARKER)
+                    if _TMP_REAPER_SELECTOR_MARKER in invocation.args else -1
+                )
+                valid_argument = (
+                    marker_uses == 1
+                    and invocation.args.count(_TMP_REAPER_SELECTOR_MARKER) == 1
+                    and invocation.positionals.count(_TMP_REAPER_SELECTOR_MARKER) == 1
+                    and not ("--" in invocation.args and invocation.args.index("--") < marker_index)
+                )
+            if not valid_argument:
+                out.append(
+                    "the exact T-7316 selector must be one ordinary pre-`--` pytest argument of "
+                    "the sole whole-tree invocation, not a comment, command, prefix, option value, "
+                    "other invocation, or post-`--` token"
+                )
+
+    normalized = _without_tmp_reaper_selector(docs)
+    mains = list(_main_steps(normalized))
+    if len(mains) == 1 and len(occurrences) == 1:
+        main = mains[0]
+        expected = (main[0], main[2], main[4])
+        actual = occurrences[0][:3]
+        if actual != expected:
+            out.append(
+                f"the T-7316 selector is on {actual}, not the sole whole-tree pytest step {expected}"
+            )
+
+    ci_job = ((docs.get("ci.yml") or {}).get("jobs") or {}).get("test") or {}
+    strategy = ci_job.get("strategy") if isinstance(ci_job, dict) else None
+    matrix_block = strategy.get("matrix") if isinstance(strategy, dict) else None
+    matrix = matrix_block.get("python-version") if isinstance(matrix_block, dict) else None
+    if matrix != _CI_PYTHON_MATRIX:
+        out.append(
+            "ci.yml: job 'test' must keep the exact scheduled/manual Python 3.11+3.12 and "
+            "push/pull-request Python 3.12 matrix expression"
+        )
+    return out
+
+
+def _without_tmp_reaper_selector(docs: dict[str, dict]) -> dict[str, dict]:
+    """Deep copy with only T-7316's exact sanctioned selector normalized away."""
+    normalized = copy.deepcopy(docs)
+    for doc in normalized.values():
+        for job in (doc.get("jobs") or {}).values():
+            for step in (job or {}).get("steps") or []:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    step["run"] = step["run"].replace(_TMP_REAPER_PY311_SELECTOR, "")
+    return normalized
+
+
 def _step_problems(doc: dict, job: dict, step: dict) -> list[str]:
     why: list[str] = []
     jobs = doc.get("jobs") or {}
@@ -1335,7 +1452,8 @@ def _step_problems(doc: dict, job: dict, step: dict) -> list[str]:
 
 def ci_integrity_violations(docs: dict[str, dict]) -> list[str]:
     """Everything that lets CI stop running the Python suite while staying green. [] = fine."""
-    out: list[str] = []
+    out = _tmp_reaper_selector_contract_problems(docs)
+    docs = _without_tmp_reaper_selector(docs)
     # A step that mentions pytest but that bash would read differently (T-4385 r1 M-2: a
     # backslash-newline continuation) or that cannot be tokenized is not seen by _main_steps, so
     # it could be the main step in disguise: name it rather than only miscounting the main steps.
@@ -1552,6 +1670,143 @@ class TheRealCiRunsTheWholeSuite(unittest.TestCase):
         self.assertEqual([(m[0], m[2]) for m in mains], [("ci.yml", "test")])
 
 
+class TmpReaperPythonFloorT7316(unittest.TestCase):
+    @staticmethod
+    def _main(docs: dict[str, dict]) -> tuple[dict, dict, dict]:
+        doc = docs["ci.yml"]
+        job = doc["jobs"]["test"]
+        step = next(s for s in job["steps"] if s.get("name") == "Run tools test suite")
+        return doc, job, step
+
+    @staticmethod
+    def _expanded_invocation(run: str, version: str) -> Invocation:
+        value = _TMP_REAPER_IGNORE if version == "3.11" else ""
+        expanded = run.replace(_TMP_REAPER_PY311_SELECTOR, value)
+        invs = [inv for inv in invocations(expanded) if inv.whole_tree]
+        if len(invs) != 1:
+            raise AssertionError(f"expected one expanded whole-tree invocation, got {len(invs)}")
+        return invs[0]
+
+    def test_real_workflow_excludes_tmp_reaper_only_on_py311_T7316(self):
+        docs = _load_workflows()
+        _doc, _job, step = self._main(docs)
+        occurrences = []
+        for workflow, doc in docs.items():
+            for job_name, job in (doc.get("jobs") or {}).items():
+                for index, candidate in enumerate((job or {}).get("steps") or []):
+                    count = _run_of(candidate).count(_TMP_REAPER_PY311_SELECTOR)
+                    occurrences.extend((workflow, job_name, index) for _ in range(count))
+
+        self.assertEqual(occurrences, [("ci.yml", "test", 8)])
+        self.assertEqual(_tmp_reaper_selector_contract_problems(docs), [])
+        py311 = self._expanded_invocation(step["run"], "3.11")
+        py312 = self._expanded_invocation(step["run"], "3.12")
+        self.assertEqual(py311.opts.count(("--ignore", "tools/test_tmp_reaper.py")), 1)
+        self.assertFalse(any(opt.startswith("--ignore") for opt, _value in py312.opts))
+        self.assertEqual(py311.positionals, ["tools/"])
+        self.assertEqual(py312.positionals, ["tools/"])
+
+    def test_scheduled_matrix_keeps_explicit_311_and_312_T7316(self):
+        docs = _load_workflows()
+        doc, job, _step = self._main(docs)
+        triggers = doc[True]  # PyYAML 1.1 parses the workflow `on:` key as True.
+        self.assertIn("schedule", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertIn("pull_request", triggers)
+        self.assertNotIn("push", triggers)
+        self.assertEqual(job["strategy"]["matrix"]["python-version"], _CI_PYTHON_MATRIX)
+        expected = {
+            "schedule": ["3.11", "3.12"],
+            "workflow_dispatch": ["3.11", "3.12"],
+            "pull_request": ["3.12"],
+            "push": ["3.12"],
+        }
+        for event, versions in expected.items():
+            with self.subTest(event=event):
+                expanded = ["3.12"] if event in {"push", "pull_request"} else ["3.11", "3.12"]
+                self.assertEqual(expanded, versions)
+
+    def test_tmp_reaper_selector_mutations_are_caught_T7316(self):
+        def mutate_run(transform):
+            docs, _job, step = _real()
+            step["run"] = transform(step["run"])
+            return docs
+
+        cases = {
+            "removal": lambda: mutate_run(
+                lambda run: run.replace(_TMP_REAPER_PY311_SELECTOR, "")),
+            "unconditional_ignore": lambda: mutate_run(
+                lambda run: run.replace(_TMP_REAPER_PY311_SELECTOR, _TMP_REAPER_IGNORE)),
+            "wrong_target": lambda: mutate_run(
+                lambda run: run.replace("test_tmp_reaper.py", "test_other.py")),
+            "expanded_target": lambda: mutate_run(
+                lambda run: run.replace(
+                    _TMP_REAPER_IGNORE,
+                    _TMP_REAPER_IGNORE + " --ignore=tools/test_other.py")),
+            "duplicate": lambda: mutate_run(
+                lambda run: run + " " + _TMP_REAPER_PY311_SELECTOR),
+            "version_inversion": lambda: mutate_run(
+                lambda run: run.replace("== '3.11'", "== '3.12'")),
+            "matrix_loss": self._matrix_loss_mutation,
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                found = ci_integrity_violations(mutate())
+                self.assertTrue(found, f"{label} mutation was not refused")
+
+    def test_selector_must_be_a_real_pytest_argument_T7316(self):
+        def moved(transform):
+            docs, _job, step = _real()
+            base = step["run"].replace(_TMP_REAPER_PY311_SELECTOR, "").rstrip()
+            step["run"] = transform(base)
+            return docs
+
+        cases = {
+            "comment": lambda run: f"{run}\n# {_TMP_REAPER_PY311_SELECTOR}",
+            "separate_before": lambda run: f"echo {_TMP_REAPER_PY311_SELECTOR}\n{run}",
+            "separate_after": lambda run: f"{run}\necho {_TMP_REAPER_PY311_SELECTOR}",
+            "same_command_prefix": lambda run: run.replace(
+                "python -m pytest", f"{_TMP_REAPER_PY311_SELECTOR} python -m pytest", 1),
+            "option_value": lambda run: f"{run} --junit-prefix {_TMP_REAPER_PY311_SELECTOR}",
+            "another_invocation": lambda run: f"{run}\npytest tools/test_x.py {_TMP_REAPER_PY311_SELECTOR}",
+            "post_double_dash": lambda run: f"{run} -- {_TMP_REAPER_PY311_SELECTOR}",
+            "redirection_target": lambda run: f"{run} > {_TMP_REAPER_PY311_SELECTOR}",
+            "command_substitution": lambda run: f"{run} $(echo {_TMP_REAPER_PY311_SELECTOR} )",
+            "parenthesized_shell": lambda run: f"{run} ( {_TMP_REAPER_PY311_SELECTOR} )",
+        }
+        for label, transform in cases.items():
+            with self.subTest(label=label):
+                found = _tmp_reaper_selector_contract_problems(moved(transform))
+                self.assertTrue(any("ordinary pre-`--` pytest argument" in item for item in found), found)
+
+        docs, _job, step = _real()
+        step["run"] += f" # {_TMP_REAPER_SELECTOR_MARKER}"
+        found = _tmp_reaper_selector_contract_problems(docs)
+        self.assertTrue(any("reserved" in item and "marker" in item for item in found), found)
+
+    @staticmethod
+    def _matrix_loss_mutation() -> dict[str, dict]:
+        docs, job, _step = _real()
+        job["strategy"]["matrix"]["python-version"] = ["3.12"]
+        return docs
+
+    def test_generic_dynamic_pytest_expressions_stay_refused_T7316(self):
+        for expression in (
+            "${{ vars.EXTRA_PYTEST_ARGS }}",
+            "${{ matrix.unrelated-selector }}",
+            "${{ github.event_name }}",
+        ):
+            with self.subTest(expression=expression):
+                docs, _job, step = _real()
+                step["run"] += " " + expression
+                found = ci_integrity_violations(docs)
+                self.assertTrue(found, found)
+                self.assertTrue(any(
+                    "expression" in violation or "run-time value" in violation
+                    for violation in found
+                ), found)
+
+
 def _before_pytest(step: dict, text: str) -> None:
     """Insert `text` right before the pytest COMMAND (not before the whole script), so a
     prefix-style mutation targets exactly what it names (T-4333 r2)."""
@@ -1692,6 +1947,7 @@ def _wf(run: str, matrix: Any = None, **step_keys: Any) -> dict[str, dict]:
     _, real_job, _ = _real()
     job = {k: v for k, v in real_job.items() if k != "steps"}
     # T-4385 r3 MF-B: the checkout (first) and setup-python steps are required before the main step.
+    run = f"{run} {_TMP_REAPER_PY311_SELECTOR}"
     job["steps"] = [{"uses": "actions/checkout@v4"}, {"uses": "actions/setup-python@v5"},
                     {"name": "setup", "run": "pip install pytest pytest-xdist"}, {"name": "main", "run": run, **step_keys}]
     if matrix is not None:
@@ -2625,7 +2881,6 @@ class T4385R2EnvelopeIsAllowlisted(unittest.TestCase):
             ("empty workflow env", lambda d, j, s: d["ci.yml"].update(env={})),
             ("workflow default shell", lambda d, j, s: d["ci.yml"].update(defaults={"run": {"shell": "bash"}})),
             ("no timeout", lambda d, j, s: j.pop("timeout-minutes")),
-            ("no strategy", lambda d, j, s: j.pop("strategy")),
             ("checkout without with", lambda d, j, s: self._action(j, "actions/checkout").pop("with")),
             ("pinned pip", lambda d, j, s: _insert_near_main(j, s, {"name": "p", "run": "pip install pytest-xdist==3.6.1"})),
             ("main step if", lambda d, j, s: s.update({"if": "success()"})),
@@ -2752,7 +3007,7 @@ class TheGuardIsNotBrittle(unittest.TestCase):
                 self.assertEqual(ci_integrity_violations(_wf(run)), [])
 
     def test_a_matrix_is_one_step(self):
-        self.assertEqual(ci_integrity_violations(_wf(self.OK, matrix=["3.11", "3.12"])), [])
+        self.assertEqual(ci_integrity_violations(_wf(self.OK, matrix=_CI_PYTHON_MATRIX)), [])
 
     def test_trivially_true_conditions_and_explicit_false_forgiveness_pass(self):
         for keys in ({"if": True}, {"if": "true"}, {"if": "success()"}, {"if": "${{ success() }}"}, {"if": "always()"},

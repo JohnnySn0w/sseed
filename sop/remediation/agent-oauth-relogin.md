@@ -40,8 +40,8 @@ The login MUST run in the agent's LIVE pane. **NEVER boot a scratch/second
 telegram plugin on EVERY boot on that account (`--channels` absence does not
 protect), and the scratch steals the bot poller and kills the live bridge.
 Proven the hard way 2026-07-20: Recovery scratch-booted for exactly this reason and
-took down his own bridge mid-arc (fifth incident on memory
-`feedback_no_second_claude_with_telegram_plugin`).
+took down his own bridge mid-arc (fifth incident of the no-second-claude rule;
+see `../../bugs/harness-swap-bench-second-claude-live-poller-blank-pane.md`).
 
 Per-agent venue:
 - **Another agent's pane** (specialist, orchestrator): the claiming system orchestrator
@@ -196,6 +196,7 @@ matters.
 ## Prevention (live)
 
 - `tools/credential_expiry_monitor.py` (hourly `pantheon-credential-expiry.timer`,
+  runs on Recovery): no LLM or API call, so it
   works during a full auth outage — alerts the operator **directly** via the Telegram
   bot token on `NO_REFRESH`/`MALFORMED`. This catches the time-bomb (empty refresh
   token) BEFORE the access token expires, instead of days after.

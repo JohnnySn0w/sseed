@@ -172,6 +172,23 @@ if [[ -f "$HOME/pantheon-config/rulebook/directives.md" ]]; then
         "Read ${HOME}/pantheon-config/rulebook/directives.md." "$_directives"
 fi
 
+# Check the current ticket state even when the handoff is missing or stale.
+TICKET_TOOL="$HOME/pantheon-config/tools/ticket.py"
+if [[ -f "$TICKET_TOOL" ]]; then
+  if _held="$(timeout 2 python3 "$TICKET_TOOL" held --actor "$(id -un)" 2>/dev/null)"; then
+    if [[ -n "$_held" ]]; then
+      _held_line=$'Awaiting-merge tickets held:\n'"${_held}"
+      if (( ${#out} + ${#_held_line} + 300 <= HOOK_OUTPUT_CAP )); then
+        out="${_held_line}"$'\n'"${out}"
+      else
+        out+="Held-ticket inventory exceeds the hook budget. Run ticket.py held --actor with your OS account for the complete list."$'\n'
+      fi
+    fi
+  else
+    out+="Held-ticket lookup unavailable. Run ticket.py held --actor with your OS account before taking new work."$'\n'
+  fi
+fi
+
 # 4. Recent-policy digest — LAST, so it absorbs the trim. The file is reverse-
 # chronological, so the head is the recency signal. Deterministic: take whole lines
 # while they fit the budget left under HOOK_OUTPUT_CAP, then a marker with the count

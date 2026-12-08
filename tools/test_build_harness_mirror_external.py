@@ -927,6 +927,32 @@ class TestIdentifyBinary(unittest.TestCase):
                 self.assertEqual(bhm.metadata_binary(data), name.split()[0].upper()
                                  .replace("WEBP", "WebP").replace("JPEG", "JPEG"))
 
+    # ---- T-6856: JFIF APP0 length is pinned to 16 + 3*Xthumb*Ythumb ----
+    @staticmethod
+    def _jfif(xt=0, yt=0, extra=b"", thumb=None):
+        thumb = bytes(3 * xt * yt) if thumb is None else thumb
+        return jpeg_file_app0(b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01"
+                              + bytes([xt, yt]) + thumb + extra)
+
+    def test_jfif_app0_exact_length_is_clean(self):
+        self.assertEqual(bhm.identify_binary(self._jfif()), "JPEG")
+
+    def test_jfif_app0_with_an_extra_trailing_byte_is_refused(self):
+        data = self._jfif(extra=b"x")
+        self.assertIsNone(bhm.identify_binary(data))
+        self.assertIsNone(bhm.metadata_binary(data))   # malformed, not metadata
+
+    def test_jfif_app0_thumbnail_is_metadata_when_length_matches(self):
+        data = self._jfif(1, 1)
+        self.assertIsNone(bhm.identify_binary(data))
+        self.assertEqual(bhm.metadata_binary(data), "JPEG")
+
+    def test_jfif_app0_thumbnail_with_a_wrong_length_is_refused(self):
+        for data in (self._jfif(1, 1, thumb=bytes(2)), self._jfif(1, 1, thumb=bytes(4)),
+                     self._jfif(0, 5, thumb=bytes(3))):
+            self.assertIsNone(bhm.identify_binary(data))
+            self.assertIsNone(bhm.metadata_binary(data))
+
     def test_malformed_walks_are_unidentified(self):
         good = png_file()
         cases = {
@@ -1849,13 +1875,13 @@ class TestRegexSubs(ExtBase):
 
     def test_a_sentinel_left_in_the_output_is_refused(self):
         sent = bhm._mask_key(5)   # no protect literal owns it, so unmasking leaves it
-        real = bhm._spliced
+        real = bhm._apply_rule
         try:
-            bhm._spliced = lambda text, rx, rep: (text + sent, 1)   # a buggy splice
+            bhm._apply_rule = lambda i, rs, text, path: (text + sent, 1)   # a buggy splice
             with self.assertRaises(bhm.ManifestError) as cm:
                 bhm.apply_subs("x ZEBRAFISH-99", ["ZEBRAFISH-99"], [], [self.RULE])
         finally:
-            bhm._spliced = real
+            bhm._apply_rule = real
         self.assertIn("sentinel", str(cm.exception))
 
     def test_a_sentinel_refusal_is_exit_2_through_the_cli(self):
@@ -1925,6 +1951,132 @@ class TestRegexSubs(ExtBase):
         res = self.ebuild()
         self.assertEqual(res.errors, [])
         self.assertEqual(self.data(res)["src/p.png"], png)
+
+
+class TestRegexSubsBound(ExtBase):
+    """T-6856: a wall-clock bound on regex_subs, and rule index + path in its errors."""
+    CAT = {"pattern": r"(x+)+y", "replace": "[r]", "reason": "r", "fixture": "xxy"}
+    OK = {"pattern": r"ZEBRAFISH-\d+", "replace": "[id]", "reason": "r",
+          "fixture": "ZEBRAFISH-1"}
+
+    def setUp(self):
+        super().setUp()
+        self._budget = bhm.REGEX_BUDGET_S
+
+    def tearDown(self):
+        bhm.REGEX_BUDGET_S = self._budget
+        bhm._shutdown_worker()
+        super().tearDown()
+
+    def test_catastrophic_pattern_is_bounded_and_names_rule_and_path(self):
+        import time
+        bhm.REGEX_BUDGET_S = 0.2
+        t0 = time.monotonic()
+        with self.assertRaises(bhm.ManifestError) as cm:
+            bhm.apply_subs("x" * 40, [], [], [self.OK, self.CAT], path="docs/a.md")
+        self.assertLess(time.monotonic() - t0, 5)
+        msg = str(cm.exception)
+        self.assertIn("regex_subs[1]", msg)
+        self.assertIn("docs/a.md", msg)
+
+    def test_quadratic_single_repeat_scan_is_bounded(self):
+        """A lone `[a-z]+@` over a long run is quadratic and NOT signal-interruptible in
+        _sre, so only a killable worker bounds it (T-6856 fix round 1)."""
+        import time
+        bhm.REGEX_BUDGET_S = 0.5
+        rule = {**self.OK, "pattern": r"[a-z]+@", "fixture": "ab@"}
+        t0 = time.monotonic()
+        with self.assertRaises(bhm.ManifestError) as cm:
+            bhm.apply_subs("a" * 2_000_000, [], [], [self.OK, rule], path="docs/q.md")
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("regex_subs[1]", str(cm.exception))
+        self.assertIn("docs/q.md", str(cm.exception))
+
+    def test_no_child_process_survives_a_timeout_or_a_normal_build(self):
+        import multiprocessing
+        bhm.REGEX_BUDGET_S = 0.2
+        with self.assertRaises(bhm.ManifestError):
+            bhm.apply_subs("x" * 40, [], [], [self.CAT], path="p")
+        self.assertEqual(multiprocessing.active_children(), [])
+        bhm.REGEX_BUDGET_S = 5.0
+        self.m["regex_subs"] = [dict(self.OK)]
+        self.sha = self.commit_pc()
+        self.cfiles = {"README.md": b"top ZEBRAFISH-7\n"}
+        self.csha = self.commit_content()
+        res = self.ebuild()
+        self.assertEqual({e.path: e.data for e in res.entries}["README.md"], b"top [id]\n")
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_the_worker_is_reused_and_a_dead_worker_is_replaced(self):
+        import multiprocessing
+        bhm.apply_subs("ZEBRAFISH-1", [], [], [self.OK], path="p")
+        w = bhm._WORKER
+        bhm.apply_subs("ZEBRAFISH-2", [], [], [self.OK], path="p")
+        self.assertIs(bhm._WORKER, w)
+        w.proc.kill()
+        w.proc.join()
+        self.assertEqual(bhm.apply_subs("ZEBRAFISH-3", [], [], [self.OK], path="p"), "[id]")
+        self.assertIsNot(bhm._WORKER, w)
+        bhm._shutdown_worker()
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_hits_are_counted_through_the_worker(self):
+        hits = {}
+        bhm.apply_subs("ZEBRAFISH-1 ZEBRAFISH-2", [], [], [self.OK], hits, path="p")
+        self.assertEqual(hits, {0: 2})
+
+    def test_a_daemonic_caller_fails_closed(self):
+        import multiprocessing
+        real = multiprocessing.current_process
+
+        class _D:
+            daemon = True
+        try:
+            multiprocessing.current_process = lambda: _D()
+            with self.assertRaises(bhm.ManifestError) as cm:
+                bhm.apply_subs("ZEBRAFISH-1", [], [], [self.OK], path="docs/f.md")
+        finally:
+            multiprocessing.current_process = real
+        self.assertIn("regex_subs[0]", str(cm.exception))
+        self.assertIn("docs/f.md", str(cm.exception))
+
+    def test_zero_width_error_names_rule_and_path(self):
+        rule = {**self.OK, "pattern": r"QUOKKA|(?=h)"}
+        with self.assertRaises(bhm.ManifestError) as cm:
+            bhm.apply_subs("say hi", [], [], [self.OK, rule], path="docs/b.md")
+        self.assertIn("regex_subs[1]", str(cm.exception))
+        self.assertIn("docs/b.md", str(cm.exception))
+        self.assertIn("zero-width", str(cm.exception))
+
+    def test_protected_span_error_names_rule_and_path(self):
+        rule = {**self.OK, "pattern": r"A.*C"}
+        with self.assertRaises(bhm.ManifestError) as cm:
+            bhm.apply_subs("A ZEBRAFISH-99 C", ["ZEBRAFISH-99"], [], [rule], path="docs/c.md")
+        self.assertIn("regex_subs[0]", str(cm.exception))
+        self.assertIn("docs/c.md", str(cm.exception))
+
+    def test_sentinel_survived_error_names_the_path(self):
+        sent = bhm._mask_key(5)
+        real = bhm._apply_rule
+        try:
+            bhm._apply_rule = lambda i, rs, text, path: (text + sent, 1)
+            with self.assertRaises(bhm.ManifestError) as cm:
+                bhm.apply_subs("x ZEBRAFISH-99", ["ZEBRAFISH-99"], [], [self.OK],
+                               path="docs/d.md")
+        finally:
+            bhm._apply_rule = real
+        self.assertIn("docs/d.md", str(cm.exception))
+        self.assertIn("sentinel", str(cm.exception))
+
+    def test_build_errors_carry_the_source_path(self):
+        self.m["regex_subs"] = [{**self.OK, "pattern": r"QUOKKA|(?=h)", "fixture": "QUOKKA"}]
+        self.sha = self.commit_pc()
+        self.cfiles = {"README.md": b"say hi\n"}
+        self.csha = self.commit_content()
+        with self.assertRaises(bhm.ManifestError) as cm:
+            self.ebuild()
+        self.assertIn("regex_subs[0]", str(cm.exception))
+        self.assertIn("README.md", str(cm.exception))
 
 
 class TestOpaqueContainers(ExtBase):

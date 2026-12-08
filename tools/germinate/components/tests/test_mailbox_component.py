@@ -29,6 +29,7 @@ from tools.germinate.engine.run_state import RunStore
 from tools.germinate.engine.tests import helpers as H
 from tools.germinate.planner_sandbox.admission import coordinator
 from tools.germinate.registry.contract_digest import compute_contract_digest
+from tools.germinate.registry.tests.open_ticket import assert_open_ticket
 from tools.germinate.registry.repin import repin
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -61,6 +62,12 @@ def _repo(tmp_path: Path) -> Path:
     directory.mkdir(parents=True)
     for name in FILES:
         shutil.copy(COMPONENTS / name, directory / name)
+    (repo / "tools/systemd/system").mkdir(parents=True)
+    (repo / "tools/dbus/system.d").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "tools/systemd/system/pantheon-mailbox-health.service",
+                repo / "tools/systemd/system/pantheon-mailbox-health.service")
+    shutil.copy(REPO_ROOT / "tools/dbus/system.d/org.pantheon.Mailbox1.conf",
+                repo / "tools/dbus/system.d/org.pantheon.Mailbox1.conf")
     shutil.copy(REPO_ROOT / "instance.yaml", repo / "instance.yaml")
     digest = compute_contract_digest(directory / "mailbox.yaml")
     # STUB (labelled): host-substrate with an empty system install stands in for the real one
@@ -104,7 +111,25 @@ def _acl_text(persona: str) -> str:
     blocks = FIXTURE.read_text(encoding="utf-8").strip("\n").split("\n\n")
     artisan = [b for b in blocks if b.startswith((f"# file: {LIVE_ARTISAN}\n", f"# file: {LIVE_ARTISAN}/new\n", f"# file: {LIVE_ARTISAN}/tmp\n"))]
     assert len(artisan) == 3
-    return "\n\n".join(artisan).replace(LIVE_ARTISAN, f"{CTX.mailbox_hub}/{persona}") + "\n"
+    text = "\n\n".join(artisan)
+    # The capture predates seats declared later (e.g. herald -> account agent_herald). Each missing manifest account gets the
+    # same rwx access+default entry every captured account carries, inserted after the last captured user entry.
+    captured = {m.group(1) for m in re.finditer(r"^user:([^:]+):rwx$", text, re.M)}
+    for account in sorted({b.account for b in BINDINGS} - captured):
+        text = _add_account(text, account)
+    return text.replace(LIVE_ARTISAN, f"{CTX.mailbox_hub}/{persona}") + "\n"
+
+
+def _add_account(text: str, account: str) -> str:
+    out = []
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        out.append(line)
+        named = re.match(r"^(default:)?user:[^:]+:rwx$", line)
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if named and not re.match(r"^(default:)?user:[^:]+:rwx$", nxt):
+            out.append(f"{named.group(1) or ''}user:{account}:rwx")
+    return "\n".join(out)
 
 
 def _edit_acl(text: str, sub: str, fn) -> str:
@@ -293,6 +318,21 @@ def test_a_2770_organ_attests(running):
     assert all(md["mode"] == MODE == "2770" for md in _state(eng)["maildirs"].values())
     [op] = _ops(eng.plan("install", SCOPE, CID))
     assert op.kind == KIND
+
+
+def test_t6836_sticky_maildir_does_not_plan_an_acl_converge(running):
+    # setfacl --set cannot clear sticky, so the shared acl_is_exact must NOT read it (same as main): a sticky own
+    # maildir is the live attest's gap, never a germinate maildir-acl-converge op that could not verify.
+    from tools.germinate.components import mailbox as component
+
+    _repo_, eng = running
+    _apply(eng, "install")
+    _write(eng, lambda s: s["maildirs"][PERSONAS[0]].update(
+        acl=s["maildirs"][PERSONAS[0]]["acl"].replace("# flags: -s-", "# flags: --t")))
+    assert "# flags: --t" in _state(eng)["maildirs"][PERSONAS[0]]["acl"]
+    observed = _handler(eng).observe(CID, SCOPE)
+    assert observed["maildirs"][PERSONAS[0]]["acl_exact"] is True
+    assert component._acl_personas(observed) == []
 
 
 def test_drift_to_0700_after_attest_refuses_re_attest_and_verify_flags_it(running):
@@ -507,11 +547,10 @@ def test_greenfield_plans_provision_ops_then_exposes_typed_acl_ops(tmp_path):
     eng = _engine(tmp_path, repo, _seed_substrate)
     ops = _ops(eng.plan("install", SCOPE, CID))
     assert sorted(op.target for op in ops if op.kind == "mailbox.maildir-provision") == [f"maildir:{p}" for p in PERSONAS]
-    assert sorted(op.target for op in ops if op.kind == "mailbox.wake-unit-install") == [f"wake-unit:{p}" for p in SOLE]
+    # T-6743: the sole-wake unit is the seat account's act (the mailbox-wake component, seat scope), never this hub leg's
+    assert not any(op.kind.startswith("mailbox.wake-unit-") for op in ops)
     owners = {op.target: op.owner for op in ops}
-    accounts = {b.persona: b.account for b in BINDINGS}
     assert all(owners[f"maildir:{p}"] == CTX.hub_owner for p in PERSONAS)
-    assert all(owners[f"wake-unit:{p}"] == accounts[p] for p in SOLE)
     _plan, outcome = _apply(eng, "install")
     assert outcome.state == "SATISFIED"
     # The provision pass truthfully leaves the base ACL short of M3.  T-6091
@@ -519,7 +558,10 @@ def test_greenfield_plans_provision_ops_then_exposes_typed_acl_ops(tmp_path):
     assert _handler(eng).evidence()["verify_rc"] == "1"
     [result] = eng.verify(SCOPE, CID)
     by_id = {r["id"]: r for r in result["invariants"]["results"]}
-    assert result["invariants"]["state"] == "degraded" and not result["ok"]
+    # T-6743: the hub leg leaves the sole-wake units to the seat leg, so M5 also fails here and the
+    # organ reads unhealthy (not merely degraded) until each seat's mailbox-wake configure has run.
+    assert result["invariants"]["state"] == "unhealthy" and not result["ok"]
+    assert by_id["M5-wake-unit-sole"]["status"] == "fail"
     assert by_id["M3-maildir-acl"]["status"] == "fail"
     detail = by_id["M3-maildir-acl"]["detail"]
     assert all(f"{CTX.mailbox_hub}/{p}:" in detail for p in PERSONAS)
@@ -536,7 +578,7 @@ def test_configure_converges_new_maildir_acls_then_install_closes(tmp_path):
 
     repo = _repo(tmp_path)
     eng = _engine(tmp_path, repo, _seed_substrate)
-    _apply(eng, "install")  # first pass creates the maildirs and sole-wake units
+    _apply(eng, "install")  # first pass creates the maildirs; the sole-wake units are the seat leg's (T-6743)
     assert _handler(eng).evidence()["verify_rc"] == "1"
 
     ops = _ops(eng.plan("configure", SCOPE, CID))
@@ -567,8 +609,12 @@ def test_configure_converges_new_maildir_acls_then_install_closes(tmp_path):
 
     _plan, outcome = _apply(eng, "configure")
     assert outcome.state == "SATISFIED"
+    # T-6743: with the hub leg converged, the ONLY failing invariant is M5 (the seat leg's sole-wake
+    # units, mailbox-wake); the end-to-end "ready" after every seat leg is pinned in
+    # test_mailbox_wake_component.py::test_every_seat_leg_then_the_mailbox_verifies_ready.
     [result] = eng.verify(SCOPE, CID)
-    assert result["ok"] and result["invariants"]["state"] == "ready"
+    failing = sorted(r["id"] for r in result["invariants"]["results"] if r["status"] == "fail")
+    assert failing == ["M5-wake-unit-sole"] and not result["ok"]
     assert _ops(eng.plan("configure", SCOPE, CID)) == ()
 
     assert _ops(eng.plan("install", SCOPE, CID)) == ()  # engine-owned greenfield needs no adoption attestation
@@ -876,7 +922,10 @@ def test_engine_configure_remove_repair_round_trip_preserves_maildirs_and_verify
     _repo_, eng = running
     _apply(eng, "install")
     _write(eng, lambda state: state["units"][SOLE[0]].update(enabled=False))
-    _apply(eng, "configure")
+    # T-6743: a sole-wake unit gap is the seat leg's (mailbox-wake, seat scope), no longer this hub leg's
+    assert _ops(eng.plan("configure", SCOPE, CID)) == ()
+    assert eng.verify(SCOPE, CID)[0]["invariants"]["state"] == "unhealthy"
+    _write(eng, lambda state: state["units"][SOLE[0]].update(enabled=True))  # TEST HELPER: stands in for the seat leg
     assert eng.verify(SCOPE, CID)[0]["invariants"]["state"] == "ready"
     _write(eng, lambda state: state["maildirs"][PERSONAS[0]].update(mode="700"))
     _apply(eng, "repair")
@@ -918,14 +967,14 @@ def test_mailbox_registry_records_the_simulated_update_leg_and_render_validates(
     registry = yaml.safe_load((REPO_ROOT / "registry" / "systems.yaml").read_text(encoding="utf-8"))
     [row] = [item for item in registry["systems"] if item.get("id") == CID]
     assert row["legs"]["update"]["status"] == "partial"
-    assert row["legs"]["update"]["ticket"] == "T-5659"
+    owner = assert_open_ticket(REPO_ROOT, row["legs"]["update"]["ticket"])
     assert "T-6383" in row["legs"]["update"]["gap"]
     assert "SIMULATED" in row["legs"]["update"]["gap"]
     assert "production system/root selection remains unavailable" in row["legs"]["update"]["gap"]
     assert "plan_update" not in row.get("adoption_gaps", {})
     assert "plan_repair" not in row.get("adoption_gaps", {})
     lifecycle_legs = [row["legs"][leg] for leg in ("configure", "remove")]
-    assert {leg["ticket"] for leg in lifecycle_legs} == {"T-5659"}
+    assert {leg["ticket"] for leg in lifecycle_legs} == {owner}
     lifecycle = " ".join(leg["gap"] for leg in lifecycle_legs)
     assert "T-5975" in lifecycle and "literal-dark" in lifecycle
     assert "production system/root selection remains unavailable" in lifecycle
@@ -953,11 +1002,12 @@ def test_remove_retires_units_and_attestation_never_maildirs(running):
     before = _state(eng)["maildirs"]
     plan, outcome = _apply(eng, "remove", accept_gates=frozenset({"mailbox-retire"}))
     assert outcome.state == "SATISFIED"
+    # T-6743: only mailbox-wake (seat scope) retires a seat's unit; the hub leg retires its attestation only
     kinds = sorted({op.kind for op in _ops(plan)})
-    assert kinds == ["mailbox.attest-retire", "mailbox.wake-unit-retire"]
+    assert kinds == ["mailbox.attest-retire"]
     state = _state(eng)
     assert state["attestation"] is None and state["maildirs"] == before
-    assert all(not state["units"][p]["enabled"] for p in SOLE)
+    assert all(state["units"][p]["enabled"] for p in SOLE)  # a seat install still owns its unit
 
 
 def test_inverse_removes_the_attestation(running):
@@ -1070,11 +1120,14 @@ def test_real_list_is_draft_and_bound_to_the_verify_leg():
     assert list_id == LIST_ID == body["invariant_list_id"]
     assert body["invariant_list_digest"] == digest
     assert body["legs"]["verify"] == {"invariant_list_ref": f"{LIST_ID}@{digest}"}
-    assert "emitter" not in body  # no Health1 emitter (ORG-081 D-11, T-5102)
+    assert body["emitter"]["invariant_list_ref"] == f"{LIST_ID}@{digest}"
+    assert body["emitter"]["root_resources"]["resource_owner"] == CID
+    assert body["emitter"]["root_resources"]["physical_applier"] == "host-substrate"
     reg = yaml.safe_load((REPO_ROOT / "registry" / "systems.yaml").read_text(encoding="utf-8"))
     [row] = [r for r in reg["systems"] if r.get("id") == CID]
     assert "verify_contract" not in row["adoption_gaps"]  # the watch precedent: a bound list closes it
-    assert row["legs"]["health"]["status"] == "partial" and row["legs"]["health"]["ticket"] == "T-5990"
+    assert row["legs"]["health"]["status"] == "partial"
+    assert_open_ticket(REPO_ROOT, row["legs"]["health"]["ticket"])
 
 
 def test_healthy_organ_passes_every_invariant_and_is_ready(running):
@@ -1389,3 +1442,63 @@ def test_missing_non_wake_row_fails_m6_and_secondary_is_exempt(running):
     state, by_id = _run(MH, observed)
     assert state == "unhealthy" and "ghost: could not evaluate: no wake_timer.not_enabled row" in by_id["M6-wake-unit-non-sole"]["detail"]
     assert by_id["M5-wake-unit-sole"]["status"] == "pass"
+
+
+# --- T-6763: a backend that supplies only part of the evidence gets a typed refusal, not a KeyError ---
+
+_PARTIAL_EVIDENCE = {"verify_rc": "0", "report_sha256": "ab" * 32}  # the hub-owner backend's evidence shape
+_MISSING = "facts_sha256, group, hub, hub_owner, personas"
+
+
+def _healthy_partial_obs(**over):
+    obs = dict(_report_obs([]), evidence=dict(_PARTIAL_EVIDENCE))
+    obs["verify"] = {"rc": 0, "report": []}
+    obs["context"] = {"personas": {}, "maildir_mode": "02770"}
+    obs.update(over)
+    return obs
+
+
+def _plan(fn, obs):
+    from tools.germinate.components import mailbox as component
+
+    return getattr(component, fn)({"observed": {component.HANDLER: obs}})
+
+
+def test_install_attest_refuses_partial_evidence_with_a_typed_error():
+    from tools.germinate.components import mailbox as component
+
+    obs = _healthy_partial_obs(maildirs={"alice": {"present": True, "mode": "02770"}})  # a legacy box the engine did not install
+    with pytest.raises(component.PlanRefused, match=f"evidence is incomplete: missing {_MISSING}; present report_sha256, verify_rc"):
+        _plan("plan_install", obs)
+
+
+def test_install_re_attest_compare_refuses_partial_evidence_with_a_typed_error():
+    from tools.germinate.components import mailbox as component
+
+    obs = _healthy_partial_obs(attestation=dict(_PARTIAL_EVIDENCE))
+    with pytest.raises(component.PlanRefused, match=f"evidence is incomplete: missing {_MISSING}"):
+        _plan("plan_install", obs)
+
+
+def test_update_refuses_partial_evidence_instead_of_comparing_none_to_none():
+    from tools.germinate.components import mailbox as component
+
+    obs = _healthy_partial_obs(
+        attestation=dict(_PARTIAL_EVIDENCE),
+        context={"personas": {}, "hub": "a", "hub_owner": "o"},
+        desired_hub={"hub": "b", "hub_owner": "o"},
+    )
+    with pytest.raises(component.PlanRefused, match=f"evidence is incomplete: missing {_MISSING}"):
+        _plan("plan_update", obs)
+
+
+def test_configure_still_plans_over_partial_evidence():
+    """A failing hub.* row makes configure plan a provision op; its provenance reads only report_sha256."""
+
+    obs = _healthy_partial_obs(
+        verify={"rc": 1, "report": [{"persona": "bob", "name": "hub.maildir", "ok": False, "detail": ""}]},
+        context={"personas": {}, "maildir_mode": "02770", "hub_owner": "o"},
+    )
+    ops = _plan("plan_configure", obs)
+    assert len(ops) >= 1
+    assert all(op["provenance"]["verify_report_sha256"] == _PARTIAL_EVIDENCE["report_sha256"] for op in ops)

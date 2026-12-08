@@ -74,6 +74,11 @@ provider (Claude Code, or a compatible harness).
   instance's own history, which is deliberately not published.
 - Some recovery tools ship with service names that match the default layout. If
   yours differ, check section 6 of the bring-up guide before relying on them.
+- This copy is a framework snapshot, not the complete source. Some modules depend
+  on files that stay private, so they cannot be imported here, and neither can
+  their tests. `bugs/seed-own-suite-expected-failures.manifest.json` lists every
+  known failure, and the root `conftest.py` skips those tests (or does not
+  collect them), so `pytest tools` runs what does work.
 
 ## Updates
 

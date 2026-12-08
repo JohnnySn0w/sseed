@@ -416,6 +416,32 @@ class WakeTest(unittest.TestCase):
         self.assertEqual(len(routed), 1)
         self.assertEqual(self.injected, [])
 
+    def test_t7470_idle_codex_172_pane_is_woken_through_the_codex_evidence_path(self):
+        # T-7470: Mason (Claude-primary) on its codex fallback, no app-server route. Codex
+        # 0.172's "? for shortcuts" hint used to make the REAL Claude classifier read the idle
+        # codex pane BUSY, so the wake deferred forever. With the real pane_idle_state on a
+        # real idle 0.172 capture, the codex positive-evidence path must decide and wake.
+        import inbox_consumer
+        fixture = (Path(__file__).resolve().parent / "fixtures" / "codex_panes"
+                   / "codex172_idle_escaped_2026-12-01.txt").read_text(encoding="utf-8")
+        self._record_runtime("specialist", "codex")
+        hub = Path(self._tmp.name) / "hub"
+        box = hub / "specialist"
+        mailbox.send(box, {"x": 1}, sender="orchestrator", provision_if_missing=True)
+        asked = []
+        with mock.patch.object(mw, "MAILBOX_HUB", hub):
+            rc = mw.run(
+                "specialist", inbox=box, do_inject=self._ok_inject,
+                session_key_fn=lambda _pane: "s1", now=1000.0,
+                pane_idle_fn=lambda _pane: inbox_consumer.pane_idle_state(fixture),
+                route_fn=lambda *args: ("unavailable", "no route"),
+                unknown_pane_ok_fn=lambda pane, harness: asked.append(harness) or True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(asked, ["codex"], "the codex evidence path must decide")
+        self.assertEqual(len(self.injected), 1)
+        self.assertEqual(self.injected[0][2], "codex")
+
     def test_repeated_healthy_appserver_fire_debounces_without_legacy_pane(self):
         self._record_runtime("specialist", "codex")
         hub = Path(self._tmp.name) / "hub"
@@ -538,6 +564,27 @@ class WakeTest(unittest.TestCase):
         mw.run("recovery", inbox=self.inbox, do_inject=self._ok_inject, pane_idle_fn=lambda pane: None,
                unknown_pane_ok_fn=lambda pane, harness: seen.append(harness) or True)
         self.assertEqual(seen, ["codex"])
+
+    def test_claude_seat_on_codex_gets_compact_notice_t7069(self):
+        # T-7069 (Fable review): Mason's static entry is Claude but it runs codex on
+        # fallback; the standalone waker must build the compact notice from the LIVE
+        # harness, else the full notice overflows the codex composer again.
+        self._record_runtime("recovery", "codex")
+        for i in range(3):
+            mailbox.send(self.inbox, {"x": i}, sender="orchestrator", subject=f"s{i} " + "y" * 80)
+        mw.run("recovery", inbox=self.inbox, do_inject=self._ok_inject,
+               pane_idle_fn=lambda pane: None, unknown_pane_ok_fn=lambda pane, harness: True)
+        _pane, prompt, harness = self.injected[0]
+        self.assertEqual(harness, "codex")
+        self.assertNotIn("QUEUED", prompt)
+        self.assertNotIn("\n", prompt)
+        self.assertTrue(prompt.endswith(mw.WAKE_NOTICE_TAIL))
+
+    def test_claude_seat_on_claude_keeps_full_notice_t7069(self):
+        mailbox.send(self.inbox, {"x": 1}, sender="orchestrator", subject="s1")
+        mw.run("recovery", inbox=self.inbox, do_inject=self._ok_inject,
+               pane_idle_fn=lambda pane: None, unknown_pane_ok_fn=lambda pane, harness: True)
+        self.assertIn("QUEUED", self.injected[0][1])
 
     def test_wake_only_never_acks(self):
         # The load-bearing invariant: the waker leaves every message in new/ (no move).
@@ -2470,6 +2517,84 @@ class DuplicatedCodexComposerTest(unittest.TestCase):
         self.assertEqual(len(self.enters), 1)
         self.assertEqual(json.loads(self.state.read_text())["count"], 1)
 
+
+
+class CompactCodexNoticeTest(unittest.TestCase):
+    """T-7069: the full wake notice wrapped to ~15 rows in Mason's 80x24 codex pane,
+    overflowed the composer, pushed the footer off-screen, and submit_verify could not
+    confirm (the notice sat unsubmitted). Codex seats get a compact notice."""
+
+    WIDTH = 76   # 80-column pane less the "› " gutter and margin
+
+    def _rows(self, text):
+        import textwrap
+        return sum(len(textwrap.wrap(p, width=self.WIDTH)) or 1 for p in text.split("\n"))
+
+    def _kick(self, compact, senders=("orchestrator", "specialist"), n=3, subjects=None):
+        names = [f"m{i}" for i in range(n)]
+        subjects = subjects if subjects is not None else [f"orchestrator: subject {i} " + "x" * 80 for i in range(n)]
+        return mw.build_persona_kick(
+            "mason", names, list(senders), subjects,
+            inbox=pathlib.Path("/home/claude/pantheon-mailbox/mason"),
+            tools_dir=pathlib.Path("/home/agent_sub1/pantheon-config/tools"),
+            bare_group=compact, compact=compact)
+
+    def test_full_notice_overflows_the_codex_composer(self):
+        self.assertGreaterEqual(self._rows(self._kick(False)), 12)
+
+    def test_compact_notice_fits_in_six_rows(self):
+        # 6 of 24 rows leaves the footer on screen (the overflow needed ~15).
+        self.assertLessEqual(self._rows(self._kick(True, n=20, senders=("orchestrator", "specialist", "recovery", "x"))), 6)
+
+    def test_compact_notice_is_one_line(self):
+        self.assertNotIn("\n", self._kick(True))
+
+    def test_compact_notice_keeps_marker_tail_count_inbox_and_fifo_rule(self):
+        text = self._kick(True)
+        self.assertTrue(text.startswith(mw.WAKE_NOTICE_MARKER))
+        self.assertTrue(text.endswith(mw.WAKE_NOTICE_TAIL))
+        self.assertIn("3 unread", text)
+        self.assertIn("/home/claude/pantheon-mailbox/mason", text)
+        self.assertIn("mailbox.py", text)
+        self.assertIn("oldest first", text)
+        self.assertIn("a later correction wins", text)
+        self.assertNotIn("subject 0", text)   # the queued list is what overflowed
+        self.assertIn("Run it bare (no sg).", text)   # codex hint kept (T-4929)
+
+    def test_compact_senders_dedupe_and_cap(self):
+        text = self._kick(True, senders=("a", "b", "a", "c", "d", "e"))
+        self.assertIn("(from a, b, c +2 more)", text)
+        self.assertIn("(from another agent)", self._kick(True, senders=()))
+
+    def test_compact_sender_at_mentions_are_neutralized(self):
+        text = self._kick(True, senders=("@/etc/passwd",))
+        self.assertIsNone(_T4382_BARE_AT.search(text))
+
+    def test_compact_notice_is_recognised_as_our_stuck_notice(self):
+        import textwrap
+        rows = textwrap.wrap(self._kick(True), width=self.WIDTH)
+        pane = "\n".join(["• Worked for 1m", "", "› " + rows[0], *["  " + r for r in rows[1:]],
+                          "", "  gpt-5.6-sol high · ~/pantheon-config", ""])
+        self.assertTrue(mw.stuck_own_notice(pane, "codex"))
+
+    def test_compact_sender_long_or_multiline_cannot_overflow(self):
+        text = self._kick(True, senders=("x" * 400, "a\nb\nc"))
+        self.assertNotIn("\n", text)
+        self.assertLessEqual(self._rows(text), 6)
+
+    def test_persona_bringup_consume_wake_passes_compact_for_codex(self):
+        # The consume path's wiring (persona_bringup): compact keyed on the launch harness.
+        import ast
+        src = (pathlib.Path(__file__).resolve().parent / "persona_bringup.py").read_text(encoding="utf-8")
+        calls = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)
+                 and getattr(n.func, "attr", None) == "build_persona_kick"]
+        self.assertEqual(len(calls), 1)
+        kw = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+        self.assertEqual(kw.get("compact"), "binding.launch.harness == 'codex'")
+
+    def test_build_kick_codex_is_compact_claude_is_full(self):
+        self.assertNotIn("QUEUED", mw.build_kick("codex", ["m1"], ["orchestrator"], ["orchestrator: s"]))
+        self.assertIn("QUEUED", mw.build_kick("recovery", ["m1"], ["orchestrator"], ["orchestrator: s"]))
 
 if __name__ == "__main__":
     unittest.main()

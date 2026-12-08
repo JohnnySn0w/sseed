@@ -123,7 +123,7 @@ teardown
 setup
 mkdir -m 700 "$CONT"
 cat > "$CONT/checkpoint.json" <<'JSON'
-{"schema":"pantheon-persona-continuity-checkpoint/v1","payload_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"schema":"pantheon-persona-continuity-checkpoint/v1","payload_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 JSON
 chmod 600 "$CONT/checkpoint.json"
 run_sut -
@@ -140,7 +140,7 @@ teardown
 setup
 mkdir -m 700 "$CONT"
 cat > "$CONT/checkpoint.json" <<'JSON'
-{"schema":"pantheon-persona-continuity-checkpoint/v1","payload_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"schema":"pantheon-persona-continuity-checkpoint/v1","payload_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 JSON
 chmod 600 "$CONT/checkpoint.json"
 run_sut -

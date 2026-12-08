@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover
     import _seat_state_isolation  # type: ignore[no-redef]
 from tools.bringup_acceptance import harness_codex_rc_ready as m
 from tools.bringup_acceptance.types import HardStop
+from tools.test_codex_adapter_stand_in_route import enabled_route_home_patch
 from tools.harness_adapter.types import TmuxTarget
 
 
@@ -554,6 +555,14 @@ class CodexRcReadyDisposableScopeLiveTests(unittest.TestCase):
                 check=False, capture_output=True, text=True,
             )
             self.assertNotEqual(has_session.returncode, 0)
+
+    def test_stand_in_ignores_enabled_controller_route(self) -> None:
+        # T-6886: codex-seat condition (ENABLED route on the home) on any seat.
+        with tempfile.TemporaryDirectory() as tmp, enabled_route_home_patch(Path(tmp) / "h"):
+            work_root = Path(tmp) / "codex-rc-ready"
+            evidence = m.run_codex_rc_ready_bringup(work_root=work_root, account=getpass.getuser())
+            self.assertEqual(evidence["mode"], m._MODE_STAND_IN)
+            self.assertTrue(evidence["ready"])
 
 
 if __name__ == "__main__":

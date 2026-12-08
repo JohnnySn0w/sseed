@@ -42,9 +42,10 @@ class _DriftCheckBase(unittest.TestCase):
             ("FIRES_PATH", "fires.jsonl"),
             ("BOOTSTRAP_PATH", "bootstrap.json"),
             ("FIRST_SEEN_PATH", "first_seen.json"),
+            ("QUIET_FLOOR_PATH", "quiet_floor.json"),
             ("ALERT_STATE_PATH", "alert_state.json"),
         ):
-            patcher = mock.patch.object(dc, attr, self.tmp_path / name)
+            patcher = mock.patch.object(dc, attr, self.tmp_path / name, create=True)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -54,16 +55,24 @@ class _DriftCheckBase(unittest.TestCase):
         for attr, kwargs in (
             ("_seat_in_maintenance", {"return_value": False}),
             ("_read_persona_holds", {"return_value": None}),
+            ("_configured_runtimes", {"return_value": ()}),
         ):
             patcher = mock.patch.object(dc, attr, **kwargs)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch("tools.seat_state.safe_effective_for", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _write_fires(self, entries: list[dict]) -> None:
         dc.FIRES_PATH.parent.mkdir(parents=True, exist_ok=True)
         with dc.FIRES_PATH.open("w", encoding="utf-8") as f:
             for e in entries:
                 f.write(json.dumps(e) + "\n")
+
+    def _write_quiet_floors(self, floors: object) -> None:
+        dc.QUIET_FLOOR_PATH.parent.mkdir(parents=True, exist_ok=True)
+        dc.QUIET_FLOOR_PATH.write_text(json.dumps(floors), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +361,122 @@ class TestCheck(_DriftCheckBase):
         dc.check(dry_run=True, now=NOW + 1000)
         data2 = json.loads(dc.BOOTSTRAP_PATH.read_text())
         self.assertEqual(data2["bootstrap_ts"], first_ts)
+
+
+# ---------------------------------------------------------------------------
+# T-6734 — declared quiet restarts the detector grace floor
+# ---------------------------------------------------------------------------
+
+
+class TestDeclaredQuietFloorT6734(_DriftCheckBase):
+    def _one_agent(self) -> dict[str, dict]:
+        return {"mason": dc.AGENT_CONFIG["mason"]}
+
+    def test_last_fire_11_5d_ago_with_7d_declared_sleep_does_not_alert_T6734(self) -> None:
+        """Incident timeline: old fire, seven days declared sleep, then wake.
+
+        The final confirmed sleep observation is only 0.5d old at wake, so
+        declared quiet — not the 11.5d-old real fire — controls the grace gap.
+        """
+        self._write_fires([_fire("mason", "p1b", NOW - 11.5 * DAY)])
+        with mock.patch.object(dc, "AGENT_CONFIG", self._one_agent()), \
+             mock.patch.object(
+                 dc, "_persona_quiesced", side_effect=["seat-sleep", "seat-sleep", None]
+             ), \
+             mock.patch.object(dc, "_alert") as malert:
+            dc.check(dry_run=False, now=NOW - 7.5 * DAY)
+            dc.check(dry_run=False, now=NOW - 0.5 * DAY)
+            rc = dc.check(dry_run=False, now=NOW)
+
+        self.assertEqual(rc, 0)
+        malert.assert_not_called()
+        self.assertEqual(
+            json.loads(dc.QUIET_FLOOR_PATH.read_text(encoding="utf-8")),
+            {"mason": int(NOW - 0.5 * DAY)},
+        )
+
+    def test_quiet_floor_ages_out_and_stale_detector_alerts_T6734(self) -> None:
+        real_fire = int(NOW - 11.5 * DAY)
+        self._write_fires([_fire("mason", "p1b", real_fire)])
+        self._write_quiet_floors({"mason": int(NOW - 8 * DAY)})
+
+        with mock.patch.object(dc, "AGENT_CONFIG", self._one_agent()), \
+             mock.patch.object(dc, "_persona_quiesced", return_value=None), \
+             mock.patch.object(dc, "_alert") as malert:
+            rc = dc.check(dry_run=False, now=NOW)
+
+        self.assertEqual(rc, 1)
+        malert.assert_called_once()
+        self.assertEqual(malert.call_args.args[4], real_fire)
+        self.assertAlmostEqual(malert.call_args.args[2], 8.0, delta=0.01)
+
+    def test_future_or_malformed_quiet_floor_fails_toward_alerting_T6734(self) -> None:
+        self._write_fires([_fire("mason", "p1b", NOW - 11.5 * DAY)])
+        bad_documents = (
+            {"mason": int(NOW + DAY)},
+            {"mason": int(NOW) + 0.5},
+            {"mason": -1},
+            {"mason": -0.5},
+            {"mason": "yesterday"},
+            {"mason": True},
+            ["not", "an", "agent-map"],
+        )
+        for document in bad_documents:
+            with self.subTest(document=document):
+                self._write_quiet_floors(document)
+                dc.ALERT_STATE_PATH.unlink(missing_ok=True)
+                with mock.patch.object(dc, "AGENT_CONFIG", self._one_agent()), \
+                     mock.patch.object(dc, "_persona_quiesced", return_value=None), \
+                     mock.patch.object(dc, "_alert") as malert:
+                    rc = dc.check(dry_run=False, now=NOW)
+                self.assertEqual(rc, 1)
+                malert.assert_called_once()
+
+        dc.QUIET_FLOOR_PATH.write_text("{not-json", encoding="utf-8")
+        dc.ALERT_STATE_PATH.unlink(missing_ok=True)
+        with mock.patch.object(dc, "AGENT_CONFIG", self._one_agent()), \
+             mock.patch.object(dc, "_persona_quiesced", return_value=None), \
+             mock.patch.object(dc, "_alert") as malert:
+            rc = dc.check(dry_run=False, now=NOW)
+        self.assertEqual(rc, 1)
+        malert.assert_called_once()
+
+    def test_each_agent_quiescence_is_probed_once_per_check_T6734(self) -> None:
+        agents = sorted(dc.AGENT_CONFIG)
+        self._write_fires([
+            _fire(agent, "p1b", NOW - (11.5 if agent == "mason" else 1) * DAY)
+            for agent in agents
+        ])
+
+        def quiescence(agent: str) -> str | None:
+            return "seat-sleep" if agent == "mason" else None
+
+        with mock.patch.object(dc, "_persona_quiesced", side_effect=quiescence) as mquiet, \
+             mock.patch.object(dc, "_alert") as malert:
+            rc = dc.check(dry_run=False, now=NOW)
+
+        self.assertEqual(rc, 0)
+        malert.assert_not_called()
+        self.assertEqual(mquiet.call_args_list, [mock.call(agent) for agent in agents])
+
+    def test_quiet_floor_read_and_write_failures_are_nonfatal_T6734(self) -> None:
+        with mock.patch("pathlib.Path.read_text", side_effect=OSError("read denied")):
+            self.assertEqual(dc._load_quiet_floors(int(NOW)), {})
+        with mock.patch("pathlib.Path.write_text", side_effect=OSError("write denied")):
+            dc._save_quiet_floors({"mason": int(NOW)})
+
+    def test_failed_quiet_floor_write_cannot_suppress_after_wake_T6734(self) -> None:
+        self._write_fires([_fire("mason", "p1b", NOW - 11.5 * DAY)])
+        with mock.patch.object(dc, "AGENT_CONFIG", self._one_agent()), \
+             mock.patch.object(dc, "_persona_quiesced", side_effect=["seat-sleep", None]), \
+             mock.patch.object(dc, "_save_quiet_floors", return_value=None), \
+             mock.patch.object(dc, "_alert") as malert:
+            dc.check(dry_run=False, now=NOW - 0.5 * DAY)
+            rc = dc.check(dry_run=False, now=NOW)
+
+        self.assertEqual(rc, 1)
+        malert.assert_called_once()
+        self.assertFalse(dc.QUIET_FLOOR_PATH.exists())
 
 
 # ---------------------------------------------------------------------------
@@ -654,12 +779,21 @@ class TestReadPersonaHolds(unittest.TestCase):
 
     def test_reads_holds_mapping_as_the_seat_user(self) -> None:
         doc = {"holds": {_BOTH[0]: {}}, "schema": "pantheon-persona-runtime-holds/v1"}
-        got, mrun = self._run(0, json.dumps(doc))
+        with mock.patch("tools.seat_exec.is_own_account", return_value=True):
+            got, mrun = self._run(0, json.dumps(doc))
         self.assertEqual(got, {_BOTH[0]: {}})
         argv = mrun.call_args.args[0]
-        self.assertEqual(argv[:4], ["sudo", "-n", "-u", "agent_sub1"])
+        self.assertEqual(argv[:2], ["bash", "-c"])
+        self.assertNotIn("sudo", argv)
         self.assertIn("/home/agent_sub1/.local/state/pantheon/personas/mason/overrides/holds.json",
                       " ".join(argv))
+
+    def test_cross_account_read_uses_noninteractive_sudo(self) -> None:
+        doc = {"holds": {_BOTH[0]: {}}, "schema": "pantheon-persona-runtime-holds/v1"}
+        with mock.patch("tools.seat_exec.is_own_account", return_value=False):
+            got, mrun = self._run(0, json.dumps(doc))
+        self.assertEqual(got, {_BOTH[0]: {}})
+        self.assertEqual(mrun.call_args.args[0][:4], ["sudo", "-n", "-u", "agent_sub1"])
 
     def test_absent_file_is_no_holds(self) -> None:
         got, _ = self._run(3, "")

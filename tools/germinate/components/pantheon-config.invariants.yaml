@@ -15,9 +15,10 @@
 # The currency invariant mirrors tools/fleet_clone_currency_check.py (OFF_MAIN, DRIFTED
 # past 20 commits behind; ahead is its PENDING_PUSH, an alert here only past 24 hours) and the hook set mirrors
 # tools/hooks/ensure-hooks-active.sh; the literals are pinned by tests, not imported.
-# Bound to the contract's legs.verify by invariant_list_id + invariant_list_digest. There
-# is NO Health1 emitter and no emitter block (the live collector derives subscriptions from
-# contract emitter blocks; T-6096); this is the vocabulary it will report. The digest is
+# Bound to the contract's legs.verify by invariant_list_id + invariant_list_digest.
+# Health1 can report this vocabulary through the effect-incapable T-6096 provider.
+# Its root resources are declaration-only and collector-suppressed; installed, runnable,
+# subscribed and supervised live promotion remain explicit gaps. The digest is
 # the compact sorted-key sha256 of {id, invariants}; the status fields are not part of it.
 schema: pantheon-invariant-list/v0
 id: org.pantheon.pantheon-config/v1

@@ -1,0 +1,8 @@
+[Unit]
+Description=Pantheon mailbox Health1 exporter (dark T-6646 resource)
+ConditionPathExists=/run/pantheon/health1/mailbox-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/false
+NoNewPrivileges=yes

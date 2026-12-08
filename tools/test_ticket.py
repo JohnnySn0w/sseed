@@ -1298,6 +1298,40 @@ class TestListFiltering(unittest.TestCase):
         self.assertNotIn("unblocks:", printed)
 
 
+class TestHeldTickets(unittest.TestCase):
+    def test_held_uses_actual_holder_and_active_awaiting_merge_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for state in ticket.STATES:
+                (root / state).mkdir()
+            for tid, state, target, holder, substate in (
+                ("T-0001", "active", "role:engineering_orchestrator", "artisan", "awaiting-merge"),
+                ("T-0002", "active", "role:engineering_orchestrator", "mason", "awaiting-merge"),
+                ("T-0003", "active", "role:engineering_orchestrator", None, "awaiting-merge"),
+                ("T-0004", "active", "artisan", None, "awaiting-merge"),
+                ("T-0005", "active", "artisan", None, None),
+                ("T-0006", "inbox", "artisan", None, "awaiting-merge"),
+                ("T-0007", "done", "artisan", None, "awaiting-merge"),
+            ):
+                fields = {}
+                if holder:
+                    fields["delivered_to"] = holder
+                if substate:
+                    fields["substate"] = substate
+                    fields["awaiting_merge_ref"] = f"pantheon-config:agent/{tid}"
+                _write_ticket(root / state / f"{tid}.md", tid=tid, state=state, target=target, **fields)
+            out = io.StringIO()
+            with patch.object(ticket, "TICKETS_ROOT", root), patch.object(
+                ticket, "_assert_cli_checkout_allowed"
+            ) as checkout_guard, contextlib.redirect_stdout(out):
+                self.assertEqual(ticket.main(["held", "--actor", "agent_sub2"]), 0)
+            checkout_guard.assert_not_called()
+            self.assertEqual(out.getvalue().splitlines(), [
+                "T-0001 awaiting-merge pantheon-config:agent/T-0001",
+                "T-0004 awaiting-merge pantheon-config:agent/T-0004",
+            ])
+
+
 class TestReadyFiltering(unittest.TestCase):
     """`ticket.py ready` — inbox/active, no depends_on, not_before passed (T-0736)."""
 
@@ -2105,10 +2139,10 @@ class TestFullLifecycleGitCommands(unittest.TestCase):
             # merge (pull) → fetch (id-alloc) → ls-tree (id-alloc) → add → diff
             # → commit → rev-parse ×2 (T-4380: push_with_retry's
             # "no rebase in progress at entry" probe, once, before the first
-            # push) → push.
+            # push) → rev-parse (T-7936: sha pin) → push.
             self.assertEqual(
                 kinds,
-                ["rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "fetch", "ls-tree", "add", "diff", "diff", "commit", "rev-parse", "rev-parse", "push"],
+                ["rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "fetch", "ls-tree", "add", "diff", "diff", "commit", "rev-parse", "rev-parse", "rev-parse", "push"],
             )
 
             # The new ticket should now exist in inbox/.
@@ -2142,7 +2176,7 @@ class TestFullLifecycleGitCommands(unittest.TestCase):
             # T-5511: `status` + `rev-parse` = the rollback baseline (dirty-path
             # snapshot + HEAD) taken just before the mv.
             self.assertEqual(
-                kinds, ["fetch", "show", "show", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "push"]
+                kinds, ["fetch", "show", "show", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "rev-parse", "push"]
             )
             self.assertTrue((self.root / "tickets" / "active" / f"{tid}.md").exists())
             self.assertFalse((self.root / "tickets" / "inbox" / f"{tid}.md").exists())
@@ -2166,7 +2200,10 @@ class TestFullLifecycleGitCommands(unittest.TestCase):
                 # T-4751: merge-base (transition-log parent-sha probe) precedes
                 # mv — the edit is built before the mv so a registry refusal
                 # leaves no trace. T-5511: status+rev-parse = rollback baseline.
-                ["rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "push", "worktree"],
+                # T-6692: after the pull, rev-parse verifies origin/main, then a
+                # ticket-prefix fetch + for-each-ref refresh and enumerate the
+                # remote agent branches before any transition write.
+                ["rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "rev-parse", "fetch", "for-each-ref", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "rev-parse", "push", "worktree"],
             )
             self.assertTrue((self.root / "tickets" / "done" / f"{tid}.md").exists())
 
@@ -2237,7 +2274,7 @@ class TestFullLifecycleGitCommands(unittest.TestCase):
             # because the edit is now built before the mv.
             kinds = self._git_kinds_after(mark)
             self.assertEqual(
-                kinds, ["fetch", "show", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "push"]
+                kinds, ["fetch", "show", "rev-parse", "rev-parse", "rev-parse", "rev-parse", "fetch", "merge", "merge-base", "status", "rev-parse", "mv", "add", "diff", "commit", "rev-parse", "rev-parse", "rev-parse", "push"]
             )
         finally:
             del os.environ["PANTHEON_ACTOR"]
@@ -5690,7 +5727,10 @@ class TestNoPushFlag(unittest.TestCase):
                                 "git mv called despite pull-fail — T-0244 regression")
 
     def test_ticket_resolve_no_push_skips_git_push(self) -> None:
-        self._seed("T-0001", "active")
+        _write_ticket(
+            self.root / "tickets" / "active" / "T-0001.md", tid="T-0001",
+            state="active", substate="awaiting-merge", awaiting_merge_ref="echo-prismatic#572",
+        )
         mark = len(self.mock_run.call_args_list)
         args = MagicMock()
         args.ticket = "T-0001"
@@ -5700,9 +5740,32 @@ class TestNoPushFlag(unittest.TestCase):
         kinds = self._git_kinds_after(mark)
         self.assertNotIn("push", kinds)
         self.assertIn("commit", kinds)
-        self.assertTrue(
-            (self.root / "tickets" / "done" / "T-0001.md").exists()
-        )
+        done = ticket.parse_ticket(self.root / "tickets" / "done" / "T-0001.md")
+        self.assertEqual(done.fields["state"], "done")
+        self.assertNotIn("substate", done.fields)
+        self.assertNotIn("awaiting_merge_ref", done.fields)
+
+    def test_resolve_clears_awaiting_merge_metadata_received_during_pull(self) -> None:
+        self._seed("T-0001", "active")
+        active_path = self.root / "tickets" / "active" / "T-0001.md"
+
+        def pull_awaiting_merge(_no_push):
+            _write_ticket(
+                active_path, tid="T-0001", state="active",
+                substate="awaiting-merge", awaiting_merge_ref="echo-prismatic:agent/T-0001",
+            )
+
+        with patch.object(ticket, "_pull_if_needed", side_effect=pull_awaiting_merge):
+            result = ticket.cmd_resolve(argparse.Namespace(
+                ticket="T-0001", with_summary="merged", no_push=False,
+            ))
+
+        self.assertEqual(result, 0)
+        self.assertFalse(active_path.exists())
+        done = ticket.parse_ticket(self.root / "tickets" / "done" / "T-0001.md")
+        self.assertEqual(done.fields["state"], "done")
+        self.assertNotIn("substate", done.fields)
+        self.assertNotIn("awaiting_merge_ref", done.fields)
 
     def test_ticket_block_no_push_skips_git_push(self) -> None:
         # ORG-019: block is now a frontmatter-edit (no state change / no dir move).
@@ -6783,6 +6846,64 @@ class TestWipCap(unittest.TestCase):
         self.assertIn("WIP cap", str(exc))
 
 
+    # T-7182: a `watch-dispatch` ticket is exempt from the one-active WIP cap
+    # (claim side + active_holdings), keyed on ticket.WATCH_DISPATCH_LABEL.
+    def test_holder_of_one_active_can_claim_watch_dispatch(self) -> None:
+        _write_ticket(self.root / "active" / "T-0001.md", tid="T-0001", state="active", target="recovery")
+        _write_ticket(self.root / "inbox" / "T-0002.md", tid="T-0002", state="inbox",
+                      target="recovery", labels=[ticket.WATCH_DISPATCH_LABEL])
+        self._claim("T-0002").assert_called_once()
+
+    def test_ordinary_ticket_with_watch_label_still_refused(self) -> None:
+        _write_ticket(self.root / "active" / "T-0001.md", tid="T-0001", state="active", target="recovery")
+        _write_ticket(self.root / "inbox" / "T-0002.md", tid="T-0002", state="inbox",
+                      target="recovery", labels=["watch"])
+        exc = self._claim_expect_raise("T-0002")
+        self.assertIn("WIP cap", str(exc))
+
+    def test_active_watch_dispatch_does_not_block_later_ordinary_claim(self) -> None:
+        _write_ticket(self.root / "active" / "T-0001.md", tid="T-0001", state="active",
+                      target="recovery", labels=[ticket.WATCH_DISPATCH_LABEL])
+        _write_ticket(self.root / "inbox" / "T-0002.md", tid="T-0002", state="inbox", target="recovery")
+        self._claim("T-0002").assert_called_once()
+        self.assertNotIn("recovery", ticket.active_holdings(ticket._iter_all_tickets()))
+
+    def _set_raw_labels(self, path: Path, raw: str) -> None:
+        text = path.read_text()
+        path.write_text(re.sub(r"(?m)^labels: .*$", f"labels: {raw}", text, count=1))
+
+    def test_is_watch_dispatch_exact_match_helper(self) -> None:
+        wd = ticket.WATCH_DISPATCH_LABEL
+        self.assertTrue(ticket.is_watch_dispatch([wd]))
+        self.assertTrue(ticket.is_watch_dispatch(("a", wd)))
+        self.assertTrue(ticket.is_watch_dispatch(wd))  # bare string = one label
+        for bad in (f"not-{wd}", f"{wd}-x", ["not-" + wd], 5, None, {wd: 1}, "", []):
+            self.assertFalse(ticket.is_watch_dispatch(bad), bad)
+
+    def test_string_label_forms_at_claim_and_active_holdings(self) -> None:
+        # T-7182 REBOUND: `labels: x` parses to a bare string; all sites must agree.
+        wd = ticket.WATCH_DISPATCH_LABEL
+        cases = ((wd, True), (f"not-{wd}", False), ("5", False))
+        for raw, exempt in cases:
+            with self.subTest(raw=raw):
+                for sub in ("active", "inbox"):
+                    for f in (self.root / sub).glob("*.md"):
+                        f.unlink()
+                _write_ticket(self.root / "active" / "T-0001.md", tid="T-0001", state="active",
+                              target="recovery", labels=["x"])
+                inbox = self.root / "inbox" / "T-0002.md"
+                _write_ticket(inbox, tid="T-0002", state="inbox", target="recovery", labels=["x"])
+                self._set_raw_labels(inbox, raw)
+                if exempt:
+                    self._claim("T-0002").assert_called_once()
+                else:
+                    self.assertIn("WIP cap", str(self._claim_expect_raise("T-0002")))
+                # active_holdings: same decision on an ACTIVE ticket with that raw field
+                act = self.root / "active" / "T-0001.md"
+                self._set_raw_labels(act, raw)
+                held = ticket.active_holdings(ticket._iter_all_tickets()).get("recovery", [])
+                self.assertEqual("T-0001" not in held, exempt)
+
 class TestWipCapRolePool(TestWipCap):
     """T-4695: a role:<R> pool ticket is held by its TAKER (`delivered_to`), set by
     `claim`; `target` is never rewritten (ORG-088 rev-2 D-4). Inherits TestWipCap
@@ -6829,7 +6950,9 @@ class TestWipCapRolePool(TestWipCap):
         exc = self._claim_expect_raise("T-0002")
         self.assertIsInstance(exc, ticket.TicketRefusal)  # exit 3 via the refusal contract
         self.assertIn("already taken by mason", str(exc))
-        self.assertIn("unclaim/retarget", str(exc))
+        # T-6824: the refusal names a verb that actually works for the holder.
+        self.assertIn("ticket.py unclaim T-0002", str(exc))
+        self.assertNotIn("unclaim/retarget", str(exc))
 
     def test_claim_allowed_when_origin_stamps_self(self) -> None:
         _write_ticket(self.root / "inbox" / "T-0002.md", tid="T-0002", state="inbox",
@@ -7958,6 +8081,66 @@ class TestUnclaim(unittest.TestCase):
         inbox_path = self.root / "inbox" / "T-0005.md"
         fields, _ = ticket.parse_front_matter(inbox_path.read_text(encoding="utf-8"))
         self.assertEqual(fields["substate"], "appetite-overrun")
+
+    # T-6824: hand an inbox auto-delivery back (holder only), no state move.
+
+    def _seed_inbox_delivery(self, tid: str, delivered_to: str | None) -> Path:
+        path = self.root / "inbox" / f"{tid}.md"
+        kw = {"delivered_to": delivered_to} if delivered_to else {}
+        _write_ticket(path, tid=tid, state="inbox",
+                      target="role:engineering_orchestrator", **kw)
+        if delivered_to:
+            text = path.read_text(encoding="utf-8").replace(
+                "state: inbox",
+                "state: inbox\nauto_delivered: true\n"
+                "auto_delivered_at: 2026-08-01T00:00:00Z", 1)
+            path.write_text(text, encoding="utf-8")
+        return path
+
+    def _fields(self, path: Path):
+        return ticket.parse_front_matter(path.read_text(encoding="utf-8"))
+
+    def test_holder_unclaims_inbox_delivery_in_place(self) -> None:
+        path = self._seed_inbox_delivery("T-0021", "orchestrator")  # actor is orchestrator
+        with patch.object(ticket, "_origin_pool_taker", return_value="orchestrator"):
+            rc = ticket.cmd_unclaim(self._unclaim_args("T-0021"))
+        self.assertEqual(rc, 0)
+        self.assertTrue(path.exists(), "state must stay inbox")
+        fields, body = self._fields(path)
+        self.assertEqual(fields["state"], "inbox")
+        for k in ("delivered_to", "auto_delivered", "auto_delivered_at"):
+            self.assertNotIn(k, fields)
+        self.assertEqual(fields.get("auto_declined_by"), ["orchestrator"])
+        self.assertIn("delivered_to cleared", body)
+        self.assertIn("recorded inert auto-dispatch for orchestrator", body)
+        self.assertIsNone(ticket.ticket_holder(fields))  # claim guard now passes for B
+        self.mock_commit.assert_called_once()
+
+    def test_other_seat_cannot_unclaim_inbox_delivery(self) -> None:
+        path = self._seed_inbox_delivery("T-0022", "artisan")  # actor is orchestrator
+        before = path.read_text(encoding="utf-8")
+        with self.assertRaises(ticket.TicketRefusal) as cm:
+            ticket.cmd_unclaim(self._unclaim_args("T-0022"))
+        self.assertIn("delivered to artisan", str(cm.exception))
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.mock_commit.assert_not_called()
+
+    def test_unclaim_inbox_without_stamp_is_refused_clearly(self) -> None:
+        self._seed_inbox_delivery("T-0023", None)
+        with self.assertRaises(ticket.TicketRefusal) as cm:
+            ticket.cmd_unclaim(self._unclaim_args("T-0023"))
+        self.assertIn("not delivered to anyone", str(cm.exception))
+        self.mock_commit.assert_not_called()
+
+    def test_unclaim_inbox_refused_when_origin_stamp_is_another_seat(self) -> None:
+        path = self._seed_inbox_delivery("T-0024", "orchestrator")
+        before = path.read_text(encoding="utf-8")
+        with patch.object(ticket, "_origin_pool_taker", return_value="mason"):
+            with self.assertRaises(ticket.TicketRefusal) as cm:
+                ticket.cmd_unclaim(self._unclaim_args("T-0024"))
+        self.assertIn("not yours to release", str(cm.exception))
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.mock_commit.assert_not_called()
 
 
 class TestBlockClearNotBefore(unittest.TestCase):
@@ -9396,10 +9579,7 @@ class TestResolveWarnsOnUnmetDeps(unittest.TestCase):
 
 
 class TestResolveFieldUpdatesForAwaitingMerge(unittest.TestCase):
-    """T-4119: resolve strips substate: awaiting-merge + awaiting_merge_ref on
-    the way to done/. Same shape as TestResolveWarnsOnUnmetDeps above: the
-    pure helper is tested directly, then a thin wiring test confirms
-    cmd_resolve actually threads its return value into _do_transition."""
+    """T-4119: field updates for clearing merge metadata on claim or unclaim."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -9424,36 +9604,12 @@ class TestResolveFieldUpdatesForAwaitingMerge(unittest.TestCase):
         self.assertIsNone(ticket._resolve_field_updates_for_awaiting_merge("T-9001"))
 
     def test_returns_none_for_a_different_substate(self):
-        # Not this helper's concern — appetite-overrun is refused earlier in
-        # cmd_resolve (_refuse_resolve_if_overrun); this helper must not touch it.
         _write_ticket(self.root / "active" / "T-9001.md", tid="T-9001", state="active",
                       substate="appetite-overrun")
         self.assertIsNone(ticket._resolve_field_updates_for_awaiting_merge("T-9001"))
 
     def test_never_raises_on_a_bad_read(self):
-        # Fail-safe: a close must not fail because this advisory could not compute.
         self.assertIsNone(ticket._resolve_field_updates_for_awaiting_merge("T-9404"))
-
-    def test_cmd_resolve_ACTUALLY_CALLS_the_helper(self):
-        """Wiring, not just the helper — same mutation-catch shape as
-        test_cmd_resolve_ACTUALLY_CALLS_the_warning above."""
-        _write_ticket(self.root / "active" / "T-9001.md", tid="T-9001", state="active",
-                      substate="awaiting-merge", awaiting_merge_ref="echo-prismatic#365")
-        with patch.object(ticket, "_do_transition", return_value=0) as dt:
-            ticket.cmd_resolve(argparse.Namespace(
-                ticket="T-9001", with_summary="x", no_push=True, receipt=None))
-        dt.assert_called_once()
-        self.assertEqual(
-            dt.call_args.kwargs["field_updates"],
-            {"substate": ticket._DELETE_FIELD, "awaiting_merge_ref": ticket._DELETE_FIELD},
-        )
-
-    def test_cmd_resolve_passes_none_when_not_awaiting_merge(self):
-        _write_ticket(self.root / "active" / "T-9001.md", tid="T-9001", state="active")
-        with patch.object(ticket, "_do_transition", return_value=0) as dt:
-            ticket.cmd_resolve(argparse.Namespace(
-                ticket="T-9001", with_summary="x", no_push=True, receipt=None))
-        self.assertIsNone(dt.call_args.kwargs["field_updates"])
 
 
 class TestSupersedeAsk(unittest.TestCase):

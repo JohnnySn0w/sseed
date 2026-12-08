@@ -10,7 +10,7 @@
     and verification gate.
 
   - T-5030 was retargeted to the operator in [38;5;6minbox/[39m.
-  - The stale [38;5;6mcairn@codex[39m routing fix remains pending until the root repair is
+  - The stale [38;5;6mconsultant@codex[39m routing fix remains pending until the root repair is
     completed and the ticket returns to Watchman.
 
   The ticket-flow skill required the evidence-first diagnosis and retargeting

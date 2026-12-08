@@ -33,7 +33,8 @@ _COMPUTE_BASELINE: Any = object()  # request_handoff reads the baseline itself
 
 HANDOFF_PROMPT_TEMPLATE = (
     "A runtime swap is about to end this session. Please write a fresh {path} capturing "
-    "current state, in-flight work, and immediate next actions for the next session. When "
+    "current state, in-flight work, and immediate next actions for the next session. "
+    "Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. When "
     "done, say \"handoff written\" and stop. Rewrite the file even if nothing changed since "
     "your last handoff: the swap waits for the file's modification time, not for your reply."
 )
@@ -142,11 +143,21 @@ def request_handoff_for_binding(
             context=context,
         )
 
-    return request_handoff(
+    outcome = request_handoff(
         path, submit,
         timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds,
         sleep=sleep, monotonic=monotonic, baseline_ns=baseline_ns,
     )
+    if outcome.confirmed:
+        # T-7432: a confirmed ack on a codex seat is the launch-rotation freshness signal.
+        # No-op for other harnesses; never raises.
+        from tools import codex_rotation_ack
+        try:
+            codex_rotation_ack.record_ack_if_codex(
+                binding.launch.harness, binding.account_home, handoff_path=outcome.handoff_path)
+        except Exception:  # noqa: BLE001
+            pass
+    return outcome
 
 
 def auto_swap_handoff_gate(

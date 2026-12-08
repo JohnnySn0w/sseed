@@ -7,7 +7,11 @@ Run: python3 -m unittest tools.test_promote_lessons
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -206,6 +210,645 @@ class ScanAndReportTest(unittest.TestCase):
 
     def test_report_renders_empty(self):
         self.assertIn("0 promotable", pl.render_report([]))
+
+    def test_fleet_export_indexes_are_scanned_without_private_home_access(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            lessons, bugs = root / "lessons", root / "bugs"
+            lessons.mkdir()
+            bugs.mkdir()
+            exports = []
+            for persona in ("artisan", "mason"):
+                private = root / f"private-{persona}"
+                private.mkdir()
+                _write(private, f"feedback_{persona}.md", POS_BACKTICKS)
+                export = pl.SeatExport(
+                    persona=persona,
+                    account=f"account-{persona}",
+                    path=root / "shared" / f"{persona}.json",
+                    expected_uid=os.getuid(),
+                )
+                pl.export_memory_candidates(private, export)
+                exports.append(export)
+            # The consumer receives only exports. Removing the private stores proves
+            # it cannot fall back to, or traverse, a sibling home during its scan.
+            for private in root.glob("private-*"):
+                for pin in private.iterdir():
+                    pin.unlink()
+                private.rmdir()
+
+            cands = pl.scan_all(lessons, bugs, None, fleet_exports=exports)
+
+            self.assertEqual({c.source.split("/", 1)[0] for c in cands}, {"artisan", "mason"})
+            self.assertEqual(len(cands), 2)
+
+    def test_export_is_metadata_only_no_pin_body_text_and_no_secret(self):
+        fake_token = "ghp_" + "A1b2C3d4" * 4
+        fake_url = "https://user:" + "hunter2pw" + "@example.invalid/x"
+        distinctive = "Zanzibar quokka marmalade protocol"
+        pin = (
+            "---\nname: Credentials in shell args\n"
+            f"description: front {distinctive} desc\n---\n"
+            "# Never paste credentials into shell args\n\n"
+            f"Never put `{fake_token}` or {fake_url} in shell args; {distinctive}\n"
+            "EXECUTES backticks. This bit me twice (T-0123, T-0456), the bridge-kill landmine.\n"
+        )
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            private = root / "private"
+            private.mkdir()
+            _write(private, "feedback_secret.md", pin)
+            export = pl.SeatExport(persona="artisan", account="account-artisan",
+                                   path=root / "shared" / "artisan.json",
+                                   expected_uid=os.getuid())
+            out = pl.export_memory_candidates(private, export)
+            raw = out.read_text(encoding="utf-8")
+            record = json.loads(raw)["candidates"][0]
+            self.assertEqual(set(record), set(pl.EXPORT_CANDIDATE_FIELDS))
+            self.assertNotIn("invariant", record)
+            self.assertNotIn("draft", record)
+            for needle in (fake_token, "hunter2pw", distinctive, "bridge-kill",
+                           "Never put", "private", "Never paste credentials",
+                           "Credentials in shell args"):
+                self.assertNotIn(needle, raw)
+            self.assertNotIn("title", record)
+            self.assertNotIn(distinctive, record["rationale"])
+            self.assertNotIn("bridge-kill", record["rationale"])
+            self.assertNotIn("Credentials in shell args", raw)
+            self.assertEqual(record["source"], "artisan/feedback_secret.md")
+            self.assertEqual(record["signals"]["distinct_tickets"], ["T-0123", "T-0456"])
+
+            cands = pl.load_fleet_exports([export])
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0].invariant, "")
+            self.assertEqual(cands[0].fingerprint, record["fingerprint"])
+
+    def _export_for(self, root: Path, name: str = "feedback_x.md", persona: str = "artisan"):
+        private = root / "private"
+        private.mkdir(exist_ok=True)
+        _write(private, name, POS_BACKTICKS)
+        export = pl.SeatExport(persona, f"account-{persona}", root / "s" / f"{persona}.json",
+                               os.getuid())
+        pl.export_memory_candidates(private, export)
+        return export
+
+    def _mutate(self, export, fn):
+        payload = json.loads(export.path.read_text(encoding="utf-8"))
+        fn(payload["candidates"][0])
+        export.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_loader_refuses_bad_values_per_class(self):
+        cases = {
+            "multi-line source": lambda c: c.update(source="artisan/feedback_x.md\nmason/y.md"),
+            "path separator": lambda c: c.update(source="artisan/../mason/feedback_x.md"),
+            "other persona source": lambda c: c.update(source="mason/feedback_x.md"),
+            "out-of-namespace fingerprint": lambda c: c.update(fingerprint="mason__feedback_x.md:0123456789ab"),
+            "short hash": lambda c: c.update(fingerprint="artisan__feedback_x.md:0123"),
+            "bad check_kind": lambda c: c.update(check_kind="rm -rf"),
+            "bad confidence": lambda c: c.update(confidence="low"),
+            "signals not dict": lambda c: c.update(signals=[]),
+            "signal flag type": lambda c: c["signals"].update(recurrence="yes"),
+            "unknown signal": lambda c: c["signals"].update(body="x"),
+            "ticket id shape": lambda c: c["signals"].update(distinct_tickets=["T-1\nT-2"]),
+            "tickets not list": lambda c: c["signals"].update(distinct_tickets="T-1"),
+            "rationale multi-line": lambda c: c.update(rationale="a\nb"),
+            "rationale control char": lambda c: c.update(rationale="a\x07b"),
+            "rationale too long": lambda c: c.update(rationale="x" * 301),
+            "rationale wrong type": lambda c: c.update(rationale=["x"]),
+            "title field": lambda c: c.update(title="leak"),
+        }
+        for label, fn in cases.items():
+            with self.subTest(label), TemporaryDirectory() as t:
+                export = self._export_for(Path(t))
+                self._mutate(export, fn)
+                with self.assertRaises(ValueError):
+                    pl.load_fleet_exports([export])
+                cands, problems = pl.load_fleet_exports_tolerant([export])
+                self.assertEqual((cands, len(problems)), ([], 1))
+
+    def test_loader_refuses_uid_mismatch_symlink_and_non_regular(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = self._export_for(root)
+            wrong = pl.SeatExport(export.persona, export.account, export.path, os.getuid() + 1)
+            with self.assertRaisesRegex(ValueError, "owner mismatch"):
+                pl.load_fleet_exports([wrong])
+            link = root / "s" / "link.json"
+            link.symlink_to(export.path)
+            sym = pl.SeatExport(export.persona, export.account, link, os.getuid())
+            with self.assertRaises(ValueError):
+                pl.load_fleet_exports([sym])
+            fifo_dir = root / "s" / "dir.json"
+            fifo_dir.mkdir()
+            with self.assertRaises(ValueError):
+                pl.load_fleet_exports([pl.SeatExport(export.persona, export.account, fifo_dir, os.getuid())])
+
+    def test_loader_checks_fstat_of_the_opened_fd_not_the_path(self):
+        """fd-swap shape: the path is replaced by a wrong-owner file AFTER open; the
+        loader must judge the FD it opened, so a post-open swap cannot matter."""
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = self._export_for(root)
+            real_fstat = os.fstat
+
+            def liar(fd):
+                st = real_fstat(fd)
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       st.st_uid + 1, st.st_gid, st.st_size,
+                                       int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+            with mock.patch.object(pl.os, "fstat", liar):
+                with self.assertRaisesRegex(ValueError, "owner mismatch"):
+                    pl.load_fleet_exports([export])
+
+    def test_exporter_creates_sticky_setgid_dir_and_leaves_existing_parent(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = pl.SeatExport("artisan", "account-artisan", root / "new" / "artisan.json", os.getuid())
+            private = root / "private"
+            private.mkdir()
+            _write(private, "feedback_x.md", POS_BACKTICKS)
+            pl.export_memory_candidates(private, export)
+            self.assertTrue((root / "new").stat().st_mode & 0o1000)
+            existing = root / "old"
+            existing.mkdir()
+            os.chmod(existing, 0o755)
+            pl.export_memory_candidates(private, pl.SeatExport(
+                "artisan", "account-artisan", existing / "artisan.json", os.getuid()))
+            self.assertEqual(existing.stat().st_mode & 0o7777, 0o755)
+
+    def test_pin_filter_covers_feedback_and_reference_variants_only(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            private = root / "private"
+            private.mkdir()
+            for name in ("feedback-x.md", "feedback_y.md", "reference_z.md", "reference-w.md",
+                         "project_personal.md", "method-store.md", "feedback_notmd.txt"):
+                _write(private, name, POS_BACKTICKS)
+            export = pl.SeatExport("artisan", "account-artisan", root / "s" / "artisan.json", os.getuid())
+            out = pl.export_memory_candidates(private, export)
+            sources = {c["source"] for c in json.loads(out.read_text(encoding="utf-8"))["candidates"]}
+            self.assertEqual(sources, {"artisan/feedback-x.md", "artisan/feedback_y.md",
+                                       "artisan/reference_z.md", "artisan/reference-w.md"})
+
+    def test_tolerant_scan_keeps_lessons_and_valid_seats_when_one_is_missing(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            lessons, bugs = root / "lessons", root / "bugs"
+            lessons.mkdir()
+            bugs.mkdir()
+            _write(lessons, "l1.md", POS_SELFTAG)
+            good = self._export_for(root)
+            missing = pl.SeatExport("mason", "account-mason", root / "s" / "mason.json", os.getuid())
+            problems: list[str] = []
+            cands = pl.scan_all(lessons, bugs, None, fleet_exports=[missing, good],
+                                fleet_problems=problems)
+            self.assertEqual({c.corpus for c in cands}, {"lessons", "memory"})
+            self.assertEqual(len(problems), 1)
+            self.assertIn("mason", problems[0])
+
+    def test_export_carrying_a_body_field_is_refused(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            private = root / "private"
+            private.mkdir()
+            _write(private, "feedback_x.md", POS_BACKTICKS)
+            export = pl.SeatExport("artisan", "account-artisan", root / "s" / "artisan.json", os.getuid())
+            out = pl.export_memory_candidates(private, export)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            payload["candidates"][0]["invariant"] = "leaked body"
+            out.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                pl.load_fleet_exports([export])
+
+    def test_seat_exported_candidate_renders_pointer_not_crash(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            private = root / "private"
+            private.mkdir()
+            _write(private, "feedback_x.md", POS_BACKTICKS)
+            export = pl.SeatExport("artisan", "account-artisan", root / "s" / "artisan.json", os.getuid())
+            pl.export_memory_candidates(private, export)
+            (cand,) = pl.load_fleet_exports([export])
+            md = pl.render_candidate_md(cand)
+            report = pl.render_report([cand])
+            for text in (md, report):
+                self.assertIn("see artisan:feedback_x.md", text)
+                self.assertIn("sop/standard/pin-to-structure.md step 1", text)
+
+
+class LoaderHardeningTest(unittest.TestCase):
+    def _seat(self, root: Path, text: str | bytes | None = None, persona: str = "artisan"):
+        export = pl.SeatExport(persona, "acct", root / "s" / f"{persona}.json", os.getuid())
+        export.path.parent.mkdir(parents=True, exist_ok=True)
+        if text is not None:
+            (export.path.write_bytes if isinstance(text, bytes) else export.path.write_text)(text)
+        return export
+
+    def test_fifo_at_the_export_path_is_refused_promptly(self):
+        import signal
+        with TemporaryDirectory() as t:
+            export = self._seat(Path(t))
+            os.mkfifo(export.path)
+
+            def hang(*_):
+                raise AssertionError("loader blocked on a FIFO")
+            old = signal.signal(signal.SIGALRM, hang)
+            signal.alarm(5)
+            try:
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    pl.load_fleet_exports([export])
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old)
+
+    def test_oversize_export_is_refused(self):
+        with TemporaryDirectory() as t:
+            export = self._seat(Path(t), b" " * (pl._EXPORT_MAX_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                pl.load_fleet_exports([export])
+
+    def test_deeply_nested_json_is_a_seat_error_not_a_recursion_crash(self):
+        with TemporaryDirectory() as t:
+            export = self._seat(Path(t), "[" * 100000 + "]" * 100000)
+            cands, problems = pl.load_fleet_exports_tolerant([export])
+            self.assertEqual((cands, len(problems)), ([], 1))
+
+    def test_unknown_top_level_key_is_refused(self):
+        with TemporaryDirectory() as t:
+            export = self._seat(Path(t), json.dumps({
+                "schema": pl.PIN_EXPORT_SCHEMA, "persona": "artisan", "account": "acct",
+                "candidates": [], "notes": "pin body would go here"}))
+            with self.assertRaisesRegex(ValueError, "top-level"):
+                pl.load_fleet_exports([export])
+
+    def test_fingerprint_is_independent_of_relative_vs_absolute_corpus_dir(self):
+        inv = "never do X with `state:`"
+        self.assertEqual(pl._fingerprint("bugs/x.md", inv),
+                         pl._fingerprint("/abs/repo/bugs/x.md", inv))
+        self.assertEqual(pl._fingerprint("x.md", inv), "x.md:" + pl._fingerprint("/a/x.md", inv).split(":")[1])
+        self.assertTrue(pl._fingerprint("artisan/feedback_x.md", inv, namespaced=True)
+                        .startswith("artisan__feedback_x.md:"))
+
+
+class MemoryDirResolutionTest(unittest.TestCase):
+    """Real seats keep pins under EITHER the home slug or the pantheon-config slug."""
+
+    def _home(self, root: Path, slug_dir: str, with_pins=True) -> Path:
+        home = root / "home" / "seat"
+        mem = home / ".claude" / "projects" / slug_dir / "memory"
+        mem.mkdir(parents=True)
+        if with_pins:
+            _write(mem, "feedback_x.md", POS_BACKTICKS)
+        return home
+
+    def _slug(self, home: Path, sub: str = "") -> str:
+        return pl._claude_slug(home / sub if sub else home)
+
+    def _extra(self, home: Path, sub: str, name: str, text: str = POS_BACKTICKS) -> Path:
+        mem = home / ".claude" / "projects" / self._slug(home, sub) / "memory"
+        mem.mkdir(parents=True, exist_ok=True)
+        return _write(mem, name, text)
+
+    def test_home_slug_pins_are_found_not_silently_empty(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            home = root / "home" / "seat"
+            self._home(root, self._slug(home))
+            found = pl.memory_dirs_for_account("seat", home=home)
+            self.assertEqual(len(found), 1)
+            self.assertTrue(str(found[0]).endswith(self._slug(home) + "/memory"))
+            export = pl.SeatExport("artisan", "seat", root / "s" / "artisan.json", os.getuid())
+            out = pl.export_memory_candidates(found, export)
+            self.assertEqual(len(json.loads(out.read_text())["candidates"]), 1)
+
+    def test_pantheon_config_slug_pins_are_found(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            home = root / "home" / "seat"
+            self._home(root, self._slug(home, "pantheon-config"))
+            found = pl.memory_dirs_for_account("seat", home=home)
+            self.assertIn("pantheon-config", str(found[0]))
+
+    def test_mason_shaped_stale_home_dir_with_only_out_of_scope_md_is_ignored(self):
+        with TemporaryDirectory() as t:
+            home = Path(t) / "home" / "seat"
+            self._extra(home, "", "project_stale.md")
+            self._extra(home, "", "MEMORY.md")
+            self._extra(home, "pantheon-config", "feedback_x.md")
+            found = pl.memory_dirs_for_account("seat", home=home)
+            self.assertEqual(len(found), 1)
+            self.assertIn("pantheon-config", str(found[0]))
+
+    def test_both_dirs_in_scope_export_the_union_in_deterministic_order(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            home = root / "home" / "seat"
+            self._extra(home, "", "feedback_a.md")
+            self._extra(home, "pantheon-config", "reference_b.md")
+            found = pl.memory_dirs_for_account("seat", home=home)
+            self.assertEqual([self._slug(home) in str(d) and "pantheon-config" not in str(d)
+                              for d in found], [True, False])
+            export = pl.SeatExport("artisan", "seat", root / "s" / "artisan.json", os.getuid())
+            out = pl.export_memory_candidates(found, export)
+            sources = [c["source"] for c in json.loads(out.read_text())["candidates"]]
+            self.assertEqual(sorted(sources), ["artisan/feedback_a.md", "artisan/reference_b.md"])
+
+    def test_basename_collision_across_both_dirs_is_an_error(self):
+        with TemporaryDirectory() as t:
+            home = Path(t) / "home" / "seat"
+            self._extra(home, "", "feedback_same.md")
+            self._extra(home, "pantheon-config", "feedback_same.md")
+            with self.assertRaisesRegex(pl.MemoryDirError, "feedback_same.md"):
+                pl.memory_dirs_for_account("seat", home=home)
+
+    def test_no_memory_dir_or_empty_dirs_is_an_error(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            home = root / "home" / "seat"
+            home.mkdir(parents=True)
+            with self.assertRaises(pl.MemoryDirError):
+                pl.memory_dirs_for_account("seat", home=home)
+            self._home(root, self._slug(home), with_pins=False)
+            self._home(root, self._slug(home, "pantheon-config"), with_pins=False)
+            with self.assertRaises(pl.MemoryDirError):
+                pl.memory_dirs_for_account("seat", home=home)
+
+    def test_symlinked_slug_dirs_dedupe_to_one(self):
+        with TemporaryDirectory() as t:
+            home = Path(t) / "home" / "seat"
+            self._extra(home, "", "feedback_same.md")
+            real = home / ".claude" / "projects" / self._slug(home) / "memory"
+            link_parent = home / ".claude" / "projects" / self._slug(home, "pantheon-config")
+            link_parent.mkdir(parents=True)
+            (link_parent / "memory").symlink_to(real, target_is_directory=True)
+            found = pl.memory_dirs_for_account("seat", home=home)
+            self.assertEqual(found, [real])
+
+    def test_empty_dirs_list_is_an_error_not_an_empty_export(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = pl.SeatExport("artisan", "seat", root / "s" / "artisan.json", os.getuid())
+            with self.assertRaises(pl.MemoryDirError):
+                pl.export_memory_candidates([], export)
+            self.assertFalse(export.path.exists())
+
+    def test_exporter_level_basename_collision_is_an_error(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            a, b = root / "a", root / "b"
+            a.mkdir()
+            b.mkdir()
+            _write(a, "feedback_same.md", POS_BACKTICKS)
+            _write(b, "feedback_same.md", POS_BACKTICKS)
+            export = pl.SeatExport("artisan", "seat", root / "s" / "artisan.json", os.getuid())
+            with self.assertRaisesRegex(pl.MemoryDirError, "feedback_same.md"):
+                pl.export_memory_candidates([a, b], export)
+
+    def test_exporter_refuses_a_missing_memory_dir(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = pl.SeatExport("artisan", "seat", root / "s" / "artisan.json", os.getuid())
+            with self.assertRaises(pl.MemoryDirError):
+                pl.export_memory_candidates(root / "nope", export)
+
+    def test_each_mapped_persona_exports_empty_list_with_its_reason(self):
+        from tools import agent_role_map
+        known = set(agent_role_map.account_persona_map().values())
+        self.assertLessEqual(set(pl.NO_CLAUDE_MEMORY_SEATS), known)
+        for persona, reason in pl.NO_CLAUDE_MEMORY_SEATS.items():
+            with self.subTest(persona), TemporaryDirectory() as t:
+                root = Path(t)
+                export = pl.SeatExport(persona, "acct", root / "s" / f"{persona}.json", os.getuid())
+                out = pl.export_memory_candidates(None, export, no_memory_reason=reason)
+                payload = json.loads(out.read_text())
+                self.assertEqual(payload["candidates"], [])
+                self.assertEqual(payload["no_memory_reason"], reason)
+                self.assertEqual(pl.load_fleet_exports([export]), [])
+
+    def test_unmapped_persona_without_a_dir_errors_and_forged_reason_is_refused(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            export = pl.SeatExport("artisan", "acct", root / "s" / "artisan.json", os.getuid())
+            with self.assertRaises(pl.MemoryDirError):
+                pl.export_memory_candidates(None, export, no_memory_reason="whatever")
+            with self.assertRaises(pl.MemoryDirError):
+                pl.export_memory_candidates(root / "nope", export)
+            # forge an export by hand: an unmapped seat claiming a reason
+            export.path.parent.mkdir(parents=True)
+            export.path.write_text(json.dumps({
+                "schema": pl.PIN_EXPORT_SCHEMA, "persona": "artisan", "account": "acct",
+                "candidates": [], "no_memory_reason": "codex harness: no Claude project memory",
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                pl.load_fleet_exports([export])
+            # a mapped seat with a different reason, or with candidates, is refused too
+            mapped = pl.SeatExport("watchman", "acct", root / "s" / "h.json", os.getuid())
+            for reason in ("other reason", pl.NO_CLAUDE_MEMORY_SEATS["watchman"]):
+                payload = {"schema": pl.PIN_EXPORT_SCHEMA, "persona": "watchman", "account": "acct",
+                           "candidates": [], "no_memory_reason": reason}
+                mapped.path.write_text(json.dumps(payload), encoding="utf-8")
+                if reason == "other reason":
+                    with self.assertRaises(ValueError):
+                        pl.load_fleet_exports([mapped])
+                else:
+                    self.assertEqual(pl.load_fleet_exports([mapped]), [])
+
+    def test_export_local_seat_against_both_slug_layouts(self):
+        import pwd
+        account = pwd.getpwuid(os.getuid()).pw_name
+        for sub in ("", "pantheon-config"):
+            with self.subTest(layout=sub or "home"), TemporaryDirectory() as t:
+                root = Path(t)
+                home = root / "home" / "seat"
+                self._home(root, self._slug(home, sub))
+                with mock.patch("tools.agent_role_map.account_persona", return_value="artisan"), \
+                        mock.patch("tools.agent_role_map.account_persona_map",
+                                   return_value={account: "artisan"}), \
+                        mock.patch("tools.agent_role_map.resolve_instance_role",
+                                   return_value="specialist"), \
+                        mock.patch.object(pl.pwd, "getpwnam",
+                                          return_value=mock.Mock(pw_dir=str(home), pw_uid=os.getuid())):
+                    out = pl.export_local_seat("artisan", root / "exports")
+                self.assertEqual(
+                    [c["source"] for c in json.loads(out.read_text())["candidates"]],
+                    ["artisan/feedback_x.md"])
+
+
+class LegacyLedgerAliasTest(unittest.TestCase):
+    """promotion-candidates/ledger.json keys Recovery's pins by bare basename."""
+
+    def test_legacy_declined_and_landed_keys_are_not_refiled(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            memory = root / "mem"
+            memory.mkdir()
+            _write(memory, "feedback_a.md", POS_BACKTICKS)
+            _write(memory, "feedback_b.md", POS_SELFTAG)
+            export = pl.SeatExport("recovery", "agent-recovery", root / "s" / "recovery.json", os.getuid())
+            pl.export_memory_candidates(memory, export)
+            cands = pl.load_fleet_exports([export])
+            self.assertEqual(len(cands), 2)
+            legacy = {}
+            for c, status in zip(cands, ("declined", "landed")):
+                bare = c.fingerprint[len("recovery__"):]
+                self.assertTrue(bare.startswith("feedback_"))
+                legacy[bare] = {"check_kind": c.check_kind, "decided_at": "2026-10-01T00:00:00Z",
+                                "filed_at": "2026-09-30T00:00:00Z",
+                                "source": f"/home/agent-recovery/.claude/projects/-home-agent-recovery/memory/{bare.split(':')[0]}",
+                                "status": status, "title": "t"}
+            ledger = root / "ledger.json"
+            ledger.write_text(json.dumps(legacy), encoding="utf-8")
+            before = json.loads(ledger.read_text())
+            surface = root / "cands"
+            self.assertEqual(pl.file_candidates(cands, surface, ledger), [])
+            self.assertEqual(json.loads(ledger.read_text()), before)
+            self.assertFalse(surface.exists())
+            statuses = {k: v["status"] for k, v in json.loads(ledger.read_text()).items()}
+            self.assertEqual(sorted(statuses.values()), ["declined", "landed"])
+            # a later review verb on the NEW id updates the legacy entry, adds no twin
+            pl.set_status(ledger, cands[0].fingerprint, "declined")
+            self.assertEqual(len(json.loads(ledger.read_text())), 2)
+
+    def test_alias_is_recovery_only(self):
+        ledger = {"feedback_a.md:0123456789ab": {"status": "declined"}}
+        self.assertIsNone(pl.ledger_key(ledger, "artisan__feedback_a.md:0123456789ab"))
+        self.assertEqual(pl.ledger_key(ledger, "recovery__feedback_a.md:0123456789ab"),
+                         "feedback_a.md:0123456789ab")
+
+
+class ExportLocalSeatTest(unittest.TestCase):
+    REPO = Path(__file__).resolve().parent.parent
+
+    def test_export_local_seat_end_to_end_against_temp_memory(self):
+        import pwd
+        account = pwd.getpwuid(os.getuid()).pw_name
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            memory = root / "memory"
+            memory.mkdir()
+            _write(memory, "feedback_x.md", POS_BACKTICKS)
+            with mock.patch("tools.agent_role_map.account_persona", return_value="artisan"), \
+                    mock.patch("tools.agent_role_map.account_persona_map",
+                               return_value={account: "artisan"}), \
+                    mock.patch.object(pl, "memory_dirs_for_account", return_value=[memory]):
+                out = pl.export_local_seat("artisan", root / "exports")
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["persona"], "artisan")
+            self.assertEqual([c["source"] for c in payload["candidates"]], ["artisan/feedback_x.md"])
+            self.assertEqual(out.parent.stat().st_mode & 0o3000, 0o3000)
+
+    def test_unit_execstart_shape_imports_and_refuses_wrong_persona(self):
+        """The exact ExecStart shape (-m from the repo cwd, env -i, minimal PATH) must
+        import the tools package and reach the persona check, not die on import."""
+        unit = (self.REPO / "tools/systemd/pantheon-promote-lessons-export@.service").read_text()
+        exec_line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
+        argv = exec_line.split("=", 1)[1].replace("%i", "no-such-persona").split()
+        self.assertEqual(argv[1:3], ["-m", "tools.promote_lessons"])
+        argv[0] = sys.executable
+        proc = subprocess.run(
+            ["env", "-i", "PATH=/usr/bin:/bin", *argv],
+            cwd=self.REPO, capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("ModuleNotFoundError", proc.stderr)
+        self.assertRegex(proc.stderr, r"PermissionError|ValueError")
+
+
+class LifecycleEnforcementTest(unittest.TestCase):
+    def _repo_with_evidence(self, root: Path) -> Path:
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        (repo / "tools").mkdir()
+        (repo / "bugs").mkdir()
+        (repo / "tools" / "repeat_guard.py").write_text("# guard\n", encoding="utf-8")
+        (repo / "bugs" / "repeat-pin.md").write_text("# bug\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tools/repeat_guard.py", "bugs/repeat-pin.md"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed evidence"], cwd=repo, check=True)
+        return repo
+
+    def _repeat_candidate(self) -> pl.Candidate:
+        return pl.Candidate(
+            source="orchestrator/feedback_repeat.md",
+            corpus="memory",
+            title="Repeat",
+            invariant="Never use `state:` twice.",
+            check_kind="pre-commit",
+            draft="guard",
+            rationale="recurrence",
+            confidence="high",
+            signals={"recurrence": True},
+        )
+
+    def test_repeat_candidate_cannot_land_without_guard_and_bug_evidence(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            repo = self._repo_with_evidence(root)
+            surface, ledger = root / "surface", root / "ledger.json"
+            candidate = self._repeat_candidate()
+            pl.file_candidates([candidate], surface, ledger)
+
+            for guard, bug in (("tools/repeat_guard.py", None),
+                               (None, "bugs/repeat-pin.md")):
+                with self.subTest(guard=guard, bug=bug), self.assertRaises(ValueError):
+                    pl.review_candidate(
+                        surface, ledger, candidate.fingerprint, "land",
+                        guard_evidence=guard, bug_evidence=bug, repo_root=repo,
+                    )
+                self.assertEqual(pl.load_ledger(ledger)[candidate.fingerprint]["status"], "filed")
+
+            pl.review_candidate(
+                surface, ledger, candidate.fingerprint, "land",
+                guard_evidence="tools/repeat_guard.py",
+                bug_evidence="bugs/repeat-pin.md",
+                repo_root=repo,
+            )
+            entry = pl.load_ledger(ledger)[candidate.fingerprint]
+            self.assertEqual(entry["status"], "landed")
+            self.assertEqual(entry["guard_evidence"], "tools/repeat_guard.py")
+            self.assertEqual(entry["bug_evidence"], "bugs/repeat-pin.md")
+
+    def test_structurally_covered_pin_retirement_is_owner_local_and_not_reproposed(self):
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            repo = self._repo_with_evidence(root)
+            memory = root / "memory"
+            memory.mkdir()
+            pin = _write(memory, "feedback_repeat.md", POS_BACKTICKS)
+            outside = _write(root, "feedback_outside.md", POS_BACKTICKS)
+
+            with self.assertRaises(ValueError):
+                pl.retire_pin(
+                    outside, memory, mode="pointer",
+                    guard_evidence="tools/repeat_guard.py",
+                    bug_evidence="bugs/repeat-pin.md", repo_root=repo,
+                )
+
+            with self.assertRaises(ValueError):  # pointer mode needs ticket + sha
+                pl.retire_pin(
+                    pin, memory, mode="pointer",
+                    guard_evidence="tools/repeat_guard.py",
+                    bug_evidence="bugs/repeat-pin.md", repo_root=repo,
+                )
+            pl.retire_pin(
+                pin, memory, mode="pointer",
+                guard_evidence="tools/repeat_guard.py",
+                bug_evidence="bugs/repeat-pin.md", repo_root=repo,
+                ticket="T-6429", merge_sha="abc1234",
+            )
+            text = pin.read_text(encoding="utf-8")
+            self.assertIn("Covered by tools/repeat_guard.py (T-6429, abc1234); bugs/repeat-pin.md.", text)
+            self.assertIn("promotion_retired: true", text)
+            self.assertIn("tools/repeat_guard.py", text)
+            self.assertIn("bugs/repeat-pin.md", text)
+            self.assertEqual(pl.scan_all(root / "missing-lessons", root / "missing-bugs", memory), [])
+
+    def test_retire_pin_cli_requires_explicit_memory_dir(self):
+        with self.assertRaises(SystemExit):
+            pl.main(["--retire-pin", "x/feedback_a.md", "--retirement-mode", "delete",
+                     "--guard-evidence", "tools/a.py", "--bug-evidence", "bugs/a.md"])
 
 
 class LedgerTest(unittest.TestCase):
@@ -423,6 +1066,102 @@ class FileCandidatesTest(unittest.TestCase):
         name = pl._candidate_filename(c)
         self.assertNotIn(":", name)
         self.assertTrue(name.startswith("feedback_x__"))
+
+    def test_two_seats_same_pin_get_distinct_review_files(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            cands = []
+            for persona, inv in (("artisan", "never do X with `state:`"),
+                                 ("orchestrator", "never do X with `state:`")):
+                src = f"{persona}/feedback_seeded.md"
+                c = self._cand(source=src, invariant=inv)
+                cands.append(pl.replace(c, fingerprint=pl._fingerprint(
+                    src, inv, namespaced=True)))
+            written = pl.file_candidates(cands, surface, led)
+            self.assertEqual(len(written), 2)
+            self.assertEqual(len({p.name for p in written}), 2)
+            for p, persona in zip(written, ("artisan", "orchestrator")):
+                self.assertIn(f"{persona}/feedback_seeded.md", p.read_text(encoding="utf-8"))
+                self.assertTrue(p.name.startswith(f"{persona}__feedback_seeded__"))
+
+    def test_torn_or_empty_file_at_target_is_healed(self):
+        for torn in ("", "---\nfingerpr"):
+            with self.subTest(torn=torn), TemporaryDirectory() as t:
+                surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+                c = self._cand(source="a.md")
+                surface.mkdir()
+                target = surface / pl._candidate_filename(c)
+                target.write_text(torn, encoding="utf-8")
+                written = pl.file_candidates([c], surface, led)
+                self.assertEqual(written, [target])
+                self.assertEqual(target.read_text(encoding="utf-8"), pl.render_candidate_md(c))
+                self.assertEqual(pl.load_ledger(led)[c.fingerprint]["status"], "filed")
+
+    def test_crash_before_ledger_then_changed_rationale_rewrites_file(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            c = self._cand(source="a.md")
+            surface.mkdir()
+            target = surface / pl._candidate_filename(c)
+            target.write_text(pl.render_candidate_md(c), encoding="utf-8")
+            c2 = pl.replace(c, rationale="a brand new rationale")
+            self.assertEqual(c2.fingerprint, c.fingerprint)
+            pl.file_candidates([c2], surface, led)
+            self.assertIn("a brand new rationale", target.read_text(encoding="utf-8"))
+            self.assertEqual(pl.load_ledger(led)[c.fingerprint]["status"], "filed")
+
+    def test_same_fingerprint_candidates_collapse_to_one_file_and_entry(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            c1 = self._cand(source="lessons/x.md")
+            c2 = self._cand(source="bugs/x.md")
+            self.assertEqual(c1.fingerprint, c2.fingerprint)
+            written = pl.file_candidates([c1, c2], surface, led)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(len([p for p in surface.iterdir()]), 1)
+            self.assertEqual(len(pl.load_ledger(led)), 1)
+
+    def test_different_fingerprints_on_one_path_refuse_before_any_write(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            c1 = self._cand(source="a.md")
+            c3 = self._cand(source="z.md")
+            c2 = pl.replace(c1, fingerprint=c1.fingerprint + "zz")  # distinct fp, same name
+            with mock.patch.object(pl, "_candidate_filename",
+                                   side_effect=lambda c: "same.md" if c is not c3 else "z.md"):
+                with self.assertRaises(ValueError):
+                    pl.file_candidates([c3, c1, c2], surface, led)
+            self.assertFalse(surface.exists() and any(surface.iterdir()))
+
+    def test_failed_write_leaves_no_target_or_temp_and_rerun_succeeds(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            c = self._cand(source="a.md")
+            with mock.patch.object(pl.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    pl.file_candidates([c], surface, led)
+            self.assertEqual(list(surface.iterdir()), [])
+            self.assertFalse(led.exists() and pl.load_ledger(led))
+            written = pl.file_candidates([c], surface, led)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(pl.load_ledger(led)[c.fingerprint]["status"], "filed")
+
+    def test_filed_review_file_keeps_umask_default_mode(self):
+        with TemporaryDirectory() as t:
+            surface, led = Path(t) / "cands", Path(t) / "ledger.json"
+            c = self._cand(source="a.md")
+            old = os.umask(0o002)
+            try:
+                written = pl.file_candidates([c], surface, led)
+            finally:
+                os.umask(old)
+            self.assertEqual(written[0].stat().st_mode & 0o777, 0o664)
+
+    def test_local_candidate_filename_format_is_unchanged(self):
+        c = self._cand(source="/some/bugs/x.md", invariant="never do X with `state:`")
+        digest = pl._fingerprint("x.md", "never do X with `state:`").split(":")[-1]
+        self.assertEqual(c.fingerprint, f"x.md:{digest}")
+        self.assertEqual(pl._candidate_filename(c), f"x__{digest}.md")
 
     def test_main_file_requires_ledger(self):
         with TemporaryDirectory() as t:

@@ -15,7 +15,7 @@ from tools import tmp_session_prune as tsp
 HOUR = 3600
 PROJ = "-home-x-proj"
 SID = "11111111-2222-3333-4444-555555555555"
-SID2 = "66666666-7777-8888-9999-000000000000"
+SID2 = "66666666-7777-8888-9999-aaaaaaaaaaaa"
 UID = os.getuid()
 
 
@@ -694,6 +694,71 @@ class PytestTests(Base):
                            "--pytest-base", self.base], proc_root=self.proc)
         self.assertEqual(rc, 0)
         self.assertFalse(os.path.exists(d))
+
+    # T-7777: pytest rotates its own basetemp dirs, so a listed pytest-NNNN can vanish (whole, or a child)
+    # between _real_dirs and walk_tree. That is "already gone / in use", never an error.
+    def _vanishing_walk(self, victim, whole=True):
+        real = tsp.walk_tree
+
+        def walk(path):
+            if path == victim:
+                if whole:
+                    shutil.rmtree(victim)
+                else:
+                    os.remove(os.path.join(victim, "t", "f"))
+                    raise FileNotFoundError(2, "No such file or directory", os.path.join(victim, "t", "f"))
+            return real(path)
+        return mock.patch.object(tsp, "walk_tree", walk)
+
+    def test_a_pytest_dir_that_vanishes_mid_scan_is_not_an_error(self):
+        gone, old = self.mk(1, 100), self.mk(2, 100)
+        with self._vanishing_walk(gone):
+            res = self.run_py()
+        self.assertEqual(res["errors"], 0)
+        self.assertFalse(os.path.exists(gone))
+        self.assertFalse(os.path.exists(old))  # the run continued and pruned the next one
+        self.assertEqual(res["removed"], 1)
+        self.assertTrue(any("vanished" in m for m in self.logs), self.logs)
+
+    def test_a_child_vanishing_mid_scan_keeps_the_dir_without_an_error(self):
+        busy = self.mk(1, 100)
+        with self._vanishing_walk(busy, whole=False):
+            res = self.run_py()
+        self.assertEqual(res["errors"], 0)
+        self.assertEqual(res["kept"], 1)
+        self.assertTrue(os.path.isdir(busy))  # in use: kept, never deleted
+
+    def test_main_exits_0_when_the_only_problem_is_a_vanished_dir(self):
+        gone = self.mk(1, 100)
+        out = io.StringIO()
+        with self._vanishing_walk(gone), contextlib.redirect_stdout(out):
+            rc = tsp.main(["--root", self.root, "--claude-projects", self.projects,
+                           "--pytest-base", self.base], proc_root=self.proc)
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def test_a_permission_error_in_a_pytest_dir_is_still_an_error(self):
+        bad = self.mk(1, 100)
+        locked = os.path.join(bad, "t")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        res = self.run_py()
+        self.assertEqual(res["errors"], 1)
+        self.assertTrue(os.path.isdir(bad))
+
+
+class SessionVanishTests(Base):
+    def test_a_session_dir_that_vanishes_mid_scan_is_not_an_error(self):
+        gone = self.session(sid=SID)
+        real = tsp.walk_tree
+
+        def walk(path):
+            if path == gone:
+                shutil.rmtree(gone)
+            return real(path)
+        with mock.patch.object(tsp, "walk_tree", walk):
+            res = self.run_sessions()
+        self.assertEqual(res["errors"], 0)
+        self.assertFalse(os.path.exists(gone))
 
 
 if __name__ == "__main__":

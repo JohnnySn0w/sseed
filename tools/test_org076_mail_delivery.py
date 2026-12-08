@@ -344,6 +344,9 @@ class EndToEnd(Rig):
             for _ in range(3):
                 self.sample({"mason": self.stuck()})
             self.cycle()
+            # T-6789: a page route is confirmed over PAGE_CONFIRM_N runner cycles before it is filed.
+            self.assertEqual(self.fx.origin_ticket_files(), [])
+            self.cycle()
         text = self.ticket_text()
         self.assertIn("evidence_deferred: true", text)
         self.assertNotIn("evidence_snapshot", text)
@@ -358,6 +361,9 @@ class EndToEnd(Rig):
         with mock.patch.object(rev, "make_default_redactor", return_value=boom):
             for _ in range(3):
                 self.sample({"mason": self.stuck()})
+            self.cycle()
+            # T-6789: a page route is confirmed over PAGE_CONFIRM_N runner cycles before it is filed.
+            self.assertEqual(self.fx.origin_ticket_files(), [])
             self.cycle()
         text = self.ticket_text()
         self.assertIn("evidence_deferred: true", text)

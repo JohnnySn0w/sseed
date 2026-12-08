@@ -77,6 +77,17 @@ class RequestHandoffTests(unittest.TestCase):
             self.assertIn("dialog focused", out.reason)
 
 
+class PromptClauseTests(unittest.TestCase):
+    """T-6772: the handoff prompt carries the rule-preservation clause before the ack."""
+
+    def test_template_carries_clause_before_ack(self) -> None:
+        t = hf.HANDOFF_PROMPT_TEMPLATE
+        self.assertIn("never turn a prohibition into a permission", t)
+        self.assertLess(t.index("never turn a prohibition"), t.index("handoff written"))
+        self.assertIn("modification time", t)
+        self.assertTrue(t.startswith("A runtime swap is about to end this session. Please write a fresh {path}"))
+
+
 class HandoffNewerThanTests(unittest.TestCase):
     def test_compares_mtime_to_session_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

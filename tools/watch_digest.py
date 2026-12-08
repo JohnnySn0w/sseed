@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
+import time
 from datetime import datetime, timezone, date
 from pathlib import Path
 
@@ -30,7 +32,7 @@ import urllib.request
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools._git_utils import commit_scoped, pull_repo_or_warn  # noqa: E402
+from tools._git_utils import commit_scoped, git_mutation_lock, pull_repo_or_warn  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORTS_ROOT = REPO_ROOT / "knowledge" / "watch" / "reports"
@@ -514,6 +516,134 @@ def stamp_lean_surfaced(leans: list[tuple[str, str, int, Path, datetime | None]]
     return written
 
 
+LEAN_STAMP_COMMIT_MSG = (
+    "tickets: stamp lean-surfaced — carried in the watch digest (T-2199)\n\n"
+    "Written after the Telegram send returned success, never before.\n"
+)
+INDEX_LOCK_WAIT_SECS = 30.0
+_INDEX_LOCK_POLL_SECS = 0.5
+
+
+def _index_lock_path(cwd: Path) -> Path | None:
+    res = subprocess.run(["git", "rev-parse", "--git-path", "index.lock"],
+                         cwd=cwd, capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    p = Path(res.stdout.strip())
+    return p if p.is_absolute() else cwd / p
+
+
+def _wait_index_lock_clear(cwd: Path, timeout: float, sleep) -> bool:
+    """Poll until the repo's index.lock is gone or `timeout` elapses (bounded)."""
+    lock = _index_lock_path(cwd)
+    if lock is None:
+        return False
+    waited = 0.0
+    while lock.exists():
+        if waited >= timeout:
+            return False
+        sleep(_INDEX_LOCK_POLL_SECS)
+        waited += _INDEX_LOCK_POLL_SECS
+    return True
+
+
+def _try_commit(paths: list[str], cwd: Path, push: bool) -> tuple[bool, str]:
+    try:
+        return commit_scoped(paths, LEAN_STAMP_COMMIT_MSG, cwd=cwd, push=push, sync=False)
+    except Exception as exc:  # noqa: BLE001 — e.g. GitMutationLockTimeout
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _restore_pre_stamp(paths: list[str], originals: dict[str, bytes], cwd: Path,
+                       stamped: dict[str, bytes] | None = None) -> list[str]:
+    """Unstage `paths` and write back each file's PRE-STAMP bytes. Returns paths not restored.
+
+    Pre-stamp bytes, never HEAD's: an unrelated local edit already in the file
+    survives, only our stamp line goes (review of #2462). Runs under
+    git_mutation_lock so it cannot clobber another writer's in-flight edit; if
+    that lock is unavailable nothing is touched and every path is reported.
+    Compare-before-write: a file whose bytes are no longer exactly our stamped
+    bytes (another writer changed or committed it meanwhile) is left alone and
+    reported, never reverted.
+    The worktree write needs no index.lock; the unstage does, and is a no-op
+    when the add itself lost the race.
+    """
+    try:
+        with git_mutation_lock(label="watch_digest: restore failed lean stamps (T-7506)"):
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", *paths],
+                           cwd=cwd, capture_output=True, text=True, check=False)
+            for rel in paths:
+                if rel in originals:
+                    try:
+                        if stamped is not None and (cwd / rel).read_bytes() != stamped.get(rel):
+                            continue  # not ours any more: leave it, reported as left below
+                        (cwd / rel).write_bytes(originals[rel])
+                    except OSError as exc:
+                        print(f"warning: could not restore {rel}: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — GitMutationLockTimeout: another writer is mid-mutation
+        print(f"warning: restore skipped, git mutation lock unavailable: {exc}", file=sys.stderr)
+        return sorted(paths)
+    staged = subprocess.run(["git", "diff", "--cached", "--name-only", "--", *paths],
+                            cwd=cwd, capture_output=True, text=True, check=False)
+    left = set(paths) if staged.returncode != 0 else {x for x in staged.stdout.splitlines() if x.strip()}
+    for rel in paths:
+        try:
+            if rel not in originals or (cwd / rel).read_bytes() != originals[rel]:
+                left.add(rel)
+        except OSError:
+            left.add(rel)
+    return sorted(left)
+
+
+def commit_stamps_or_restore(paths: list[str], originals: dict[str, bytes], *, cwd: Path | None = None,
+                             push: bool = True, lock_wait: float = INDEX_LOCK_WAIT_SECS,
+                             sleep=time.sleep) -> str:
+    """Commit the lean stamps; on failure never leave them half-staged.
+
+    T-7506: a commit lost an index.lock race (2026-12-02 18:00Z) and the old
+    code only warned, leaving the stamped tickets staged. checkout-sync then
+    refused every fire on the dirty tree and Specialist's checkout stopped
+    fast-forwarding. Now: retry once after the lock clears (bounded wait); if it
+    still fails, unstage and restore the pre-stamp bytes and say so loudly. A
+    lost stamp only means the lean surfaces again at the next digest (the benign
+    failure direction, same as a failed stamp write).
+
+    `originals` maps each repo-relative path to its bytes BEFORE the stamp.
+    Returns "committed" | "unpushed" | "discarded" | "dirty" ("dirty": the tree
+    could not be restored; the caller exits non-zero so OnFailure fires).
+    """
+    cwd = REPO_ROOT if cwd is None else cwd
+    stamped: dict[str, bytes] = {}
+    for rel in paths:
+        try:
+            stamped[rel] = (cwd / rel).read_bytes()
+        except OSError:
+            pass
+    ok, detail = _try_commit(paths, cwd, push)
+    if not ok and not detail.startswith("git push failed"):
+        print(f"warning: lean-stamp commit failed ({detail}); waiting for index.lock and retrying once",
+              file=sys.stderr)
+        _wait_index_lock_clear(cwd, lock_wait, sleep)
+        ok, detail = _try_commit(paths, cwd, push)
+    if ok:
+        return "committed"
+    if detail.startswith("git push failed"):
+        # The commit landed locally; the tree is clean. push_with_retry already
+        # retried; the next writer's push carries it.
+        print(f"warning: lean stamps committed but not pushed: {detail}", file=sys.stderr)
+        return "unpushed"
+    _wait_index_lock_clear(cwd, lock_wait, sleep)
+    left = _restore_pre_stamp(paths, originals, cwd, stamped)
+    if not left:
+        print(f"ERROR: lean-stamp commit failed twice ({detail}); stamps DISCARDED and the "
+              f"{len(paths)} path(s) restored to their pre-stamp bytes. The leans re-surface at the "
+              f"next digest.", file=sys.stderr)
+        return "discarded"
+    print(f"ERROR: lean-stamp commit failed twice ({detail}) AND restoring left paths dirty: "
+          f"{left}. checkout-sync will refuse until they are cleaned.", file=sys.stderr)
+    return "dirty"
+
+
 def collect_day_index_drift() -> tuple[int, int, str] | str | None:
     """Day-index drift for the drift row. (items, dirs, oldest_day) | error | None.
 
@@ -861,17 +991,15 @@ def main() -> int:
         # fire — which is the correct failure direction, and the whole point.
         return 1
     if leans:
+        originals: dict[str, bytes] = {}
+        for lean in leans[:LEAN_MAX_ROWS]:
+            try:
+                originals[str(lean[3].relative_to(REPO_ROOT))] = lean[3].read_bytes()
+            except (ValueError, OSError):
+                pass  # outside the repo (fixture) or unreadable: stamp_lean_surfaced skips it too
         changed = stamp_lean_surfaced(leans[:LEAN_MAX_ROWS])
-        if changed:
-            committed, detail = commit_scoped(
-                changed,
-                "tickets: stamp lean-surfaced — carried in the watch digest (T-2199)\n\n"
-                "Written after the Telegram send returned success, never before.\n",
-                push=True,
-                sync=False,
-            )
-            if not committed:
-                print(f"warning: lean stamps written but not committed: {detail}", file=sys.stderr)
+        if changed and commit_stamps_or_restore(changed, originals) == "dirty":
+            return 1
     return 0
 
 

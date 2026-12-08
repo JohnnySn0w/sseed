@@ -586,7 +586,7 @@ def _default_ticket_sink(seat: str, body: str) -> None:
         "--project-id", "null",
         "--nearest-intent-ref", "ticket:T-3747",
         "--serves", _REBASELINE_SERVES,
-        "--appetite", "2",
+        "--appetite", "2", "--appetite-source", "default",  # T-7705: constant, not scored
         "--ask", ask,
         "--context", context,
     ]

@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import hashlib
 import json
-import copy
 import os
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
 
 from tools import codex_telegram_bridge as bridge
+from tools import persona_installer as installer_module
+from tools import persona_installer_apply as installer_apply
 from tools import seat_sleep
-from tools.persona_installer import ACTIVATION_OPERATION_KINDS, Manifest, PersonaInstaller, REPO_ROOT
+from tools.persona_installer import (
+    ACTIVATION_OPERATION_KINDS,
+    EXECUTION_CONTEXT_ALL_IN_ONE,
+    LocalHostBackend,
+    Manifest,
+    PersonaInstaller,
+    REPO_ROOT,
+    SimulatedHostBackend,
+)
 
 
 INSTANCE = REPO_ROOT / "instance.yaml"
@@ -155,6 +167,7 @@ def test_codex_only_unit_uses_bridge_exec_poller_and_declared_target(tmp_path):
     assert unit == staged.desired["content"]
     assert staged.desired["live_target"] == str(declared)
     assert unit.count("ExecStart=") == 1
+    assert unit.count("Environment=PYTHONDONTWRITEBYTECODE=1") == 1
     assert (
         "ExecStart=/usr/bin/python3 %h/pantheon-config/tools/"
         "codex_telegram_bridge.py exec --mode poller"
@@ -266,3 +279,178 @@ def test_codex_only_unit_fire_receiver_fields_match_pre_bridge_main(tmp_path):
     assert desired["predecessor_claude_receiver_topology"] == ""
     assert desired["codex_receiver_unit"] == ""
     assert all(value is not None for value in desired.values())
+
+
+def test_codex_only_public_dry_run_digest_execute_rehearses_without_activation(tmp_path):
+    root = tmp_path / "projection"
+    backend = SimulatedHostBackend()
+    rehearsals = []
+
+    def fresh_rehearsal_backend():
+        rehearsal = SimulatedHostBackend()
+        rehearsals.append(rehearsal)
+        return rehearsal
+
+    kwargs = {
+        "repo_root": REPO_ROOT,
+        "root": root,
+        "backend": backend,
+        "euid": os.geteuid(),
+        "uid_of": lambda _account: os.geteuid(),
+    }
+    with mock.patch.object(
+        installer_apply,
+        "_default_backend",
+        side_effect=AssertionError("default live backend reached"),
+    ), mock.patch.object(
+        LocalHostBackend,
+        "execute",
+        side_effect=AssertionError("local host execution reached"),
+    ):
+        dry_code, dry_report = installer_apply.dry_run(INSTANCE, "codex", **kwargs)
+        assert dry_code == 0, dry_report
+        assert dry_report["ok"] is True
+        assert backend.entries == {}
+        assert backend.events == []
+
+        with mock.patch.object(
+            installer_module,
+            "_clean_home_dry_run_backend",
+            side_effect=fresh_rehearsal_backend,
+        ):
+            execute_code, summary = installer_apply.execute(
+                INSTANCE,
+                "codex",
+                plan_digest=dry_report["plan_digest"],
+                **kwargs,
+            )
+
+    assert execute_code == 0, summary["errors"]
+    assert summary["status"] == "applied"
+    assert summary["plan_digest"] == dry_report["plan_digest"]
+    assert Path(summary["plan_sidecar"]).is_relative_to(root)
+    assert len(rehearsals) == 1
+    rehearsal = rehearsals[0]
+    assert "codex-telegram.source-archive" in rehearsal.events
+
+    manifest = Manifest.load(INSTANCE, strict_flip_keys=False)
+    plan = PersonaInstaller(REPO_ROOT).plan(manifest, "codex", root=root)
+    assert plan.digest == dry_report["plan_digest"]
+    source = next(
+        operation for operation in plan.operations
+        if operation.operation_id == "codex-telegram.source-archive"
+    )
+    staged_unit = next(
+        operation for operation in plan.operations
+        if operation.operation_id == "codex-telegram.unit-stage"
+    )
+    assert backend.entries[staged_unit.target]["fingerprint"] == staged_unit.desired["sha256"]
+    assert backend.entries[source.target]["state"] == "symlink"
+    assert rehearsal.entries[staged_unit.target]["fingerprint"] == staged_unit.desired["sha256"]
+    assert rehearsal.entries[source.target]["state"] == "symlink"
+
+    receipt = backend.receipts[summary["receipt_id"]]
+    assert receipt["phase"] == "complete"
+    assert receipt["plan_digest"] == dry_report["plan_digest"]
+    source_evidence = next(
+        item["evidence"] for item in receipt["evidence"]
+        if item["operation_id"] == "codex-telegram.source-archive"
+    )
+    assert source_evidence == {
+        "revision": source.desired["revision"],
+        "archive_verified": "true",
+        "release_staged": "true",
+        "claude_receiver_topology": "",
+        "predecessor_claude_receiver_topology": "",
+        "tmux_pane": "",
+        "effective_pane": "",
+    }
+    bridge_operations = [
+        operation for operation in plan.operations
+        if operation.operation_id.startswith("codex-telegram.")
+    ]
+    assert all(operation.kind not in ACTIVATION_OPERATION_KINDS for operation in bridge_operations)
+    assert not {
+        "codex-telegram.disabled-first",
+        "codex-telegram.daemon-reload",
+        "codex-telegram.receiver-stop",
+        "codex-telegram.receiver-start",
+    }.intersection(backend.events)
+
+
+def test_source_check_observation_is_exact_for_paired_and_closed_for_codex_only(tmp_path):
+    manifest = Manifest.load(INSTANCE, strict_flip_keys=False)
+    installer = PersonaInstaller(REPO_ROOT)
+
+    def source_operation(persona, root):
+        plan = installer.plan(manifest, persona, root=root)
+        return next(
+            operation for operation in plan.operations
+            if operation.operation_id == "codex-telegram.source-archive"
+        )
+
+    paired = source_operation("recovery", tmp_path / "paired")
+    codex_only = source_operation("codex", tmp_path / "codex-only")
+    _, paired_evidence = SimulatedHostBackend().execute(
+        paired, EXECUTION_CONTEXT_ALL_IN_ONE
+    )
+    _, codex_only_evidence = SimulatedHostBackend().execute(
+        codex_only, EXECUTION_CONTEXT_ALL_IN_ONE
+    )
+    assert paired_evidence.evidence == {
+        "revision": paired.desired["revision"],
+        "archive_verified": "true",
+        "release_staged": "true",
+        "claude_receiver_topology": "runtime-owned",
+        "predecessor_claude_receiver_topology": "runtime-owned",
+        "tmux_pane": "0.0",
+        "effective_pane": "agent-telegram-bot-fallback:0.0",
+    }
+    assert codex_only_evidence.evidence == {
+        "revision": codex_only.desired["revision"],
+        "archive_verified": "true",
+        "release_staged": "true",
+        "claude_receiver_topology": "",
+        "predecessor_claude_receiver_topology": "",
+        "tmux_pane": "",
+        "effective_pane": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "required_key",
+    (
+        "claude_receiver_topology",
+        "predecessor_claude_receiver_topology",
+        "tmux_pane",
+        "effective_pane",
+    ),
+)
+def test_paired_source_check_observation_keys_remain_direct_required(tmp_path, required_key):
+    manifest = Manifest.load(INSTANCE, strict_flip_keys=False)
+    plan = PersonaInstaller(REPO_ROOT).plan(manifest, "recovery", root=tmp_path)
+    source = next(
+        operation for operation in plan.operations
+        if operation.operation_id == "codex-telegram.source-archive"
+    )
+    missing = dataclasses.replace(
+        source,
+        desired={key: value for key, value in source.desired.items() if key != required_key},
+    )
+    with pytest.raises(KeyError, match=required_key):
+        SimulatedHostBackend().execute(missing, EXECUTION_CONTEXT_ALL_IN_ONE)
+
+
+def test_codex_only_source_check_missing_unrelated_required_key_fails_closed(tmp_path):
+    manifest = Manifest.load(INSTANCE, strict_flip_keys=False)
+    plan = PersonaInstaller(REPO_ROOT).plan(manifest, "codex", root=tmp_path)
+    source = next(
+        operation for operation in plan.operations
+        if operation.operation_id == "codex-telegram.source-archive"
+    )
+    missing = dataclasses.replace(
+        source,
+        desired={key: value for key, value in source.desired.items() if key != "revision"},
+    )
+    with pytest.raises(KeyError, match="revision"):
+        SimulatedHostBackend().execute(missing, EXECUTION_CONTEXT_ALL_IN_ONE)

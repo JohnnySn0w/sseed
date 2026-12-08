@@ -28,6 +28,7 @@ A test that exercises the hooks sets its own env / seam inside the test body, as
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import tempfile
@@ -67,6 +68,14 @@ def start() -> str:
             patcher = mock.patch.object(module, "_SESSION_CHRONICLE_RUNNER", _stub_session_chronicle_runner)
             patcher.start()
             patches.append(patcher)
+    # T-6775: load the OOM-holds owners NOW. The lookups below only patch modules already in
+    # sys.modules, and under plain unittest neither is loaded at setUpModule time, so the patch
+    # was silently skipped and tests read the host's real /var/lib/pantheon/oom/holds.json (a
+    # low-memory host holds `recovery`: launch_attempt_oom_held / launch_breach rows and alerts).
+    # seat_state first: harness binds seat_state.DEFAULT_OOM_HOLDS at import, so it must be
+    # imported before that constant is patched or it would keep the temp path after stop().
+    importlib.import_module("tools.seat_state")
+    importlib.import_module("tools.harness")
     oom_holds_path = Path(tmp.name) / "no-oom-holds.json"
     for name in ("tools.harness", "harness"):
         module = sys.modules.get(name)

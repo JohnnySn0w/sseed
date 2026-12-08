@@ -1,0 +1,1 @@
+ok: 11 component(s) pinned (action-broker, credential-broker, germination-engine, harness-manager, health-collector, host-substrate, kino, mailbox, mailbox-wake, pantheon-config, watch)

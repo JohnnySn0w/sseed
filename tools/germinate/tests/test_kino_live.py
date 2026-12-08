@@ -948,7 +948,7 @@ def test_remove_stage_revalidates_the_exact_path_and_refuses_anything_else():
     n = len(runner.calls)
     for bad in (
         "/r/stage", "/r/stage/", f"/r/stage/{A[:12]}-abcd1234/..", f"/r/stage/../{A[:12]}-abcd1234", f"/r/other/{A[:12]}-abcd1234",
-        f"/r/stage/{B[:12]}-abcd1234", "/r/stage/000000000000-XYZ", f"/r/stage/{A[:12]}-abcd1234/sub", "/", "/home/claude", "relative",
+        f"/r/stage/{B[:12]}-abcd1234", "/r/stage/aaaaaaaaaaaa-XYZ", f"/r/stage/{A[:12]}-abcd1234/sub", "/", "/home/claude", "relative",
         f"/r/stage/{A[:12]}-abcd1234 ; rm", f"/r/stage/{A[:12]}-abcd1234\nrm",
     ):
         ok, why = port.remove_stage(KL.Stage(bad, A))

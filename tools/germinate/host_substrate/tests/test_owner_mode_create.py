@@ -173,12 +173,12 @@ def test_sim_and_host_ports_give_the_same_rollback_outcome():
     # tier 1: the RootHelper inverse is a guarded no-op returning None; the leftover's single source
     # is the intent-time leftover_for (recorded in the WAL inverse, stated by the engine)
     port, sim_h = _sim_helper()
-    assert sim_h.rollback(SUBJECT, None) is None
+    assert sim_h.rollback(SUBJECT, None, stated=True) is None
     assert port.get(SUBJECT) == AFTER  # not popped: nothing modelled as a deletion
     host, host_h = _helper()
     host.files[PATH] = _DIR("root", "pantheon-health", "2750")
     mark = len(host.log)
-    assert host_h.rollback(SUBJECT, None) is None
+    assert host_h.rollback(SUBJECT, None, stated=True) is None
     assert not {a[0] for a in host.log[mark:]} & (_MUTATORS | {P.UNLINK, "rm", "rmdir"})
     assert host.files[PATH] == _DIR("root", "pantheon-health", "2750")
     assert host_h.port.get(SUBJECT) == AFTER
@@ -216,7 +216,7 @@ def test_rollback_of_a_create_converges_after_the_path_left_the_manifest(port_ki
         port = FakeBackedPort(host, m2, {})
         h = Hp.RootHelper(port, m2, Hp.BOOTSTRAP)
     mark = len(host.log) if host else 0
-    assert h.rollback(SUBJECT, None) is None
+    assert h.rollback(SUBJECT, None, stated=True) is None
     if host:
         assert not {a[0] for a in host.log[mark:]} & (_MUTATORS | {P.UNLINK, "rm", "rmdir"})
         assert host.files[PATH] == _DIR("root", "pantheon-health", "2750")

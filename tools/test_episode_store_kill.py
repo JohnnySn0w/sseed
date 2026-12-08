@@ -212,6 +212,10 @@ class CrashBoundaries(KillCase):
         def nothing_live(ports):
             ports.liveness = lambda _c: False
 
+        # T-6789: the 1st page reading is only a deferral (kill point not reached, nothing paged); the
+        # 2nd confirms the route and reaches the persist-then-page crash point.
+        self.assertEqual(self.run_child(extra=nothing_live), 0)
+        self.assertEqual(self.episode()["delivery"]["page_streak"], 1)
         # os._exit (not an in-process exception): the flock is released only by the kernel.
         self.assertEqual(self.run_child(kill_at="after_route_page_intent_persist", extra=nothing_live), 137)
         ep = self.episode()

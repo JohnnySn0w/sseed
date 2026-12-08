@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
 from tools.germinate.engine.operation import Operation
@@ -25,15 +25,22 @@ class PlanNode:
     scope: str
     contract_digest: str
     operations: tuple[Operation, ...]
+    #: T-6809: the digests the plan was made under (``standing_bridge.plan_bound``), for the published standing's
+    #: ``bound``. Independent of the operations (a converged plan has none). OMITTED from the JSON when empty, so
+    #: every other component's plan bytes and plan digest are byte-identical.
+    provenance: Mapping[str, str] = field(default_factory=dict)
 
     def to_json_obj(self) -> dict[str, object]:
-        return {
+        obj: dict[str, object] = {
             "component": self.component,
             "contract_digest": self.contract_digest,
             "leg": self.leg,
             "operations": [op.to_json_obj() for op in self.operations],
             "scope": self.scope,
         }
+        if self.provenance:
+            obj["provenance"] = dict(self.provenance)
+        return obj
 
 
 @dataclass(frozen=True)

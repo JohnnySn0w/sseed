@@ -289,7 +289,7 @@ def _mk_target(root: Path, name: str, worktree: str, last_used: float) -> Path:
 
 def test_gc_removes_orphan_and_stale_keeps_live_and_outside(repo, root, tmp_path, capsys):
     now = time.time()
-    live = _mk_target(root, "live-000000000000", str(repo), now)
+    live = _mk_target(root, "live-aaaaaaaaaaaa", str(repo), now)
     orphan = _mk_target(root, "gone-bbbbbbbbbbbb", str(tmp_path / "deleted-wt"), now)
     stale = _mk_target(root, "old-cccccccccccc", str(repo), now - 30 * 86400)
     nometa = root / "nometa-dddddddddddd"
@@ -332,10 +332,10 @@ def test_gc_refuses_root_that_is_shared_target(tmp_path, monkeypatch):
 
 
 def test_list_shows_dirs(repo, root, capsys):
-    _mk_target(root, "live-000000000000", str(repo), time.time())
+    _mk_target(root, "live-aaaaaaaaaaaa", str(repo), time.time())
     assert eeb.main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "live-000000000000" in out
+    assert "live-aaaaaaaaaaaa" in out
     assert str(repo) in out
 
 
@@ -395,7 +395,7 @@ def test_missing_command_is_usage_error(repo, root, cap):
 def test_normal_run_reaps_orphan_keeps_live_and_current(repo, root, cap, capsys, tmp_path):
     now = time.time()
     orphan = _mk_target(root, "gone-bbbbbbbbbbbb", str(tmp_path / "deleted-wt"), now)
-    live = _mk_target(root, "live-000000000000", str(repo), now - 365 * 86400)  # old but live
+    live = _mk_target(root, "live-aaaaaaaaaaaa", str(repo), now - 365 * 86400)  # old but live
     # the CURRENT worktree's dir, with meta that (wrongly) records a missing path:
     cur = eeb.target_dir_for(repo.resolve(), root)
     cur.mkdir(parents=True)
@@ -411,7 +411,7 @@ def test_normal_run_reaps_orphan_keeps_live_and_current(repo, root, cap, capsys,
 
 
 def test_normal_run_prints_nothing_when_no_orphans(repo, root, cap, capsys):
-    _mk_target(root, "live-000000000000", str(repo), time.time())
+    _mk_target(root, "live-aaaaaaaaaaaa", str(repo), time.time())
     assert eeb.main(["--worktree", str(repo), "--", "true"]) == 0
     assert "reclaimed" not in capsys.readouterr().err
 
@@ -479,7 +479,7 @@ def _gc_both_paths(repo: Path) -> None:
 def test_unreadable_worktree_path_is_not_orphan(repo, root, cap, tmp_path, monkeypatch):
     # another seat's LIVE worktree under a 0750 home: stat -> EACCES, NOT "gone"
     peer_wt = "/home/peer-seat/echo-live-wt"
-    peer = _mk_target(root, "peer-000000000000", peer_wt, time.time())
+    peer = _mk_target(root, "peer-aaaaaaaaaaaa", peer_wt, time.time())
     real_stat = os.stat
 
     def fake_stat(path, *a, **k):
@@ -568,7 +568,7 @@ def test_unopenable_cargo_lock_counts_as_held(repo, root, cap, tmp_path, monkeyp
 
 @pytest.mark.parametrize("bad", [None, "", "relative/wt", 7])
 def test_bad_worktree_meta_value_never_reaped(repo, root, cap, bad):
-    d = root / "bad-000000000000"
+    d = root / "bad-aaaaaaaaaaaa"
     d.mkdir(parents=True)
     m = eeb.make_meta("/x", 0)
     m["worktree"] = bad
@@ -580,7 +580,7 @@ def test_bad_worktree_meta_value_never_reaped(repo, root, cap, bad):
 
 @pytest.mark.parametrize("path", ["opportunistic", "explicit"])
 def test_bad_meta_does_not_abort_reap(repo, root, cap, capsys, tmp_path, path):
-    a = root / "a-nullwt-000000000000"
+    a = root / "a-nullwt-aaaaaaaaaaaa"
     a.mkdir(parents=True)
     ma = eeb.make_meta("/x", 0)
     ma["worktree"] = None
@@ -599,7 +599,7 @@ def test_bad_meta_does_not_abort_reap(repo, root, cap, capsys, tmp_path, path):
 
 
 def test_per_dir_exception_does_not_abort_explicit_gc(repo, root, tmp_path, monkeypatch):
-    a = _mk_target(root, "a-000000000000", str(tmp_path / "gone-a"), 0)
+    a = _mk_target(root, "a-aaaaaaaaaaaa", str(tmp_path / "gone-a"), 0)
     c = _mk_target(root, "c-cccccccccccc", str(tmp_path / "gone-c"), 0)
     real = eeb.read_meta
 
@@ -769,8 +769,8 @@ def test_nometa_worktree_unstatable_is_kept(repo, root, cap, wt_parents, monkeyp
 
 @pytest.mark.parametrize("name", [
     "nometa-dddddddddddd",            # not a ticket worktree basename
-    "echo-main-000000000000",         # not a ticket worktree basename
-    "echo-T-4294-000000000000",       # right shape, digest maps to no candidate path
+    "echo-main-aaaaaaaaaaaa",         # not a ticket worktree basename
+    "echo-T-4294-aaaaaaaaaaaa",       # right shape, digest maps to no candidate path
     "echo-T-4294-ABCDEFabcdef",       # digest not lowercase hex
     "echo-T-4294",                    # no digest
 ])
@@ -908,7 +908,7 @@ def test_nometa_live_process_environ_is_kept(repo, root, cap, wt_parents, tmp_pa
 
 
 def test_referenced_path_boundary():
-    p = "/r/echo-T-1-000000000000"
+    p = "/r/echo-T-1-aaaaaaaaaaaa"
     assert eeb._referenced([p], [p])
     assert eeb._referenced([p], [p + "/debug/deps"])
     assert eeb._referenced([p], ["--out-dir=" + p + "/debug"])

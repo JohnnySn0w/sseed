@@ -356,6 +356,8 @@ class RunHandle:
         stamp = now_iso()
         record["updated_at"] = max(stamp, record["updated_at"])
         self._write(record)
+        if state is not None and self.store.on_state is not None:
+            self.store.on_state(self.store, self.tuple)
         return record
 
     def write_plan(self, data: bytes) -> None:
@@ -418,9 +420,11 @@ class RunHandle:
 class RunStore:
     """Run records under one scope root, owned by ``uid`` (mode 0700/0600)."""
 
-    def __init__(self, scope_root: Path, *, uid: int | None = None) -> None:
+    def __init__(self, scope_root: Path, *, uid: int | None = None, on_state: Any = None) -> None:
         self.root = Path(scope_root)
         self.uid = os.getuid() if uid is None else uid
+        #: T-6738: optional ``(store, tuple)`` callback after a run's STATE changes (the standing publisher); None = off.
+        self.on_state = on_state
 
     # What create writes, by name, in this order; a failed create unlinks exactly these (T-5810),
     # in REVERSE order, so a cleanup that stops early never leaves a record without its plan.

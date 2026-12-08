@@ -57,7 +57,7 @@ from tools.persona_installer import (
 
 from .backend import HANDLER_TIER, READ_ONLY_NONE_KINDS
 
-#: The 25 seat kinds the installer plans (the engine's ``_INSTALL_KIND_MAP`` minus the 12 reads).
+#: The 35 seat kinds the installer plans (the engine's ``_INSTALL_KIND_MAP`` minus the 12 reads; T-7650 added 8).
 SEAT_INSTALL_KINDS: frozenset[str] = frozenset({
     "atomic-write",
     "claude-mcp-server-registration",
@@ -72,6 +72,16 @@ SEAT_INSTALL_KINDS: frozenset[str] = frozenset({
     "seat-claude-settings-env",
     "seat-claude-workspace-trust",
     "seat-codex-hook-config",
+    "seat-claude-settings-merge",
+    "seat-claude-hook-install",
+    "seat-claude-onboarding",
+    "seat-git-identity",
+    "seat-manifest-pin-bootstrap",
+    "seat-npm-global-install",
+    "seat-pip-user-install",
+    "seat-profile-line",
+    "seat-user-unit-mask",
+    "seat-venv",
     "seat-periodic-daemon-reload",
     "seat-periodic-timer-enable",
     "seat-periodic-timer-observe",
@@ -161,8 +171,23 @@ class _LocalBackendBridge:
         return self._roots
 
     @property
+    def pinned_entries(self) -> tuple[str, ...]:
+        """T-6810: the manifest-derived exact-entry pin for the fleet-usage top level (never an allowed root)."""
+        pin = _pi._fleet_usage_root_pin(self._manifest, self._root)
+        return (pin,) if pin else ()
+
+    @property
     def context(self) -> ExecutionContext:
-        return ExecutionContext("all-in-one", self.allowed_roots)
+        return ExecutionContext("all-in-one", self.allowed_roots, self.pinned_entries)
+
+    def _retained_root_receipt(self, mutation: MutationRecord) -> bool:
+        """T-6810: a receipt for the fleet-usage root op (engine id, as the engine rewrites dots) at the
+        manifest-derived root is retained by design. Id, kind and target all come from the trusted manifest."""
+        return (
+            mutation.kind == "mkdir"
+            and mutation.operation_id == "fleet-usage_root"
+            and any(mutation.target == pin.split("|", 1)[0] for pin in self.pinned_entries)
+        )
 
     # --- the mapping -------------------------------------------------------------
 
@@ -224,7 +249,9 @@ class _LocalBackendBridge:
         """Snapshot the target before execute (file and mkdir kinds), inside the allowed roots."""
         installer_op = self._rebuild_or_fail(op)
         roots = self.allowed_roots
-        containment = _pi._realpath_containment_refusal(installer_op, roots) or _pi._desired_path_refusal(
+        containment = _pi._realpath_containment_refusal(
+            installer_op, roots, self.pinned_entries
+        ) or _pi._desired_path_refusal(
             installer_op, roots
         )
         if containment:
@@ -242,6 +269,8 @@ class _LocalBackendBridge:
             self.check_mutation(mutation)
         except _Refused as exc:
             return PreflightResult(False, "refused", str(exc))
+        if self._retained_root_receipt(mutation):
+            return PreflightResult(True, "not-applied", _pi.RETAINED_BY_DESIGN)
         return self.local.can_rollback(mutation)
 
     def rollback_mutation(self, mutation: MutationRecord) -> None:
@@ -250,6 +279,8 @@ class _LocalBackendBridge:
             roots = self.allowed_roots
         except _Refused as exc:
             raise OperationFailed(f"refused: {exc}") from None
+        if self._retained_root_receipt(mutation):
+            return  # T-6810: the shared top level is never removed
         self.local.rollback_mutation(mutation, allowed_roots=roots)
 
     def _rebuild_or_fail(self, op: InstallOperation) -> InstallOperation:

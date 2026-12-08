@@ -36,6 +36,7 @@ from tools.germinate.engine.backend import (
     BackendRefused,
     HostBackend,
     ObservationContext,
+    ObservationRefused,
     ObservationSnapshot,
     SimulatedHostBackend,
 )
@@ -58,6 +59,8 @@ from tools.germinate.engine.planner import REQUEST_SCHEMA, InProcessJsonPlannerR
 from tools.germinate.engine.receipts import build_body, mutation_from_json_obj, mutation_to_json_obj
 from tools.germinate.engine.run_state import MAX_PLAN_BYTES, RunHandle, RunStateError, RunStore, RunTuple, encode_plan, new_ulid, now_iso, select_install_standing
 from tools.germinate.engine import bootstrap as bootstrap_mod
+from tools.germinate.engine import standing as standing_mod
+from tools.germinate.engine import standing_bridge
 from tools.germinate.engine import context as ctxmod
 from tools.germinate.engine import privilege as privmod
 from tools.germinate.engine.context import InvocationContext
@@ -234,6 +237,11 @@ class Engine:
         self.runner = runner or InProcessJsonPlannerRunner()
         self.echo = echo
         self.uid = os.getuid()
+        #: T-6738: published standing (dark: engine/standing.py pins). None config = the backend's ``standing_root``.
+        self.standing_config: standing_mod.StandingConfig | None = None
+        self.standing_table = standing_mod.WRITER_TABLE
+        self.standing_publish_errors: list[str] = []
+        self._attestation: dict[str, Any] | None = None
 
     @classmethod
     def from_checkout(
@@ -319,7 +327,10 @@ class Engine:
     ) -> tuple[dict[str, Any], str | None]:
         """Read and merge evidence; only the engine invokes evidence readers."""
 
-        observed = self.backend.observe(component, scope, kinds)
+        try:
+            observed = self.backend.observe(component, scope, kinds)
+        except ObservationRefused as exc:  # T-7712: an unreadable subject refuses; never a traceback, never a guess
+            raise EngineRefusal("observation-refused", f"{component}: {exc}") from None
         read = getattr(self.backend, "observe_evidence", None)
         if read is None:
             stamp = self.clock().replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ") if require_stamp else None
@@ -431,12 +442,17 @@ class Engine:
             raise EngineRefusal("steward-mismatch", f"{rid}: registry steward {row.get('steward')!r} != contract {loaded.steward!r} (D-AA)")
         return loaded
 
+    def _store(self, root: Path) -> RunStore:
+        """The one factory for stores whose runs this engine MUTATES (T-6738: carries the standing publisher)."""
+
+        return RunStore(root, uid=self.uid, on_state=standing_bridge.publisher(self))
+
     def _stores(self) -> list[RunStore]:
-        stores = [RunStore(self.backend.run_state_root("system"), uid=self.uid)]
+        stores = [self._store(self.backend.run_state_root("system"))]
         seat_base = self.backend.root / "seat-state"
         if seat_base.is_dir():
             for path in sorted(seat_base.iterdir()):
-                stores.append(RunStore(path / "run-state", uid=self.uid))
+                stores.append(self._store(path / "run-state"))
         return stores
 
     def _find_run(self, run_id: str) -> tuple[RunStore, RunTuple]:
@@ -459,6 +475,31 @@ class Engine:
                     out.append((tup, handle.read_record()))
         return out
 
+    def _plan_bound(self, component: str, scope: str, leg: str) -> dict[str, str]:
+        """T-6809: the digests this plan is made under (empty unless the component is bound). A failure refuses the
+        plan: it never binds ``{}`` silently."""
+
+        try:
+            return standing_bridge.plan_bound(self, component, scope, leg)
+        except Exception as exc:  # noqa: BLE001 -- fail closed: no plan without the digest it must bind
+            raise EngineRefusal("plan-refused", f"{component}: cannot compute the manifest digest to bind: {exc}") from None
+
+    def _check_plan_bound(self, component: str, scope: str, leg: str, before: dict[str, str], ops: tuple[Operation, ...]) -> dict[str, str]:
+        """The node-level provenance, after the planner returned: unchanged since BEFORE it ran, and equal to every
+        op's own ``manifest_sha256`` (T-6809). Either difference refuses the plan."""
+
+        if not before:
+            return {}
+        after = self._plan_bound(component, scope, leg)
+        if after != before:
+            raise EngineRefusal("plan-refused", f"{component}: manifest changed during planning")
+        want = before.get("manifest_sha256")
+        for op in ops:
+            got = op.provenance.get("manifest_sha256")
+            if got is not None and got != want:
+                raise EngineRefusal("plan-refused", f"{component}: op {op.operation_id} was planned under manifest {got!r}, not {want!r}")
+        return before
+
     def _claim_holder(self, component: str) -> dict[str, Any] | None:
         try:
             return coordinator.read_claim(self.backend.gates_root, self.instance, component)
@@ -473,8 +514,14 @@ class Engine:
         half-done; mirrors ``blocking_installs``), and (a) its plan node's ``contract_digest`` must equal
         ``current_digest``. A record with no readable digest does not satisfy (fail-closed). ``current_digest`` is None
         for a dependency with no pinned contract: only (b) applies then (nothing to compare against).
+
+        T-6738: a dependency whose table writer is ANOTHER uid is read from the published standing tree instead
+        (``standing_bridge.foreign_reader``; dark, pins off = this method is unchanged).
         """
 
+        foreign = standing_bridge.foreign_reader(self, component, scope)
+        if foreign is not None:
+            return standing_bridge.read_forward(self, foreign[0], foreign[1], component, scope, current_digest)
         try:
             standing = select_install_standing(
                 RunStore(self.backend.run_state_root(scope), uid=self.uid),
@@ -521,6 +568,12 @@ class Engine:
             except Exception as exc:  # fail closed on missing, malformed or wrong-authority receipt
                 return "stale", f"verify receipt for run {verified_run.run_id} is unreadable: {exc}"
         return "ok", ""
+
+    def _standing_withdraw(self, node: PlanNode, run_id: str) -> None:
+        try:
+            standing_bridge.withdraw(self, node, run_id)
+        except standing_mod.StandingError as exc:
+            raise EngineRefusal("standing-withdraw-refused", f"{node.component} in {node.scope}: cannot publish in-flight standing: {exc}") from None
 
     def _satisfied_install(self, component: str, scope: str, current_digest: str | None = None) -> bool:
         return self._dependency_standing(component, scope, current_digest)[0] == "ok"
@@ -705,6 +758,9 @@ class Engine:
                         ("absent", "") if dep_scope is None
                         else self._dependency_standing(dep, dep_scope, dep_contract.digest if dep_contract is not None else None)
                     )
+                    if self._attestation is not None:  # T-6738: the published-standing read is traced in the transcript only
+                        transcript.emit("dependency.standing", **self._attestation)
+                        self._attestation = None
                     if kind != "ok":
                         where = f"scope {scope}" if dep_scope in (None, scope) else f"scope {dep_scope} (resolved from {scope})"
                         if kind == "stale":
@@ -759,11 +815,13 @@ class Engine:
                 "source_rev_to": source_revs[1] if source_revs else None,
                 "verify_result": self._repair_verify_result(cid, scope) if leg == "repair" else None,
             }
+            bound_before = self._plan_bound(cid, scope, leg)  # T-6809: BEFORE the planner runs
             try:
                 raw_ops = self.runner.run(contract.planner_path, leg, request)
                 ops = tuple(parse_operation(raw, contract=contract, op_registry=self.backend.op_registry) for raw in raw_ops)
             except (PlanError, OperationError) as exc:
                 raise EngineRefusal("plan-refused", f"{cid}: {exc}") from None
+            node_provenance = self._check_plan_bound(cid, scope, leg, bound_before, ops)
             ids = [op.operation_id for op in ops]
             if len(set(ids)) != len(ids):
                 raise EngineRefusal("plan-refused", f"{cid}: duplicate operation ids")
@@ -783,7 +841,7 @@ class Engine:
                     f"{cid} is held by ROLLBACK_INCOMPLETE run {holder.get('run_id')}; only a remove carrying an "
                     "independent-agent gated op (the D-E decommission gate) may take the claim over (D-Y)",
                 )
-            nodes.append(PlanNode(cid, leg, scope, contract.digest, ops))
+            nodes.append(PlanNode(cid, leg, scope, contract.digest, ops, node_provenance))
         if not self.context.is_operator:
             transcript.emit("context.admitted", **self._context_fields()["invocation_context"])
         subset = self._expected_runtime_subset(registered.values())
@@ -1233,9 +1291,19 @@ class Engine:
             # e.g. float-not-allowed: plan_digest's plain json.dumps accepted it, canonical JSON does not
             raise EngineRefusal("plan-unencodable", f"{node.component}: plan node is not canonical JSON: {exc}") from exc
 
+    def _gate_leaf_ready(self, component: str) -> None:
+        """Make ``component``'s gate leaf usable. A backend on the SHARED gate tree (T-6808, ORG-080 C1) has its
+        leaf laid root-owned at bootstrap: it is verified, never created or chmodded as the run's uid, and a
+        missing or untrusted one is ``PrimitiveUnavailable`` (fail closed). Any other backend bootstraps lazily."""
+
+        if getattr(self.backend, "gates_root_is_shared", False):
+            self.backend.verify_gates_leaf(self.instance, component)
+        else:
+            coordinator.bootstrap_component(self.backend.gates_root, self.instance, component)
+
     def _claim(self, component: str, run_id: str, scope: str, verb: str) -> None:
         try:
-            coordinator.bootstrap_component(self.backend.gates_root, self.instance, component)
+            self._gate_leaf_ready(component)
             coordinator.claim(
                 self.backend.gates_root, self.instance, component, run_id=run_id, scope=scope, uid=self.uid, verb=verb
             )
@@ -1320,7 +1388,7 @@ class Engine:
         """The component's claim flock (coordinator.claim_lock), fail closed (T-5875)."""
 
         try:
-            coordinator.bootstrap_component(self.backend.gates_root, self.instance, component)
+            self._gate_leaf_ready(component)
             with coordinator.claim_lock(self.backend.gates_root, self.instance, component):
                 yield
         except AdmissionPrimitiveUnavailable as exc:
@@ -1568,8 +1636,9 @@ class Engine:
         else:
             self._takeover_claim(node, supersede, run_id)  # T-5875: fence + CAS hand-over from the stuck run
         tup = RunTuple(self.instance, node.component, node.scope, node.leg, run_id)
-        store = RunStore(self.backend.ensure_run_state_root(node.scope), uid=self.uid)
+        store = self._store(self.backend.ensure_run_state_root(node.scope))
         try:
+            self._standing_withdraw(node, run_id)  # T-6738: withdraw BEFORE the run record exists
             handle = store.create(
                 tup,
                 operations=[
@@ -1757,7 +1826,8 @@ class Engine:
                 ) from exc
             # a zero-op run needs only reconcile_run (it closes SATISFIED or releases a SATISFIED run's
             # claim; rollback refuses SATISFIED); a run with ops reconciles to HALTED, then rolls back
-            remedy = "reconcile_run" if not node.operations else "reconcile_run then rollback"
+            remedy = (f"run {reconcile_command(run_id)}" if not node.operations
+                      else f"run {reconcile_command(run_id)}, then {rollback_command(run_id)}")
             raise EngineRefusal(
                 "pre-op-failure",
                 f"run {run_id}: {reason}; settling it also failed ({type(settle_exc).__name__}: {settle_exc}); "
@@ -1955,13 +2025,51 @@ class Engine:
                 self._settle_interrupted_rollback(handle, run_id, prior_escalations, escalations)
                 raise
 
-    _LEFTOVER_KEYS = frozenset({"path", "owner", "group", "mode", "reason"})
+    #: T-6841: the engine's leftover contract is GENERIC (ORG-080 A-4: it does not know a component's keys): a
+    #: non-empty dict of strings with a non-empty ``reason``, bounded. The component validates its exact shapes.
+    LEFTOVER_MAX_KEYS = 16
+    LEFTOVER_MAX_KEY_LEN = 64
+    LEFTOVER_MAX_VALUE_LEN = 512
+    #: ``observed`` is reserved: only the engine adds it (from the inverse's return value).
+    _LEFTOVER_RESERVED = frozenset({"observed"})
+    #: the opaque component ``check.detail`` copied into ``op.rolled_back`` (``rollback_detail``); a longer one is
+    #: truncated with a marker, never refused (a diagnostic string must not wedge a settled rollback).
+    ROLLBACK_DETAIL_MAX = 512
+    _TRUNCATED = "[truncated]"
+
+    #: T-6850: the closed set of rollback-time observations a handler's inverse may return to qualify a stated
+    #: path leftover (the declared path's present type; T-6841 adds ``drifted``: the kept value no longer matches
+    #: what was declared). Anything else is dropped, never emitted.
+    _OBSERVED_VALUES = frozenset({"symlink", "missing", "not-a-dir", "unobservable", "drifted"})
+
+    @classmethod
+    def _with_observation(cls, leftover: dict[str, str], observed: Any) -> dict[str, str]:
+        """T-6850: the inverse's optional return value, kept only when it is in the closed set and the
+        leftover names a ``path`` (a path-less leftover, e.g. a group's, takes none); otherwise the leftover
+        is stated exactly as recorded."""
+
+        if isinstance(observed, str) and observed in cls._OBSERVED_VALUES and "path" in leftover:
+            return {**leftover, "observed": observed}
+        return leftover
+
+    @classmethod
+    def _bounded_detail(cls, detail: Any) -> str | None:
+        """T-6841: the component's opaque ``check.detail`` for the audit record: only a non-empty string,
+        truncated (with a marker) to ``ROLLBACK_DETAIL_MAX``."""
+
+        if not isinstance(detail, str) or not detail:
+            return None
+        if len(detail) <= cls.ROLLBACK_DETAIL_MAX:
+            return detail
+        return detail[: cls.ROLLBACK_DETAIL_MAX - len(cls._TRUNCATED)] + cls._TRUNCATED
 
     @classmethod
     def _leftover_of(cls, mutation) -> dict[str, str] | None:
         """T-6805: the declared leftover a handler's inverse leaves on purpose, or None. The marker is
-        a canonical-JSON string in ``before`` naming exactly path/owner/group/mode/reason (all strings).
-        Anything else is a failed op (fail closed: carried as outstanding), never a silent skip."""
+        a JSON string in ``before`` that parses to a GENERIC leftover (T-6841): a non-empty dict of strings with a
+        non-empty ``reason``, at most ``LEFTOVER_MAX_KEYS`` keys, bounded key and value lengths, and no reserved
+        key. The exact shapes are the component's to validate. Anything else is a failed op (fail closed:
+        carried as outstanding), never a silent skip."""
 
         if "leftover" not in mutation.before:
             return None
@@ -1970,8 +2078,10 @@ class Engine:
             parsed = json.loads(raw) if isinstance(raw, str) else None
         except ValueError:
             parsed = None
-        if not (isinstance(parsed, dict) and set(parsed) == cls._LEFTOVER_KEYS
-                and all(isinstance(v, str) for v in parsed.values())):
+        if not (isinstance(parsed, dict) and 0 < len(parsed) <= cls.LEFTOVER_MAX_KEYS
+                and all(isinstance(k, str) and 0 < len(k) <= cls.LEFTOVER_MAX_KEY_LEN
+                        and isinstance(v, str) and len(v) <= cls.LEFTOVER_MAX_VALUE_LEN for k, v in parsed.items())
+                and parsed.get("reason") and not (cls._LEFTOVER_RESERVED & set(parsed))):
             raise OperationFailed("malformed leftover marker in the recorded inverse")
         return parsed
 
@@ -1992,11 +2102,17 @@ class Engine:
                 if not check.ok:
                     raise OperationFailed(f"cannot roll back ({check.classification}): {check.detail}")
                 leftover = self._leftover_of(mutation)  # validated BEFORE the inverse actuates
-                self.backend.rollback_mutation(mutation)
+                observed = self.backend.rollback_mutation(mutation)  # T-6850: an optional str, else None
+                if leftover is not None:
+                    leftover = self._with_observation(leftover, observed)
                 if leftover is None:
                     t.emit("op.rolled_back", op_id=op.operation_id)
                 else:  # the inverse deliberately left an effect behind: say so (P4)
-                    t.emit("op.rolled_back", op_id=op.operation_id, preimage_restored=False, leftover=leftover)
+                    extra = {}
+                    detail = self._bounded_detail(check.detail)  # T-6841: the component's opaque note (observed values)
+                    if detail is not None:
+                        extra["rollback_detail"] = detail
+                    t.emit("op.rolled_back", op_id=op.operation_id, preimage_restored=False, leftover=leftover, **extra)
                     leftovers.append({"op_id": op.operation_id, **leftover})
             except EscalatingRollbackStop as exc:
                 # the undo changed the host, then stopped, leaving its subject unsupervised
@@ -2181,7 +2297,13 @@ class Engine:
         if every op is receipted. ROLLING_BACK -> ROLLBACK_INCOMPLETE with the
         not-yet-reversed ops outstanding; ``rollback`` then retries (D-Y).
         SATISFIED / ROLLED_BACK still holding the claim -> release it (the close
-        failed after the record write; ORG-080 admission matrix, T-5810).
+        failed after the record write; ORG-080 admission matrix, T-5810). A terminal run whose
+        claim is already released is an idempotent no-op (``reconcile.noop`` event), not tampering.
+
+        Takes ``_reconcile_supersession`` then the component claim flock, as ``rollback`` does (T-6790).
+        Accepted residual risk: there is no liveness primitive, so a mistaken ``executor_dead=True`` against
+        a LIVE run can still misclassify it; the flock only excludes a concurrent rollback fence-write or
+        takeover, it cannot prove the executor is dead. The caller's assertion remains the guard.
         """
 
         self.require_postboot()  # C3 covers library-call surfaces too
@@ -2195,7 +2317,28 @@ class Engine:
                 f"reconcile of run {run_id} is operator-only; refused in the {self.context.kind} invocation context (ORG-080 A-3)",
             )
         store, tup = self._find_run(run_id)
+        self._reconcile_supersession(tup.component)  # T-6790: settle a crashed takeover first, as rollback does
+        # T-6790: the claim check and the classify-and-mutate span are ONE critical section under the claim
+        # flock (as rollback's). The leaf flock is NOT reentrant, and release/the host hook run after it drops:
+        # the record write is the durable step, and both follow-ups are idempotent recovery re-runs.
+        with self._component_lock(tup.component):
+            outcome, after = self._reconcile_locked(store, tup, run_id)
+        if after is not None:
+            after()
+        return outcome
+
+    def _reconcile_locked(self, store, tup: RunTuple, run_id: str):
+        """``reconcile_run``'s locked span: ``(outcome, after)``, ``after`` run once the lock is dropped."""
+
         holder = self._claim_holder(tup.component)
+        if holder is None and store.has_record(tup):
+            with store.open(tup) as handle:
+                done = State(handle.read_record()["state"])
+                if done in (State.SATISFIED, State.ROLLED_BACK):
+                    # T-6790: a terminal run whose claim is already released: a repeat reconcile, not tampering
+                    note = f"already reconciled: run {run_id} is {done.value}, claim already released"
+                    Transcript(new_ulid(), echo=self.echo).bind(handle).emit("reconcile.noop", note=note)
+                    return RunOutcome(tup.component, run_id, done.value), None
         if holder is None or holder.get("run_id") != run_id:
             raise EngineRefusal("tampering-signal", f"run {run_id} is in flight but does not hold {tup.component}'s claim")
         if not store.has_record(tup):
@@ -2225,12 +2368,11 @@ class Engine:
                 handle.update(state=State.ROLLBACK_INCOMPLETE, rollback_incomplete=incomplete)
                 # a crash before the page leaves a stop that was never announced: send it now (idempotent)
                 self._page_escalations_once(handle, Transcript(new_ulid(), echo=self.echo).bind(handle), run_id, escalations)
-                return RunOutcome(tup.component, run_id, State.ROLLBACK_INCOMPLETE.value)
+                return RunOutcome(tup.component, run_id, State.ROLLBACK_INCOMPLETE.value), None
             if state in (State.SATISFIED, State.ROLLED_BACK):
                 # ORG-080 admission matrix: terminal record + gate still naming this run means the
                 # close crashed between the record write and the gate clear; finish it (T-5810).
-                self._release(tup.component, run_id)
-                return RunOutcome(tup.component, run_id, state.value)
+                return RunOutcome(tup.component, run_id, state.value), lambda: self._release(tup.component, run_id)
             if state is State.HALTED and (record.get("halted") or {}).get("escalations"):
                 halted = record["halted"]
                 markers = halted["escalations"]
@@ -2257,10 +2399,11 @@ class Engine:
                 why = privmod.refusal(self.backend, self.context, tup.scope, op, tup.component)
                 if why is not None:
                     raise EngineRefusal("privilege-refused", f"reconcile of run {run_id}: {why}")
-                self._record_halt_on_host(
-                    handle, Transcript(new_ulid(), echo=self.echo).bind(handle), run_id, op, exc,
-                )
-                return RunOutcome(tup.component, run_id, State.HALTED.value)
+                # the HALTED record is already durable; the hook replays idempotently after the lock drops
+                def replay_hook() -> None:
+                    with store.open(tup) as again:
+                        self._record_halt_on_host(again, Transcript(new_ulid(), echo=self.echo).bind(again), run_id, op, exc)
+                return RunOutcome(tup.component, run_id, State.HALTED.value), replay_hook
             if state is not State.ACTIVE:
                 raise EngineRefusal("nothing-to-reconcile", f"run {run_id} is {state.value}")
             wal = handle.wal()
@@ -2282,10 +2425,9 @@ class Engine:
                         state=State.HALTED,
                         halted={"op_id": op["op_id"], "reason": f"executor-crash (wal prefix {prefix})", "at": now_iso()},
                     )
-                    return RunOutcome(tup.component, run_id, State.HALTED.value)
+                    return RunOutcome(tup.component, run_id, State.HALTED.value), None
             handle.update(state=State.SATISFIED)
-            self._release(tup.component, run_id)
-            return RunOutcome(tup.component, run_id, State.SATISFIED.value)
+            return RunOutcome(tup.component, run_id, State.SATISFIED.value), lambda: self._release(tup.component, run_id)
 
     # ------------------------------------------------------------------
     # verify (drift check: bubble 9) and status

@@ -174,7 +174,7 @@ class PeriodicPlanAndDryRunTests(_tpp.PeriodicCase):
         for name in ("quota", "keep-going"):
             observe = self.op(plan, f"periodic.{name}.timer-observe")
             enable = self.op(plan, f"periodic.{name}.timer-enable")
-            self.assertEqual(observe.desired["observe_window_seconds"], "60")
+            self.assertEqual(observe.desired["observe_window_seconds"], "300")
             self.assertEqual(observe.desired["observe_interval_seconds"], "2")
             self.assertEqual(enable.desired["service"], observe.desired["service"])
 
@@ -191,7 +191,7 @@ class PeriodicPlanAndDryRunTests(_tpp.PeriodicCase):
                 result = backend.preflight(operation)
                 self.assertTrue(result.ok)
                 self.assertEqual(result.classification, "transient-tolerant")
-                for needle in ("active+running/elapsed is tolerated", "60s", "2s", "active+waiting",
+                for needle in ("active+running/elapsed is tolerated", "300s", "2s", "active+waiting",
                                observe.desired["service"]):
                     self.assertIn(needle, result.detail)
 
@@ -203,7 +203,7 @@ class PeriodicPlanAndDryRunTests(_tpp.PeriodicCase):
         _, evidence = backend.execute(observe, _pim.EXECUTION_CONTEXT_ALL_IN_ONE)
         self.assertTrue(evidence.ok)
         self.assertEqual(evidence.evidence["transient_tolerant"], "true")
-        self.assertEqual(evidence.evidence["observe_window_seconds"], "60")
+        self.assertEqual(evidence.evidence["observe_window_seconds"], "300")
         self.assertEqual(evidence.evidence["observe_interval_seconds"], "2")
 
 

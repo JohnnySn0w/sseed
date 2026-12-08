@@ -246,8 +246,8 @@ def _sv(ops):
 #: companion pre-state snapshot; the supervisor-side parity is T-6047; re-pinned by T-5804, which made the tmux
 #: kill-session/has-session/capture-pane targets exact (=NAME) in the two scripts, no line shift).
 _PINNED = {
-    CUTOVER: "9d2cee75251e3f15566229101804e3e333a9a9bbe292cb1d37b1f49bd9bd7995",
-    ROLLBACK: "d909a90ea0ba390e3e6ffa8b09b64a061b4c860604139b2389f49ae74c5e9bd2",
+    CUTOVER: "0000000000000000000000000000000000000000000000000000000000000000",
+    ROLLBACK: "0000000000000000000000000000000000000000000000000000000000000000",
     RESOLVER: "19533e2580c046a4ae2dd77d283e3d8d88366808ddad9a044f61eeeaddce9414",
 }
 

@@ -1053,5 +1053,56 @@ class TestMergeMainConfigIndependence(unittest.TestCase):
         self.assertIn(b"\ncommitter Some Committer <c@c> ", b"\n" + head)
 
 
+class TestBuilderRefusesUnstorableAuthor(unittest.TestCase):
+    """T-6921: git commit-tree strips/refuses some identities, so M could not carry A's exact author and V would refuse it.
+    The builder refuses early, naming the field (never the raw bytes), before any commit object is written."""
+
+    def _a_with(self, author):
+        """A hand-made approved head: A's tree and parents, a stored author git itself would never write."""
+
+        return raw_commit(FX.tree_of(FX.a), tuple(PGIT.parents(FX.repo, FX.a)), message=b"edit\n", author=author)
+
+    def _commits(self):
+        """Every commit object in the clone, reachable or not (merge-tree and the temp-index tree write trees and blobs, never a commit)."""
+
+        out = raw_git(["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"]).decode().split("\n")
+        return sorted(ln for ln in out if ln.startswith("commit "))
+
+    def test_odd_author_name_refused_early_naming_the_field(self):
+        for label, author in (("quotes", b"'Foo' <t@t>"), ("leading space", b" Foo <t@t>"), ("trailing space", b"Foo  <t@t>"),
+                              ("colon/comma/semicolon", b",;:Foo;: <t@t>"), ("control char", b"\x07Foo\x07 <t@t>")):
+            with self.subTest(label):
+                a = self._a_with(author)
+                before = self._commits()
+                with self.assertRaises(PM.Refusal) as cm:
+                    PM.create_merge_commit(FX.repo, a, FX.b)
+                self.assertIn("author name", str(cm.exception))
+                self.assertNotIn("\x07", str(cm.exception))
+                self.assertNotIn("Foo", str(cm.exception))
+                self.assertEqual(self._commits(), before)  # refused before commit-tree: no commit object written
+
+    def test_odd_author_email_refused_early_naming_the_field(self):
+        a = self._a_with(b"t <'x@t'>")
+        with self.assertRaises(PM.Refusal) as cm:
+            PM.create_merge_commit(FX.repo, a, FX.b)
+        self.assertIn("author email", str(cm.exception))
+        self.assertNotIn("x@t", str(cm.exception))
+
+    def test_name_empty_after_strip_or_empty_refused(self):
+        for label, author in (("only quotes", b"'' <t@t>"), ("empty", b" <t@t>"), ("only spaces", b"   <t@t>")):
+            with self.subTest(label):
+                a = self._a_with(author)
+                with self.assertRaises(PM.Refusal) as cm:
+                    PM.create_merge_commit(FX.repo, a, FX.b)
+                self.assertIn("author name", str(cm.exception))
+
+    def test_normal_author_still_builds_a_child_v_accepts(self):
+        a = self._a_with(b"Jane Q. Public-O'Neil <jane.q@example.org>")  # inner quote, dots, hyphen: git keeps them
+        m = PM.create_merge_commit(FX.repo, a, FX.b)
+        rc, v = V(a, m, FX.b)
+        self.assertEqual(rc, 0, v)
+        self.assertIn(b"\nauthor Jane Q. Public-O'Neil <jane.q@example.org> ", b"\n" + PGIT.run(FX.repo, "cat-file", "commit", m).stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

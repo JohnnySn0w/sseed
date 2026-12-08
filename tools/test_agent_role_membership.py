@@ -271,6 +271,7 @@ def test_known_role_ids_live_tree():
         "head_engineering_orchestrator", "head_memory_orchestrator", "engineering_orchestrator",
         "head_research_orchestrator", "head_system_orchestrator", "head_auditor",
         "memory_orchestrator", "research_orchestrator", "system_orchestrator", "auditor",
+        "agent_herald",  # T-7517: single-member role id (the function; persona is herald)
     })
 
 

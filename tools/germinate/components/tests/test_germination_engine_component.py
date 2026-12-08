@@ -27,6 +27,7 @@ from tools.germinate.planner_sandbox.admission import coordinator
 from tools.germinate.planner_sandbox.state_machine.states import State
 from tools.germinate.planner_sandbox.postboot import marker as MK
 from tools.germinate.registry.contract_digest import compute_contract_digest
+from tools.germinate.registry.tests.open_ticket import assert_open_ticket
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 COMPONENTS = REPO_ROOT / "tools" / "germinate" / "components"
@@ -165,24 +166,28 @@ def test_real_registry_row_validates_pinned_and_partial_with_install_and_configu
     assert row["contract"]["digest"] == compute_contract_digest(COMPONENTS / "germination-engine.yaml")
     assert row["legacy_coverage"]["install"]["status"] == "partial"
     assert row["legacy_coverage"]["configure"]["status"] == "partial"
+    live_owner = assert_open_ticket(REPO_ROOT, row["legs"]["configure"]["ticket"])
     assert row["legs"]["configure"] == {
-        "status": "partial", "ticket": "T-6376", "gap": row["legs"]["configure"]["gap"],
+        "status": "partial", "ticket": live_owner, "gap": row["legs"]["configure"]["gap"],
     } and "simulated only; live path T-6376" in row["legs"]["configure"]["gap"]
     assert "plan_configure" not in row.get("adoption_gaps", {})
     for leg in ("update", "remove"):  # T4 / T5: simulated only; the live path is T-6376
         for cell in (row["legacy_coverage"][leg], row["legs"][leg]):
-            assert cell["status"] == "partial" and cell["ticket"] == "T-6376", leg
+            assert cell["status"] == "partial" and cell["ticket"] == live_owner, leg
             assert "simulated only; live path T-6376" in cell["gap"], leg
     assert "plan_update" not in row["adoption_gaps"]
     assert "adoption_evidence.gates" not in row["adoption_gaps"]  # T5: both gates (operator + independent-agent decommission) are evidenced
     assert "test_accept_gates_cannot_answer_the_decommission_gate" in row["adoption_evidence"]["gates"]
     assert "plan_remove" not in row["adoption_gaps"] and set(row["adoption_gaps"]) == {"adoption_evidence.emitter"}
     assert "plan_repair" not in row["adoption_gaps"]  # T-6466: the repair leg is shipped
+    health_owners: set[str] = set()
     for health in (row["legs"]["health"], row["legacy_coverage"]["health"]):  # T3: partial, residual T-7191 (live exporter + alert delivery; T-6385 landed the dark emitter)
-        assert health["status"] == "partial" and health["ticket"] == "T-7191"
+        assert health["status"] == "partial"
+        health_owners.add(assert_open_ticket(REPO_ROOT, health["ticket"]))
         assert "CURRENT (Recovery-signed 2026-11-10) invariant list" in health["gap"] and "SIMULATED" in health["gap"] and "dark Health1 emitter" in health["gap"]
     assert "verify_contract" not in row["adoption_gaps"]  # a bound list closes it
-    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == "T-7191"
+    assert len(health_owners) == 1, health_owners  # legs.health == legacy_coverage.health (same owner)
+    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] in health_owners
 
 
 def test_exemption_owner_constant_matches_the_contract_check():
@@ -480,7 +485,7 @@ def test_germinate_postboot_unit_sha_pin_and_shape():
     # (c) the existing entries and legacy requirements are untouched
     assert doc["units"]["pantheon-oom-shield.service"]["sha256"] == "71f66def55fbff43c77b367f54dacf7bf55fde9cb23d9027a0700f641c5c0cd2"
     assert doc["units"]["pantheon-oom-shield.timer"]["sha256"] == "94336407574efc5499d454f2ee47b8205be32c7e8b81cdec992c8f5fe8c414f7"
-    assert len(doc["legacy_requirements"]) == 5  # T-6011: the persistent codex-recovery-public dir became a paths entry
+    assert len(doc["legacy_requirements"]) == 6  # T-7742: + the pinned exe-sync executable; T-6011: the persistent codex-recovery-public dir became a paths entry
     assert F.load_manifest(doc, repo_root=REPO_ROOT).section("units")["germinate-postboot.service"]["enable"] is False
 
 

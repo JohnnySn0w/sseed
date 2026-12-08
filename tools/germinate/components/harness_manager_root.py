@@ -22,6 +22,10 @@ Identity block (T-5829 ruling (2); ``root_half`` approved as option alpha, 2026-
       acl: [<ACL entries on /home/<account>>]    # [] = ACL not managed
       root_half: observe-only | managed
 
+Optional ``gid`` is the seat's explicit private gid (absent => gid == uid; T-7648). A seat the
+engine brings up stays ``root_half: managed``: ``observe-only`` is only for hand-made accounts,
+and no transition from one to the other exists or is coded.
+
 Only ``managed`` seats emit a fragment. A fragment carries the seat's own account
 (uid, ``/home/<account>``, shell, linger), its home as the single installer root,
 and the home's owner/mode (and ACL when declared): ``account.ensure``,
@@ -76,63 +80,73 @@ from typing import Any, Callable, Mapping
 import yaml
 
 from tools.germinate.host_substrate import families as F
+from tools.germinate.host_substrate.manifest_merge import (  # noqa: F401 -- the pure core; re-exported, one implementation (T-6809)
+    FLEET_FRAGMENT_ID, FLEET_MAILBOX_GROUP, FLEET_MAILBOX_HUB, FLEET_MAILBOX_MODE, FLEET_MAILBOX_OWNER, HOME_ROOT,
+    IDENTITY_KEYS, MAPPING_SECTIONS, ROOT_EQUIVALENT_GROUPS, ROOT_HALF, Identity, IdentityRefused, SeatMerge,
+    _FLEET_SYSTEM_SERVICE_ACL, _fleet_mailbox, _identity, _nested, _roles, fleet_fragment, fragment_for, fragment_sha256,
+    check_derived_bounds, load_instance, merge, seat_extras,
+)
+from tools.germinate.host_substrate import manifest_merge as _MM
 
-ROOT_HALF = ("observe-only", "managed")
-IDENTITY_KEYS = frozenset({"uid", "shell", "home_mode", "groups", "acl", "root_half"})
-#: Recovery condition (g): never a member of these on a new seat.
-ROOT_EQUIVALENT_GROUPS = frozenset({"sudo", "wheel", "admin", "root", "adm", "shadow", "disk", "docker", "lxd"})
+
+#: The checkout this module sits in; the default root of the appserver_seats lookup (T-7745).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def codex_seats(instance_doc: Any, repo_root: Path | None = None) -> dict[str, str]:
+    """T-7745: account -> appserver seat name, for the MANAGED codex roles only (``manifest_merge.codex_seats``).
+
+    The lookup is ``tools.appserver_seats.appserver_seat_for_account`` over ``repo_root``, the one persona_installer's
+    ``_fleet_usage_seat`` calls, so the fragment's chronicle dir and the installer's are the same path. The import
+    is lazy: a claude-only fleet never loads it. T-7833: the standing reader calls the same core."""
+
+    root = Path(repo_root or _REPO_ROOT)
+
+    def lookup(account: str) -> str:
+        from tools.appserver_seats import appserver_seat_for_account
+        return appserver_seat_for_account(root, account)
+
+    return _MM.codex_seats(instance_doc, lookup)
+
+
+codex_seats.__wrapped_core__ = _MM.codex_seats  # pinned by test_standing_bridge_codex_seat: one implementation
+
+
+def identities(instance_doc: Any, repo_root: Path | None = None) -> dict[str, Identity]:
+    """``manifest_merge.identities`` with the managed codex seats' appserver names resolved (T-7745)."""
+
+    return _MM.identities(instance_doc, codex_seats(instance_doc, repo_root))
+
+
+identities.__wrapped_core__ = _MM.identities  # pinned by test_t6809: the one core implementation
+
+
+def merge_seat_fragments(base_doc: Mapping[str, Any], instance_doc: Any, repo_root: Path | None = None) -> SeatMerge:
+    """``manifest_merge.merge_seat_fragments`` with the managed codex seats' appserver names resolved (T-7745)."""
+
+    if instance_doc is None:
+        return SeatMerge(base_doc, {})
+    return _MM.merge_seat_fragments(base_doc, instance_doc, codex_seats(instance_doc, repo_root))
+
+
+merge_seat_fragments.__wrapped_core__ = _MM.merge_seat_fragments
+
+
 #: The fleet uid range, restated from tools/codex_recovery.py MIN_FLEET_UID /
 #: MAX_FLEET_UID (pinned equal by test; not imported: that module is a broker).
 MIN_FLEET_UID = 1000
 MAX_FLEET_UID = 60000
 #: The loosest permitted home mode (g): no bit outside rwxr-x---.
 MAX_HOME_MODE = 0o750
-HOME_ROOT = "/home/"
-FLEET_FRAGMENT_ID = "fleet"
-FLEET_MAILBOX_MODE = "2770"
-FLEET_MAILBOX_HUB = "/home/post-office/mailbox"
-FLEET_MAILBOX_OWNER = "post-office"
-FLEET_MAILBOX_GROUP = "pantheon-mailbox"
 
-# T-6560 / Recovery D15: this is deliberately code, not instance data.  Growing the
-# allowlist is a new D15 review.  The complete ACL (base entries and mask included)
-# preserves the T-5652/T-5653/T-5658 closed-ACL contract.
-_FLEET_SYSTEM_SERVICE_ACL = {
-    "/home/claude": {
-        "mode": "0750",
-        "acl": ["user::rwx", "user:kino:--x", "group::r-x", "mask::r-x", "other::---"],
-    }
-}
 
 #: Sections a seat fragment may never populate (ruling (1)(e) and (3)).
 _FORBIDDEN_FRAGMENT_SECTIONS = ("groups", "mailbox_dirs", "units", "dbus_policies", "sudoers_templates",
                                 "legacy_requirements")
 #: Manifest metadata a fragment may not claim (signoff is the base's alone).
 _FORBIDDEN_FRAGMENT_FIELDS = ("status", "co_author", "signoff")
-#: The keyed sections a merge unions (add-only).
-MAPPING_SECTIONS = ("groups", "accounts", "paths", "mailbox_dirs", "units", "dbus_policies", "sudoers_templates")
-_NAMED_ACL_RE = re.compile(r"^(?:default:)?(user|group):([^:]+):[r-][w-][x-]$")
+_NAMED_ACL_RE = re.compile(r"^(?:default:)?(user|group):([^:]+):[r-][w-][x-]\Z")
 EXEMPT_BY_DESIGN = "exempt-by-design"
-
-
-class IdentityRefused(ValueError):
-    """An identity block, a fragment, a merge or an observation is refused."""
-
-
-@dataclass(frozen=True)
-class Identity:
-    role: str
-    account: str
-    uid: int
-    shell: str
-    home_mode: str
-    groups: tuple[str, ...]
-    acl: tuple[str, ...]
-    root_half: str
-
-    @property
-    def home(self) -> str:
-        return HOME_ROOT + self.account
 
 
 @dataclass(frozen=True)
@@ -149,34 +163,9 @@ class Finding:
         return f"{self.role} ({self.account}) {self.code} {self.field}: {self.detail}"
 
 
-@dataclass(frozen=True)
-class SeatMerge:
-    doc: Mapping[str, Any]
-    fragment_sha256: dict[str, str]
-
-
 # ---------------------------------------------------------------------------
 # The identity block
 # ---------------------------------------------------------------------------
-
-
-def load_instance(path: Path) -> Any:
-    """The committed instance.yaml at ``path``; None when the checkout has none."""
-
-    path = Path(path)
-    if not path.exists():
-        return None
-    try:
-        return yaml.load(path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
-    except (OSError, yaml.YAMLError) as exc:
-        raise IdentityRefused(f"instance.yaml unreadable: {exc}") from None
-
-
-def _roles(instance_doc: Any) -> Mapping[str, Any]:
-    roles = instance_doc.get("roles") if isinstance(instance_doc, dict) else None
-    if not isinstance(roles, dict):
-        raise IdentityRefused("instance.yaml has no roles mapping")
-    return roles
 
 
 def seat_accounts(instance_doc: Any) -> frozenset[str]:
@@ -186,93 +175,30 @@ def seat_accounts(instance_doc: Any) -> frozenset[str]:
                      if isinstance(b, dict) and isinstance(b.get("account"), str))
 
 
-def _identity(role: str, binding: Mapping[str, Any]) -> Identity:
-    where = f"roles.{role}.identity"
-    block = binding.get("identity")
-    if not isinstance(block, dict):
-        raise IdentityRefused(f"{where}: must be a mapping")
-    unknown, missing = set(block) - IDENTITY_KEYS, IDENTITY_KEYS - set(block)
-    if unknown:
-        raise IdentityRefused(f"{where}: unknown fields {sorted(map(str, unknown))}")
-    if missing:
-        raise IdentityRefused(f"{where}: missing fields {sorted(missing)} (uid is explicit, never auto-allocated)")
-    account = binding.get("account")
-    try:
-        F._name(f"roles.{role}.account", account)
-    except F.ManifestError as exc:
-        raise IdentityRefused(str(exc)) from None
-    uid = block["uid"]
-    if not isinstance(uid, int) or isinstance(uid, bool):
-        raise IdentityRefused(f"{where}.uid: must be an explicit int")
-    if not isinstance(block["shell"], str) or block["shell"] not in F._SHELLS:
-        raise IdentityRefused(f"{where}.shell: {block['shell']!r} is not allowlisted")
-    try:
-        mode = F._mode(f"{where}.home_mode", block["home_mode"])
-    except F.ManifestError as exc:
-        raise IdentityRefused(str(exc)) from None
-    groups, acl = block["groups"], block["acl"]
-    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups) or len(set(groups)) != len(groups):
-        raise IdentityRefused(f"{where}.groups: must be a list of distinct group names")
-    for g in groups:
-        try:
-            F._name(f"{where}.groups", g)
-        except F.ManifestError as exc:
-            raise IdentityRefused(str(exc)) from None
-    if not isinstance(acl, list) or not all(isinstance(a, str) for a in acl):
-        raise IdentityRefused(f"{where}.acl: must be a list of ACL entry strings")
-    if block["root_half"] not in ROOT_HALF:
-        raise IdentityRefused(f"{where}.root_half: must be one of {list(ROOT_HALF)}")
-    return Identity(str(role), account, uid, block["shell"], mode, tuple(sorted(groups)), tuple(acl), block["root_half"])
-
-
-def identities(instance_doc: Any) -> dict[str, Identity]:
-    """Every role carrying an ``identity`` block, validated. A role without one is skipped."""
-
-    out: dict[str, Identity] = {}
-    for role, binding in _roles(instance_doc).items():
-        if isinstance(binding, dict) and "identity" in binding:
-            out[str(role)] = _identity(str(role), binding)
-    accounts = [i.account for i in out.values()]
-    uids = [i.uid for i in out.values()]
-    if len(set(accounts)) != len(accounts) or len(set(uids)) != len(uids):
-        raise IdentityRefused("identity blocks: duplicate account or uid across roles")
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Fragments
 # ---------------------------------------------------------------------------
 
 
-def fragment_for(ident: Identity) -> dict[str, Any]:
-    """The seat's ``pantheon-host-substrate-manifest/v0`` fragment."""
+def _enabled_instance_units(fragment: Mapping[str, Any]) -> list[str]:
+    """The template-instance units a seat fragment enables (T-7649 derives the exe-sync timer; none for an npm seat)."""
 
-    bad = sorted(set(ident.groups) & ROOT_EQUIVALENT_GROUPS)
-    if bad:  # T-6167 Q3 (c): a hard refusal for every managed seat, new or existing
-        raise IdentityRefused(f"roles.{ident.role}.identity.groups: {bad} is root-equivalent; never a seat membership")
-    path: dict[str, Any] = {"owner": ident.account, "group": ident.account, "mode": ident.home_mode}
-    if ident.acl:
-        path["acl"] = list(ident.acl)
-    account: dict[str, Any] = {"uid": ident.uid, "home": ident.home, "shell": ident.shell, "linger": True}
-    if ident.groups:
-        account["groups"] = sorted(ident.groups)
-    return {
-        "schema": F.MANIFEST_SCHEMA,
-        "note": f"seat fragment for role {ident.role}, resolved by harness_manager_root from instance.yaml (T-5827)",
-        "accounts": {ident.account: account},
-        "installer_roots": [ident.home],
-        "paths": {ident.home: path},
-    }
+    units = fragment.get("units") or {}
+    return sorted(u for u, spec in units.items() if isinstance(spec, dict) and "instance_of" in spec and spec.get("enable"))
 
 
 def fragment_retire_steps(fragment: Mapping[str, Any]) -> list[tuple[str, dict[str, str]]]:
     """T-5873 S1: the root-half RETIRE of one seat fragment: for each account the fragment declares,
     ``linger.disable`` (when the fragment enabled linger) then ``account.retire`` (a lock; the uid and
     home stay). Retire, never delete (ORG-052 gate 34). Memberships, paths and ACLs are left as they are.
+
+    T-7742: the seat's enabled exe-sync instance timer is disabled FIRST (the account still exists); the
+    root-owned /opt copy dir stays.
     """
 
     accounts = fragment.get("accounts") or {}
-    steps = [("linger.disable", {"account": a}) for a in sorted(accounts) if accounts[a].get("linger")]
+    steps = [("unit.system.enable", {"unit": u, "state": "disabled"}) for u in _enabled_instance_units(fragment)]
+    steps += [("linger.disable", {"account": a}) for a in sorted(accounts) if accounts[a].get("linger")]
     return steps + [("account.retire", {"account": a}) for a in sorted(accounts)]
 
 
@@ -283,11 +209,13 @@ def fragment_unretire_steps(fragment: Mapping[str, Any]) -> list[tuple[str, dict
     ``linger.enable`` restores the fragment's DESIRED linger state. This is not a
     historical-preimage claim: if linger was already off before T-5873's retire,
     the forward restore still enables it because managed seat fragments declare it.
+    T-7742: the seat's exe-sync instance timer is re-enabled last, once the account is back.
     """
 
     accounts = fragment.get("accounts") or {}
     steps = [("account.ensure", {"account": a}) for a in sorted(accounts)]
-    return steps + [("linger.enable", {"account": a}) for a in sorted(accounts) if accounts[a].get("linger")]
+    steps += [("linger.enable", {"account": a}) for a in sorted(accounts) if accounts[a].get("linger")]
+    return steps + [("unit.system.enable", {"unit": u, "state": "enabled"}) for u in _enabled_instance_units(fragment)]
 
 
 def role_for_account(instance_doc: Any, account: str) -> str | None:
@@ -298,92 +226,6 @@ def role_for_account(instance_doc: Any, account: str) -> str | None:
         if isinstance(binding, dict) and binding.get("account") == account:
             return str(role)
     return None
-
-
-def fragment_sha256(fragment: Mapping[str, Any]) -> str:
-    return F.sha256_text(F.canonical(fragment))
-
-
-def _fleet_mailbox(instance_doc: Any) -> tuple[str, str, str, tuple[str, ...]] | None:
-    """Return the four authoritative fleet inputs, or ``None`` when the whole
-    mailbox block is absent.  A partial/malformed block refuses rather than
-    silently shrinking the fleet scope.
-    """
-
-    installer = instance_doc.get("persona_installer") if isinstance(instance_doc, dict) else None
-    if installer is None:
-        return None
-    if not isinstance(installer, dict):
-        raise IdentityRefused("instance.yaml persona_installer must be a mapping")
-    mailbox = installer.get("mailbox")
-    if mailbox is None:
-        return None
-    if not isinstance(mailbox, dict):
-        raise IdentityRefused("instance.yaml persona_installer.mailbox must be a mapping")
-    required = ("hub", "group", "hub_owner")
-    missing = [key for key in required if key not in mailbox]
-    if missing:
-        raise IdentityRefused(f"instance.yaml persona_installer.mailbox missing {missing}")
-    try:
-        hub = F._norm_abs("persona_installer.mailbox.hub", mailbox["hub"])
-        group = F._name("persona_installer.mailbox.group", mailbox["group"])
-        owner = F._name("persona_installer.mailbox.hub_owner", mailbox["hub_owner"])
-    except F.ManifestError as exc:
-        raise IdentityRefused(str(exc)) from None
-    for field, got, want in (
-        ("hub", hub, FLEET_MAILBOX_HUB),
-        ("group", group, FLEET_MAILBOX_GROUP),
-        ("hub_owner", owner, FLEET_MAILBOX_OWNER),
-    ):
-        if got != want:
-            raise IdentityRefused(
-                f"instance.yaml persona_installer.mailbox.{field}: {got!r} != pinned fleet value {want!r}"
-            )
-    personas: list[str] = []
-    for role, binding in _roles(instance_doc).items():
-        persona = binding.get("persona") if isinstance(binding, dict) else None
-        try:
-            personas.append(F._name(f"roles.{role}.persona", persona))
-        except F.ManifestError as exc:
-            raise IdentityRefused(str(exc)) from None
-    if len(set(personas)) != len(personas):
-        raise IdentityRefused("instance.yaml roles contain duplicate personas; fleet mailbox ids must be unique")
-    return hub, group, owner, tuple(sorted(personas))
-
-
-def fleet_fragment(instance_doc: Any) -> dict[str, Any] | None:
-    """The pure, resolver-only fleet fragment (T-6560).
-
-    It has no seat or host-observation input: mailbox paths and their ownership
-    derive solely from ``persona_installer.mailbox`` plus ``roles.*.persona``;
-    the sole system-service ACL is the closed in-code allowlist above.
-
-    This resolver is not live-activation authority.  Recovery C2 gates the first
-    live converge on a read-only, zero-diff owner/group/mode and byte-identical
-    full-getfacl capture for the hub and every persona directory; C2a additionally
-    requires the separately approved watchman group normalization evidence.
-    """
-
-    inputs = _fleet_mailbox(instance_doc)
-    if inputs is None:
-        return None
-    hub, group, owner, personas = inputs
-    return {
-        "schema": F.MANIFEST_SCHEMA,
-        "note": "fleet fragment resolved only from instance.yaml plus the closed T-6560 service ACL allowlist",
-        "accounts": {owner: {"observe": True}},
-        "installer_roots": sorted({hub, *_FLEET_SYSTEM_SERVICE_ACL}),
-        "paths": copy.deepcopy(_FLEET_SYSTEM_SERVICE_ACL),
-        "mailbox_dirs": {
-            persona: {
-                "path": f"{hub}/{persona}",
-                "owner": owner,
-                "group": group,
-                "mode": FLEET_MAILBOX_MODE,
-            }
-            for persona in personas
-        },
-    }
 
 
 def check_fleet_scope(fragment: Mapping[str, Any], instance_doc: Any) -> None:
@@ -470,8 +312,10 @@ def check_acl_qualifiers(where: str, account: str, entries: Any, *, seat_account
 
 def check_seat_scope(role: str, account: str, fragment: Mapping[str, Any], *, seat_accounts: frozenset[str],
                      subjects: Mapping[str, Any], declared_groups: frozenset[str] = frozenset(),
-                     base_groups: frozenset[str] = frozenset()) -> None:
+                     base_groups: frozenset[str] = frozenset(), ident: Identity | None = None) -> None:
     """T-5829 ruling (1)(e): seat scope, checked at merge even when every id is new.
+    T-7649: ``ident`` (when given) admits exactly ``seat_extras(ident)`` beyond the home (exe-sync copy dir and
+    instance unit, chronicle seat dir); a fragment is compared with that derivation, never with its own claims.
     T-6167 Q3 memberships: each group must be non-root-equivalent, not a private (seat
     account) group, declared in this seat's own block, and already in the base manifest."""
 
@@ -480,7 +324,10 @@ def check_seat_scope(role: str, account: str, fragment: Mapping[str, Any], *, se
     for name in _FORBIDDEN_FRAGMENT_FIELDS:
         if name in fragment:
             raise IdentityRefused(f"{where}: a seat fragment may not carry {name!r}")
+    extras = seat_extras(ident) if ident is not None else {"installer_roots": [], "paths": {}, "units": {}}
     for section in _FORBIDDEN_FRAGMENT_SECTIONS:
+        if section == "units" and extras["units"] and fragment.get(section) == extras["units"]:
+            continue
         if fragment.get(section):
             raise IdentityRefused(f"{where}: a seat fragment may not populate {section!r} (T-5829 (e))")
     # Reachable: a hostile instance.yaml can list root as a role account; root is refused
@@ -511,13 +358,18 @@ def check_seat_scope(role: str, account: str, fragment: Mapping[str, Any], *, se
         if g not in base_groups:
             raise IdentityRefused(f"{where}: group {g!r} is not in the base manifest's groups; "
                                   "a fragment never creates a group (T-6167 Q3 (b))")
-    if list(fragment.get("installer_roots") or []) != [home]:
-        raise IdentityRefused(f"{where}: installer_roots must be exactly [{home!r}]")
+    want_roots = [home, *extras["installer_roots"]]
+    if list(fragment.get("installer_roots") or []) != want_roots:
+        raise IdentityRefused(f"{where}: installer_roots must be exactly {want_roots!r}")
     for p, pspec in (fragment.get("paths") or {}).items():
         try:
             F._norm_abs(f"{where}.paths", p)
         except F.ManifestError as exc:
             raise IdentityRefused(str(exc)) from None
+        if p in extras["paths"]:  # T-7649: a derived resource; its entry must equal the derivation exactly
+            if pspec != extras["paths"][p]:
+                raise IdentityRefused(f"{where}: path {p!r} differs from its derivation (T-7649)")
+            continue
         if not own_path(account, p):
             raise IdentityRefused(f"{where}: path {p!r} is not the seat's own (T-5829 (e))")
         if not isinstance(pspec, dict) or pspec.get("owner") != account or pspec.get("group") != account:
@@ -531,63 +383,12 @@ def check_seat_scope(role: str, account: str, fragment: Mapping[str, Any], *, se
 # ---------------------------------------------------------------------------
 
 
-def _nested(a: str, b: str) -> bool:
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
-def merge(base_doc: Mapping[str, Any], fragments: Mapping[str, Mapping[str, Any]]) -> Mapping[str, Any]:
-    """T-5829 (a)+(c): union the fragments into the base, add-only and order-independent.
-    With no fragment the base document itself is returned (its digest unchanged)."""
-
-    if not fragments:
-        return base_doc
-    base_groups = set(base_doc.get("groups") or {})
-    for role in sorted(fragments):  # T-6167 Q3 (b): a membership names a base group; a fragment never creates one
-        if fragments[role].get("groups"):
-            raise IdentityRefused(f"merge: fragment {role} populates 'groups' (a fragment never creates a group)")
-        for acct, spec in (fragments[role].get("accounts") or {}).items():
-            absent = sorted(set(spec.get("groups") or []) - base_groups)
-            if absent:
-                raise IdentityRefused(f"merge: fragment {role} account {acct} names group(s) {absent} absent from the "
-                                      "base groups (a fragment never creates a group; T-6167 Q3 (b))")
-    merged = copy.deepcopy(dict(base_doc))
-    for section in MAPPING_SECTIONS:
-        source = {key: "base" for key in (base_doc.get(section) or {})}
-        out = dict(merged.get(section) or {})
-        for role in sorted(fragments):
-            for key, value in (fragments[role].get(section) or {}).items():
-                if key in source:
-                    raise IdentityRefused(f"merge: {section}.{key} from fragment {role} collides with {source[key]} "
-                                          "(fragments only add; T-5829 (a))")
-                source[key] = f"fragment {role}"
-                out[key] = copy.deepcopy(value)
-        if section in merged or out:
-            merged[section] = out
-    roots = [(r, "base") for r in (base_doc.get("installer_roots") or [])]
-    for role in sorted(fragments):
-        roots += [(r, f"fragment {role}") for r in (fragments[role].get("installer_roots") or [])]
-    for i, (a, sa) in enumerate(roots):
-        for b, sb in roots[i + 1:]:
-            if sa != sb and _nested(a, b):
-                raise IdentityRefused(f"merge: installer root {a!r} ({sa}) overlaps {b!r} ({sb}) (T-5829 (a))")
-    merged["installer_roots"] = sorted({r for r, _s in roots})
-    uids: dict[int, str] = {}
-    for name, spec in (merged.get("accounts") or {}).items():
-        uid = spec.get("uid") if isinstance(spec, dict) else None
-        if uid is None and F.is_observe(spec):
-            continue
-        if uid in uids:
-            raise IdentityRefused(f"merge: uid {uid} of {name} collides with {uids[uid]} (T-5829 (a))")
-        uids[uid] = name
-    return merged
-
-
 # ---------------------------------------------------------------------------
 # Drift (ruling 2) and new-seat safety (g)
 # ---------------------------------------------------------------------------
 
 
-def passwd_fully_listed(instance_doc: Any, subjects: Mapping[str, Any]) -> bool:
+def passwd_fully_listed(instance_doc: Any, subjects: Mapping[str, Any], repo_root: Path | None = None) -> bool:
     """R1-1: does the observation PROVE passwd was enumerated? Only then may a managed
     account's absence mean "new seat". The proof: ``passwd:root`` is present AND every
     role account that is not a managed block (every existing seat, plus any role with
@@ -595,7 +396,7 @@ def passwd_fully_listed(instance_doc: Any, subjects: Mapping[str, Any]) -> bool:
 
     if not isinstance(subjects.get("passwd:root"), dict):
         return False
-    managed = {i.account for i in identities(instance_doc).values() if i.root_half == "managed"}
+    managed = {i.account for i in identities(instance_doc, repo_root).values() if i.root_half == "managed"}
     required = seat_accounts(instance_doc) - managed
     return all(isinstance(subjects.get(f"passwd:{a}"), dict) for a in required)
 
@@ -621,14 +422,14 @@ def _identity_findings(ident: Identity, subjects: Mapping[str, Any], *, new_ok: 
     for field, want in (("uid", ident.uid), ("home", ident.home), ("shell", ident.shell)):
         if passwd.get(field) != want:
             out.append(f("drift", field, f"block {want!r} != observed {passwd.get(field)!r}"))
-    if passwd.get("gid") != ident.uid:
+    if passwd.get("gid") != ident.private_gid:
         if ident.root_half == "managed":
             out.append(f("not-family-expressible", "gid",
-                         f"observed gid {passwd.get('gid')!r} != uid {ident.uid}: account.ensure derives gid == uid; "
-                         "never re-gid a live account"))
+                         f"observed gid {passwd.get('gid')!r} != declared gid {ident.private_gid}: account.ensure "
+                         "creates the declared private gid; never re-gid a live account"))
         else:
             out.append(f("drift", "gid",
-                         f"identity family expects primary gid {ident.uid}, observed {passwd.get('gid')!r}; "
+                         f"identity family expects primary gid {ident.private_gid}, observed {passwd.get('gid')!r}; "
                          "observe-only, report-only"))
     om_key = f"owner_mode:{ident.home}"
     want_om = {"owner": ident.account, "group": ident.account, "mode": ident.home_mode}
@@ -679,6 +480,26 @@ def _group_exists_findings(ident: Identity, subjects: Mapping[str, Any]) -> list
             for g in ident.groups if g not in ROOT_EQUIVALENT_GROUPS and f"group:{g}" not in subjects]
 
 
+def _external_group_findings(managed: Mapping[str, Identity], subjects: Mapping[str, Any],
+                             base_groups: Mapping[str, Any]) -> list[Finding]:
+    """T-7648: a seat naming a reference-only (``external``) group needs it observed at the declared gid."""
+
+    out: list[Finding] = []
+    for role in sorted(managed):
+        ident = managed[role]
+        for g in ident.groups:
+            spec = base_groups.get(g)
+            if not isinstance(spec, dict) or "external" not in spec:
+                continue
+            seen = subjects.get(f"group:{g}")
+            got = seen.get("gid") if isinstance(seen, dict) else None
+            if got != spec["gid"]:
+                out.append(Finding(ident.role, ident.account, "drift", "groups",
+                                   f"reference-only group {g!r} (created by {spec['external']}) observed at gid "
+                                   f"{got!r}, declared {spec['gid']}; never created or re-gid'd here"))
+    return out
+
+
 def _new_seat_findings(ident: Identity, subjects: Mapping[str, Any]) -> list[Finding]:
     """Recovery condition (g), for a managed block whose account is not on the host."""
 
@@ -691,9 +512,9 @@ def _new_seat_findings(ident: Identity, subjects: Mapping[str, Any]) -> list[Fin
     for subject, value in sorted(subjects.items()):
         if subject.startswith("passwd:") and isinstance(value, dict) and value.get("uid") == ident.uid:
             out.append(f("uid", f"{ident.uid} is already used by {subject[7:]}"))
-        if subject.startswith("group:") and isinstance(value, dict) and value.get("gid") == ident.uid:
-            out.append(f("uid", f"{ident.uid} is already a gid of {subject[6:]} (the private group would collide)"))
-    if f"group:{ident.account}" in subjects:
+        if subject.startswith("group:") and isinstance(value, dict) and value.get("gid") == ident.private_gid:
+            out.append(f("gid", f"{ident.private_gid} is already a gid of {subject[6:]} (the private group would collide)"))
+    if f"group:{ident.account}" in subjects:  # any gid: a same-named group is never reused (T-7648 C2)
         out.append(f("account", f"group {ident.account!r} already exists (account.ensure creates it)"))
     for g in sorted(set(ident.groups) & ROOT_EQUIVALENT_GROUPS):
         out.append(f("groups", f"{g!r} is a root-equivalent group"))
@@ -702,7 +523,7 @@ def _new_seat_findings(ident: Identity, subjects: Mapping[str, Any]) -> list[Fin
     return out
 
 
-def drift_check(instance_doc: Any, observed_subjects: Mapping[str, Any]) -> list[Finding]:
+def drift_check(instance_doc: Any, observed_subjects: Mapping[str, Any], repo_root: Path | None = None) -> list[Finding]:
     """The fail-closed drift check over EVERY identity block (observe-only included).
 
     Pure: ``observed_subjects`` is the injected substrate observation; passwd and
@@ -712,15 +533,16 @@ def drift_check(instance_doc: Any, observed_subjects: Mapping[str, Any]) -> list
     proves passwd fully listed (R1-1), else ``could-not-ask``. An empty list means clean."""
 
     out: list[Finding] = []
-    idents = identities(instance_doc)
-    listed = passwd_fully_listed(instance_doc, observed_subjects)
+    idents = identities(instance_doc, repo_root)
+    listed = passwd_fully_listed(instance_doc, observed_subjects, repo_root)
     for role in sorted(idents):
         ident = idents[role]
         out += _identity_findings(ident, observed_subjects, new_ok=ident.root_half == "managed" and listed)
     return out
 
 
-def identity_report(instance_doc: Any, observed_subjects: Mapping[str, Any]) -> dict[str, Any] | None:
+def identity_report(instance_doc: Any, observed_subjects: Mapping[str, Any],
+                    repo_root: Path | None = None) -> dict[str, Any] | None:
     """T-5847: the report-only view of ``drift_check`` for VERIFY (informational, never a result).
 
     None when the observation carries no seat ``passwd:`` at all (nothing to report; mason
@@ -728,14 +550,14 @@ def identity_report(instance_doc: Any, observed_subjects: Mapping[str, Any]) -> 
     in ``informational``, and ``could_not_ask`` remains distinct. ``could_not_ask_count`` maps
     EVERY identity-block account to its could-not-ask count, so a seat that goes dark is visible."""
 
-    idents = identities(instance_doc)
+    idents = identities(instance_doc, repo_root)
     if not any(isinstance(observed_subjects.get(f"passwd:{i.account}"), dict) for i in idents.values()):
         return None
     drift: list[dict[str, str]] = []
     informational: list[dict[str, str]] = []
     dark: list[dict[str, str]] = []
     counts = {i.account: 0 for i in idents.values()}
-    for f in drift_check(instance_doc, observed_subjects):
+    for f in drift_check(instance_doc, observed_subjects, repo_root):
         row = {"role": f.role, "account": f.account, "code": f.code, "field": f.field, "detail": f.detail}
         if f.code == "could-not-ask":
             dark.append(row)
@@ -754,7 +576,7 @@ def identity_report(instance_doc: Any, observed_subjects: Mapping[str, Any]) -> 
 
 
 def seat_merge(base_doc: Mapping[str, Any], instance_doc: Any, subjects: Callable[[], Mapping[str, Any]], *,
-               plan_time: bool) -> SeatMerge:
+               plan_time: bool, repo_root: Path | None = None) -> SeatMerge:
     """Base manifest + the managed seats' fragments (T-5829 ruling (1)).
 
     ``subjects`` is called only when a managed seat exists, so the resolver-only
@@ -764,21 +586,25 @@ def seat_merge(base_doc: Mapping[str, Any], instance_doc: Any, subjects: Callabl
 
     if instance_doc is None:
         return SeatMerge(base_doc, {})
-    managed = {r: i for r, i in identities(instance_doc).items() if i.root_half == "managed"}
+    seat_names = codex_seats(instance_doc, repo_root)
+    all_idents = _MM.identities(instance_doc, seat_names)
+    managed = {r: i for r, i in all_idents.items() if i.root_half == "managed"}
     observed: Mapping[str, Any] = {}
     if managed:
         observed = subjects()
         if not isinstance(observed, Mapping):
             raise IdentityRefused("no substrate observation for the managed seats: could not ask")
         if plan_time:
-            listed = passwd_fully_listed(instance_doc, observed)
+            listed = passwd_fully_listed(instance_doc, observed, repo_root)
             findings = [x for r in sorted(managed) for x in _identity_findings(managed[r], observed, new_ok=listed)
                         if x.code != EXEMPT_BY_DESIGN]
             if findings:
                 raise IdentityRefused("identity refused: " + "; ".join(x.text() for x in findings))
+            ext = _external_group_findings(managed, observed, base_doc.get("groups") or {})
+            if ext:
+                raise IdentityRefused("identity refused: " + "; ".join(x.text() for x in ext))
     seats = seat_accounts(instance_doc)
     base_groups = base_doc.get("groups") or {}
-    fragments: dict[str, dict[str, Any]] = {}
     fleet = fleet_fragment(instance_doc)
     if fleet is not None:
         check_fleet_scope(fleet, instance_doc)
@@ -786,19 +612,22 @@ def seat_merge(base_doc: Mapping[str, Any], instance_doc: Any, subjects: Callabl
             F.load_manifest({**fleet, "groups": copy.deepcopy(dict(base_groups))})
         except F.ManifestError as exc:
             raise IdentityRefused(f"fragment {FLEET_FRAGMENT_ID}: {exc}") from None
-        fragments[FLEET_FRAGMENT_ID] = fleet
+    # T-7649: after the observation checks, before any fragment is built or validated (the derivation bounds)
+    check_derived_bounds(base_doc, instance_doc, all_idents, seat_names)
     for role in sorted(managed):
         frag = fragment_for(managed[role])
         try:
             # Validation only: a membership needs its group in the merged groups section, and a
             # fragment cannot add groups, so the check sees the base groups; the emitted fragment does not.
-            F.load_manifest({**frag, "groups": copy.deepcopy(dict(base_groups))})
+            # T-7649: an instance unit names a base template, so the base units are in view too.
+            units = {**copy.deepcopy(dict(base_doc.get("units") or {})), **(frag.get("units") or {})}
+            F.load_manifest({**frag, "groups": copy.deepcopy(dict(base_groups)), "units": units})
         except F.ManifestError as exc:
             raise IdentityRefused(f"fragment {role}: {exc}") from None
         check_seat_scope(role, managed[role].account, frag, seat_accounts=seats, subjects=observed,
-                         declared_groups=frozenset(managed[role].groups), base_groups=frozenset(base_groups))
-        fragments[role] = frag
-    return SeatMerge(merge(base_doc, fragments), {r: fragment_sha256(f) for r, f in fragments.items()})
+                         declared_groups=frozenset(managed[role].groups), base_groups=frozenset(base_groups),
+                         ident=managed[role])
+    return _MM.merge_seat_fragments(base_doc, instance_doc, seat_names)
 
 
 FRAGMENT_PROVENANCE_PREFIX = "fragment_sha256:"

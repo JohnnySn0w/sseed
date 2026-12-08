@@ -602,6 +602,23 @@ more scrollback
   ? for shortcuts
 EOF
 }
+# T-6772: every default handoff prompt carries the rule-preservation clause,
+# placed before the ack sentence so "handoff written" stays last.
+assert_prompt_has_clause() {
+  grep -qF "never turn a prohibition into a permission" "$SBX/sendkeys_args" \
+    || { echo "    expected the handoff prompt to carry the rule-preservation clause"; return 1; }
+  # Order: the clause precedes "handoff written" in the pasted text (the first
+  # paste line carrying the clause is checked; the ack phrase follows it).
+  python3 - "$SBX/sendkeys_args" <<'PYEOF' || { echo "    clause must precede \"handoff written\""; return 1; }
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+c, a = t.index("never turn a prohibition into a permission"), t.index("handoff written", t.index("never turn a prohibition"))
+sys.exit(0 if c < a else 1)
+PYEOF
+  grep -qF "Rewrite the file even if nothing changed" "$SBX/sendkeys_args" \
+    || { echo "    expected the mtime-ack sentence to survive"; return 1; }
+  return 0
+}
 postcheck_happy() {
   # Background bumper might still be running; reap it.
   wait "$(cat "$SBX/bumper_pid")" 2>/dev/null || true
@@ -615,6 +632,7 @@ postcheck_happy() {
   grep -q "restart claude.service" "$SBX/restart_args" \
     || { echo "    expected 'restart claude.service' in restart_args"; return 1; }
 
+  assert_prompt_has_clause || return 1
   return 0
 }
 
@@ -645,6 +663,7 @@ postcheck_no_restart() {
     echo "    pause mode must NOT restart, but restart_args has: $(cat "$SBX/restart_args")"
     return 1
   fi
+  assert_prompt_has_clause || return 1
   return 0
 }
 
@@ -699,6 +718,49 @@ postcheck_ace_carry_off_noop() {
   fi
   if compgen -G "$SBX/pantheon_state/chronicle/sbxseat/*/*.carry-*" >/dev/null; then
     echo "    off seat wrote carry companions"; return 1
+  fi
+  return 0
+}
+
+# --- 1d3 (T-6950): the carry also runs on forced restarts (--skip-ack, ack-timeout fallback). -------
+# Before T-6950 only the ack path ran ace_carry, so self_restart.sh (--skip-ack) and the
+# HARD-RESTART fallback left no carry files. Same sandbox conventions as 1d2: forced on by env,
+# live sends suppressed, companions only under the sandbox Chronicle.
+preflight_ace_carry_skip_ack() {
+  preflight_skip_ack
+  SUT_ENV=(PANTHEON_ACE_CARRY=on PANTHEON_ACE_CARRY_AGENT=sbxseat PANTHEON_DISABLE_LIVE_TELEGRAM=1)
+}
+postcheck_ace_carry_skip_ack() {
+  postcheck_skip_ack || return 1
+  grep -q "\[ace-carry\] ace_carry: sbxseat cycle 1" "$SBX/stdout" \
+    || { echo "    expected an [ace-carry] summary line on the --skip-ack path"; return 1; }
+  compgen -G "$SBX/pantheon_state/chronicle/sbxseat/*/*.carry-state.json" >/dev/null \
+    || { echo "    expected a carry-state.json companion on the --skip-ack path"; return 1; }
+  [[ "$(cat "$HANDOFF")" == "old handoff content" ]] \
+    || { echo "    HANDOFF.md was modified"; return 1; }
+  return 0
+}
+preflight_ace_carry_hard_restart() {
+  preflight_hard_restart_on_ack_timeout
+  SUT_ENV=(PANTHEON_ACE_CARRY=on PANTHEON_ACE_CARRY_AGENT=sbxseat PANTHEON_DISABLE_LIVE_TELEGRAM=1)
+}
+postcheck_ace_carry_hard_restart() {
+  postcheck_hard_restart_on_ack_timeout || return 1
+  grep -q "\[ace-carry\] ace_carry: sbxseat cycle 1" "$SBX/stdout" \
+    || { echo "    expected an [ace-carry] summary line on the ack-timeout fallback path"; return 1; }
+  compgen -G "$SBX/pantheon_state/chronicle/sbxseat/*/*.carry-state.json" >/dev/null \
+    || { echo "    expected a carry-state.json companion on the ack-timeout fallback path"; return 1; }
+  return 0
+}
+# Default off still holds on a forced restart: a seat without the opt-in prints nothing.
+preflight_ace_carry_skip_ack_off() {
+  preflight_skip_ack
+  SUT_ENV=(PANTHEON_ACE_CARRY_AGENT=sbxseat)
+}
+postcheck_ace_carry_skip_ack_off() {
+  postcheck_skip_ack || return 1
+  if grep -q "\[ace-carry\]" "$SBX/stdout"; then
+    echo "    off seat printed [ace-carry] output on --skip-ack"; return 1
   fi
   return 0
 }
@@ -2181,6 +2243,63 @@ postcheck_identity_failed_h1_archived() {
   return 0
 }
 
+# --- T-7454: a deliberate restart that really got its HANDOFF records the codex rotation ack. ---
+# A codex seat is recognised structurally (<HOME>/.local/state/pantheon/codex-appserver/thread.json),
+# not by $HARNESS. HOME points at the sandbox so no live seat state is ever touched.
+_ROT_STATE_REL=".local/state/pantheon/codex-appserver"
+_rot_codex_home() {
+  local harness="${1:-codex}"
+  mkdir -p "$SBX/$_ROT_STATE_REL" "$SBX/.local/state/pantheon/personas/sbxseat/runtime-controller"
+  printf '{"thread_id": "019aaaaa-0000-7000-8000-0000000000aa"}\n' > "$SBX/$_ROT_STATE_REL/thread.json"
+  # T-7452: the seat's live runtime record (specialist keeps thread.json while claude is live).
+  printf '{"schema": "pantheon-runtime-state/v1", "harness": "%s"}\n' "$harness" \
+    > "$SBX/.local/state/pantheon/personas/sbxseat/runtime-controller/runtime.json"
+  SUT_ENV=(HOME="$SBX" PANTHEON_ROTATION_ACK_PERSONA=sbxseat)
+}
+_rot_ack_present() { [[ -e "$SBX/$_ROT_STATE_REL/rotation-ack.json" ]]; }
+preflight_rotation_ack_success() { preflight_happy; _rot_codex_home; }
+postcheck_rotation_ack_success() {
+  postcheck_happy || return 1
+  _rot_ack_present || { echo "    expected rotation-ack.json after a successful ack"; return 1; }
+  grep -q '"thread_id": "019aaaaa-0000-7000-8000-0000000000aa"' "$SBX/$_ROT_STATE_REL/rotation-ack.json" \
+    || { echo "    ack does not name the bound thread"; return 1; }
+  grep -q '"source": "handoff_and_restart"' "$SBX/$_ROT_STATE_REL/rotation-ack.json" \
+    || { echo "    ack source is not handoff_and_restart"; return 1; }
+  grep -q "\[rotation-ack\]" "$SBX/stdout" || { echo "    expected a [rotation-ack] line in stdout"; return 1; }
+  return 0
+}
+# Pause mode: the session is not ending, but the ack is still recorded (rotation only happens at a
+# later pre-launch, and the trailing-flush check declines if the seat keeps working).
+preflight_rotation_ack_pause_mode() { preflight_no_restart; _rot_codex_home; }
+postcheck_rotation_ack_pause_mode() {
+  postcheck_no_restart || return 1
+  _rot_ack_present || { echo "    expected rotation-ack.json in pause mode"; return 1; }
+}
+preflight_rotation_ack_not_on_skip_ack() { preflight_skip_ack; _rot_codex_home; }
+postcheck_rotation_ack_not_on_skip_ack() {
+  postcheck_skip_ack || return 1
+  ! _rot_ack_present || { echo "    --skip-ack must NOT record a rotation ack"; return 1; }
+}
+preflight_rotation_ack_not_on_ack_timeout() { preflight_hard_restart_on_ack_timeout; _rot_codex_home; }
+postcheck_rotation_ack_not_on_ack_timeout() {
+  postcheck_hard_restart_on_ack_timeout || return 1
+  ! _rot_ack_present || { echo "    ack-timeout hard-restart must NOT record a rotation ack"; return 1; }
+}
+# T-7452: thread.json present but the live runtime is claude (specialist's primary): no ack.
+preflight_rotation_ack_not_while_claude_live() { preflight_happy; _rot_codex_home claude; }
+postcheck_rotation_ack_not_while_claude_live() {
+  postcheck_happy || return 1
+  ! _rot_ack_present || { echo "    a live claude runtime must NOT record a codex rotation ack"; return 1; }
+}
+# A non-codex seat (no thread.json) is a silent no-op: no state dir appears, no output.
+preflight_rotation_ack_non_codex_noop() { preflight_happy; SUT_ENV=(HOME="$SBX"); }
+postcheck_rotation_ack_non_codex_noop() {
+  postcheck_happy || return 1
+  [[ ! -e "$SBX/$_ROT_STATE_REL" ]] || { echo "    non-codex home grew a codex state dir"; return 1; }
+  if grep -q "\[rotation-ack\]" "$SBX/stdout" "$SBX/stderr"; then echo "    non-codex seat printed [rotation-ack]"; return 1; fi
+  return 0
+}
+
 run_test happy 0 "${COMMON_ARGS[@]}"
 run_test identity_failed_h1_archived 0 "${COMMON_ARGS[@]}"
 run_test pane_log_companion 0 "${COMMON_ARGS[@]}"
@@ -2189,11 +2308,20 @@ run_test no_restart_skip_ack_rejected 64 "${COMMON_ARGS[@]}" --no-restart --skip
 run_test handoff_default_is_own_home 0 "${COMMON_ARGS[@]}" --no-restart          # T-5300
 run_test ace_carry_opted_in 0 "${COMMON_ARGS[@]}" --no-restart                # T-5349
 run_test ace_carry_off_noop 0 "${COMMON_ARGS[@]}" --no-restart                 # T-5349
+run_test ace_carry_skip_ack 0 "${COMMON_ARGS[@]}" --skip-ack                    # T-6950
+run_test ace_carry_hard_restart 0 "${COMMON_ARGS[@]}" --ack-timeout 2 --hard-restart-on-ack-timeout  # T-6950
+run_test ace_carry_skip_ack_off 0 "${COMMON_ARGS[@]}" --skip-ack                # T-6950
 if [[ "$(id -u)" -ne 0 ]]; then
   run_test handoff_foreign_refused 64 "${COMMON_ARGS[@]}"                        # T-5300
 else
   echo "  SKIP: handoff_foreign_refused (running as root: '/' is not a foreign owner)"
 fi
+run_test rotation_ack_success 0 "${COMMON_ARGS[@]}"                           # T-7454
+run_test rotation_ack_pause_mode 0 "${COMMON_ARGS[@]}" --no-restart            # T-7454
+run_test rotation_ack_not_on_skip_ack 0 "${COMMON_ARGS[@]}" --skip-ack         # T-7454
+run_test rotation_ack_not_on_ack_timeout 0 "${COMMON_ARGS[@]}" --ack-timeout 2 --hard-restart-on-ack-timeout  # T-7454
+run_test rotation_ack_non_codex_noop 0 "${COMMON_ARGS[@]}"                     # T-7454
+run_test rotation_ack_not_while_claude_live 0 "${COMMON_ARGS[@]}"               # T-7452
 run_test lock_held 1 "${COMMON_ARGS[@]}"
 run_test ack_timeout 4 "${COMMON_ARGS[@]}" "${SHORT_ACK[@]}"
 run_test episode_ack 0 "${COMMON_ARGS[@]}" --episode-start 900

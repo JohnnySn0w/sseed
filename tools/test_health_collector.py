@@ -567,6 +567,24 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(self._run(now=1_800_000_999.0), 2)
         self.assertEqual(self.out.read_bytes(), before)
 
+    def test_repin_landing_mid_run_is_one_consistent_result_not_a_failure(self):
+        # T-7903: the first derive reads a torn tree (HEAD moves during it); the retry sees the new tree.
+        from tools import health_subscriptions as hs
+        real, calls = hs.derive, []
+
+        def flaky(personas, *a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise hs.SubscriptionError("host-substrate: written owner contract digest 'x' != canonical y")
+            return real(personas, *a, **kw)
+
+        heads = iter([("A", False), ("B", False), ("B", False), ("B", False)])
+        with mock.patch.object(hs, "derive", flaky), mock.patch.object(hc, "derive", flaky, create=True), \
+                mock.patch.object(hs, "_git_state_reader", return_value=lambda: next(heads)), \
+                mock.patch.object(hs.time, "sleep"):
+            self.assertEqual(self._run(), 0)
+        self.assertTrue(self.out.exists())
+
     def test_missing_out_dir_exits_2(self):
         rc = hc.run(PERSONAS, reader=FakeReader(), out=self.dir / "nope" / "f.json", now=1.0)
         self.assertEqual(rc, 2)

@@ -58,6 +58,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -484,6 +485,67 @@ def _retract_pending(inbox: Path, message_id: str, sender: str) -> bool:
     return True
 
 
+SUPPRESSED_TEST_CONTEXT = "suppressed (test context)"
+
+
+def _in_test_context() -> bool:
+    """unittest/pytest loaded, or pytest running. Production entry points import neither
+    (swept for T-6857), so this is a low-false-positive marker. Reads sys.modules, which a
+    test's `patch.dict(os.environ, clear=True)` cannot erase."""
+    return (
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+
+
+_DEFAULT_LIVE_HUB = "/home/post-office/mailbox"  # = agent_role_map._FALLBACK_MAILBOX["hub"]
+_LIVE_HUB_CACHE: list[str] = []
+
+
+def _live_hub() -> str:
+    """The live hub for the T-6857 guard, read from instance.yaml DIRECTLY and cached.
+
+    NOT via agent_role_map.mailbox_hub()/_manifest_hub(): dozens of tests patch those to a
+    tmp dir, which made the guard treat a legitimate tmp-hub send as live and suppress it.
+    This reads the repo-root manifest next to this file; a test cannot repoint it short of
+    patching this very function. Any read problem falls back to the compiled default, so
+    the real hub stays protected."""
+    if _LIVE_HUB_CACHE:
+        return _LIVE_HUB_CACHE[0]
+    hub = _DEFAULT_LIVE_HUB
+    try:
+        import yaml
+        with open(Path(__file__).resolve().parent.parent / "instance.yaml", encoding="utf-8") as fh:
+            value = yaml.safe_load(fh)["persona_installer"]["mailbox"]["hub"]
+        if isinstance(value, str) and value.startswith("/"):
+            hub = value
+    except Exception:  # noqa: BLE001 -- fall back to the default
+        pass
+    _LIVE_HUB_CACHE.append(hub)
+    return hub
+
+
+def _suppress_live_hub_send(recipient_inbox) -> bool:
+    """T-6857: fail closed at the send leaf. True when a test-context process is about to
+    deliver into the LIVE hub (_live_hub), so a probe or test that left
+    the route unfaked never pages a real seat.
+
+    Deliberately ignores PANTHEON_MAILBOX_HUB and PANTHEON_DISABLE_LIVE_TELEGRAM: the
+    first would make a tmp hub count as live, the second is the override that opened the
+    hole. The comparison is lexical (is_safe_inbox already guarantees an absolute,
+    traversal-free path), because resolve() would lstat the live hub -- a touch.
+    A test that patches mailbox.send never reaches this function."""
+    if not _in_test_context():
+        return False
+    try:
+        hub = os.path.normpath(_live_hub())
+    except Exception:  # noqa: BLE001 -- unreadable: _live_hub already fell back; belt only
+        hub = _DEFAULT_LIVE_HUB
+    inbox = os.path.normpath(str(recipient_inbox))
+    return inbox == hub or inbox.startswith(hub.rstrip("/") + "/")
+
+
 def send(recipient_inbox, payload, sender: str, *, subject: str | None = None,
          severity: str = "normal", dedupe_pending: bool = True,
          provision_if_missing: bool = False,
@@ -552,6 +614,10 @@ def send(recipient_inbox, payload, sender: str, *, subject: str | None = None,
         raise ValueError(
             f"invalid severity {severity!r}: must be one of {sorted(_VALID_SEVERITIES)}"
         )
+    if _suppress_live_hub_send(recipient_inbox):
+        print(f"[mailbox] test context -- send to live hub suppressed: {recipient_inbox!r}",
+              file=sys.stderr)
+        return SUPPRESSED_TEST_CONTEXT
     inbox = Path(recipient_inbox)
     if provision_if_missing:
         provision(inbox)
@@ -1436,6 +1502,13 @@ def consume(inbox, handler=None, *, batch_handler=None,
     the message), so simply releasing the lease around the handler would leave
     the message visible in new/ and a second consumer would deliver it TWICE.
     Do not shorten the lease without the claim step.
+
+    PERMISSION ON THE HUB (T-1016, T-7488). The shared hub is group-owned by
+    pantheon-mailbox. A seat process that started before its account got that
+    group (e.g. a long-lived session or user manager) raises PermissionError on
+    a bare run. Wrap the call as `sg pantheon-mailbox -c '<python command>'`; a
+    user-manager restart removes the need. Codex seats' compact wake notice
+    (T-7069) no longer carries this hint, so it lives here.
 
     "reaped" is {"claims": n, "requeued": [names], "skipped_live": n} from the
     abandoned-claim reaper. It is surfaced rather than kept internal on purpose:

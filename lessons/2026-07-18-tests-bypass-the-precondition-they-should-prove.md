@@ -32,7 +32,7 @@ Three structural fixes (the incident's §Fixes, elevated here to the pattern lev
 2. **ADR persistence/precondition claims verified against the actual provider at authorship.** The single highest-recurrence surface is the j17 bridge allowlist (a hand-maintained list ADRs keep assuming is a wildcard). Structural fix: **make the bridge persist-by-default** — a real wildcard subscribe + an explicit, visible skip-list — so a new tap persists unless someone opts it out on a visible line, not via silent omission. This makes the entire T-1806/1808/1809 class *impossible* rather than documented. (Pending ADR, the operator TG 6066.)
 3. **Ratified-but-unbuilt surfaced, not silent.** A ratified ADR whose carved build ticket sits open (T-1602's shape) should surface in grooming as "ratified, unbuilt" — otherwise the docs/tests advertise a capability that doesn't exist.
 
-The meta-move for any future reviewer/auditor: for a claim of the form "X is already Y," go read the provider of X, not the doc that asserts it (`feedback_read_the_spec_not_the_ADRs`, `feedback_verify_negative_claims_from_logs`).
+The meta-move for any future reviewer/auditor: for a claim of the form "X is already Y," go read the provider of X, not the doc that asserts it (D11: read the spec; and verify a negative claim from the logs, `2026-08-06-subagent-negative-finding-is-a-prompt-not-a-result.md`).
 
 ## Open questions
 

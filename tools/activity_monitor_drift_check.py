@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -88,6 +89,10 @@ BOOTSTRAP_PATH = STATE_DIR / "activity_monitor" / "drift_check_bootstrap.json"
 # is first seen here and graced from THAT ts — not the stale global bootstrap
 # floor, which day-one false-alarmed a newly-added never-fired pair.
 FIRST_SEEN_PATH = STATE_DIR / "activity_monitor" / "drift_check_first_seen.json"
+# T-6734: per-agent authorised-quiet floor. While a persona is confirmed
+# quiesced, every check refreshes this floor; after wake it remains fixed and
+# ages through the ordinary predicate threshold.
+QUIET_FLOOR_PATH = STATE_DIR / "activity_monitor" / "drift_check_quiet_floor.json"
 ALERT_STATE_PATH = STATE_DIR / "activity_monitor" / "drift_alert_state.json"
 
 ORCHESTRATOR_INBOX = os.environ.get("PANTHEON_ORCHESTRATOR_INBOX") or f"{mailbox_hub()}/orchestrator"
@@ -229,6 +234,46 @@ def _save_first_seen(store: dict[str, int]) -> None:
         FIRST_SEEN_PATH.write_text(json.dumps(store), encoding="utf-8")
     except OSError as exc:
         _log(f"could not persist first-seen store (non-fatal): {exc}")
+
+
+def _valid_quiet_floor(value: object, now: int) -> int | None:
+    """Return a usable authorised-quiet floor, else None.
+
+    Invalid, negative, non-finite, and future evidence fails toward alerting.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0 or value > now:
+        return None
+    floor = int(value)
+    return floor
+
+
+def _load_quiet_floors(now: int) -> dict[str, int]:
+    """Load valid per-agent quiet floors. Missing/unusable state -> {}."""
+    try:
+        data = json.loads(QUIET_FLOOR_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, int] = {}
+    for agent, value in data.items():
+        floor = _valid_quiet_floor(value, now)
+        if isinstance(agent, str) and floor is not None:
+            out[agent] = floor
+    return out
+
+
+def _save_quiet_floors(store: dict[str, int]) -> None:
+    """Best-effort persistence; failure never creates a quiet signal."""
+    try:
+        QUIET_FLOOR_PATH.parent.mkdir(parents=True, exist_ok=True)
+        QUIET_FLOOR_PATH.write_text(json.dumps(store), encoding="utf-8")
+    except OSError as exc:
+        _log(f"could not persist authorised-quiet floors (non-fatal): {exc}")
 
 
 def _seed_first_seen(store: dict[str, int], now: float, agents: list[str]) -> bool:
@@ -379,6 +424,7 @@ def compute_drift(
     now: int,
     agents: list[str] | None = None,
     first_seen: dict[str, int] | None = None,
+    quiet_floors: dict[str, object] | None = None,
 ) -> list[dict]:
     """For every (agent, predicate) in `agents` (default: AGENT_CONFIG's
     keys) x KNOWN_PREDICATES with an ARMED threshold, compute the gap since
@@ -391,9 +437,12 @@ def compute_drift(
     observation), else `bootstrap_ts` (legacy single-floor behavior, kept so
     existing callers/tests are unchanged).
 
+    A valid per-agent authorised-quiet floor, when supplied, is a second lower
+    bound on the silence basis. It never replaces `last_fire_ts`, which remains
+    the actual fire timestamp used for reporting.
+
     Returns a list of dicts: {agent, predicate, gap_days, threshold_days,
-    last_fire_ts} — last_fire_ts is None for a pair that has never fired
-    (the gap was computed against the first-observation floor instead).
+    last_fire_ts} — last_fire_ts is None for a pair that has never fired.
     """
     agent_list = sorted(AGENT_CONFIG.keys()) if agents is None else agents
     last_fire = last_fire_by_key(fires)
@@ -410,6 +459,10 @@ def compute_drift(
                 effective_last_ts = first_seen.get(f"{agent}:{predicate}", bootstrap_ts)
             else:
                 effective_last_ts = bootstrap_ts
+            if quiet_floors is not None:
+                quiet_floor = _valid_quiet_floor(quiet_floors.get(agent), now)
+                if quiet_floor is not None:
+                    effective_last_ts = max(effective_last_ts, quiet_floor)
             gap_days = (now - effective_last_ts) / 86400.0
             if gap_days >= threshold_days:
                 drifted.append({
@@ -516,13 +569,32 @@ def check(*, dry_run: bool, now: float | None = None) -> int:
     predicate whose gap has crossed threshold. Returns the count of drifted
     (agent, predicate) pairs (0 = none)."""
     now = time.time() if now is None else now
+    agent_list = sorted(AGENT_CONFIG.keys())
+
+    # T-6734: every configured persona is probed once before threshold
+    # filtering. The same snapshot both refreshes authorised-quiet floors and
+    # drives the existing active-state suppression below.
+    quiesced = {agent: _persona_quiesced(agent) for agent in agent_list}
+    quiet_floors = _load_quiet_floors(int(now))
+    if any(quiesced.values()):
+        for agent, reason in quiesced.items():
+            if reason:
+                quiet_floors[agent] = int(now)
+        _save_quiet_floors(quiet_floors)
+
     bootstrap_ts = _load_bootstrap_ts(now)
     first_seen = _load_first_seen()
-    agent_list = sorted(AGENT_CONFIG.keys())
     if _seed_first_seen(first_seen, now, agent_list):
         _save_first_seen(first_seen)
     fires = read_fires(FIRES_PATH)
-    drifted = compute_drift(fires, bootstrap_ts, int(now), first_seen=first_seen)
+    drifted = compute_drift(
+        fires,
+        bootstrap_ts,
+        int(now),
+        agents=agent_list,
+        first_seen=first_seen,
+        quiet_floors=quiet_floors,
+    )
 
     # T-3570 RC2: drop never-fired pairs that provably cannot CURRENTLY fire —
     # healthy-quiet, not silently stale. Restricted to never-fired pairs: a pair
@@ -542,12 +614,9 @@ def check(*, dry_run: bool, now: float | None = None) -> int:
     # T-5439: drop every pair for a persona that is deliberately quiet (seat
     # maintenance or fully held) -- fired-then-silent included, since a held
     # seat's pane is gone. Logged, never alerted.
-    quiesced: dict[str, str | None] = {}
     kept = []
     for d in drifted:
         agent = d["agent"]
-        if agent not in quiesced:
-            quiesced[agent] = _persona_quiesced(agent)
         if quiesced[agent]:
             _log(f"suppressed (authorised quiet: {agent} {quiesced[agent]}; "
                  f"{d['predicate']} gap={d['gap_days']:.1f}d)")

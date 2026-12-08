@@ -67,6 +67,14 @@ def _recipes_mod():
     return _b3("credential_acquisition_recipes")
 
 
+def _verification_mod():
+    return _b3("credential_verification_mailbox")
+
+
+def _mailbox_mod():
+    return _b3("credential_mailbox")
+
+
 # --------------------------------------------------------------------------- constants
 
 SCHEMA_CREDS = "pantheon-credproxy-credentials/v1"
@@ -131,6 +139,32 @@ GITHUB_CONTROL_PATH = "/v1/github/repos"
 GITHUB_AUDIT_PATH = "/user/repos"
 GITHUB_KIND = "github-create-private-repo"
 FETCH_CONTROL_PATH = "/v1/acquisitions/fetch"     # T-6593: A-2 write-without-return acquisition
+ACQUISITION_AUTH_KIND = "acquisition-http-header"
+VERIFICATION_OPERATION = "readVerification"
+VERIFICATION_CONTROL_PATH = "/v1/verifications/read"
+VERIFICATION_KIND = "verification-mailbox"
+# T-7512: a mailbox credential with per-operation seat sets (readVerification, readInbox, send)
+MAILBOX_KIND = "mailbox"
+# T-7897 N1: every credential kind the loader accepts; the relay contract test reads this list.
+CREDENTIAL_KINDS = ("http-header", ACQUISITION_AUTH_KIND, "ssh-private-key", "telegram-send-message",
+                    GITHUB_KIND, VERIFICATION_KIND, MAILBOX_KIND)
+# T-7897: the one StoreError text that means "this version does not exist". Superseded-key retirement skips a
+# record only on this text and refuses on any other store failure, so both stores raise exactly this.
+STORE_NO_SUCH_VERSION = "no such version"
+MAIL_INBOX_OPERATION = "readInbox"
+MAIL_SEND_OPERATION = "send"
+MAIL_INBOX_CONTROL_PATH = "/v1/mail/inbox"
+MAIL_SEND_CONTROL_PATH = "/v1/mail/send"
+MAIL_SEND_DAILY_CAP_MAX = 20             # a code ceiling: config can lower the per-recipient cap, never raise it
+MAIL_SEND_WINDOW_S = 24 * 3600.0         # rolling window
+MAX_MAIL_SEND_BODY = 256 * 1024          # 32 KiB of text can JSON-escape to ~6x
+SCHEMA_MAIL_SENDS = "pantheon-credproxy-mail-sends/v1"
+# Operations routed by the kernel-derived seat alone; they need one credential per (operation, seat).
+SEAT_ROUTED_OPERATIONS = frozenset({TELEGRAM_OPERATION, GITHUB_OPERATION, VERIFICATION_OPERATION})
+_MAIL_ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9._+-]{0,63}@example\.org")
+_MAIL_FILTER_RE = re.compile(r"(?:[a-z0-9][a-z0-9._+-]{0,63})?@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+_MAIL_HOST_RE = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+_MAIL_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 .'-]{0,62}[A-Za-z0-9.])?")
 # The closed set of `reason` values a fetch refusal may carry. Every one is a fixed word, never response bytes.
 FETCH_REASONS = frozenset({"fetch_status", "content_type", "encoding", "malformed_json", "extract_missing",
                            "extract_type", "value_shape", "value_echo"})
@@ -187,6 +221,10 @@ STATUS = {
     "acquisition_partial": 503, "state_unavailable": 503,
     # ORG-107 A-2, T-6593: write-without-return acquisition from a reviewed recipe.
     "acquisitions_fetch_disabled": 404, "acquisition_fetch_failed": 502,
+    # ORG-107 A-3, T-6594: one bounded artifact from a registered pending acquisition.
+    "verifications_disabled": 404, "verification_not_pending": 404, "verification_failed": 502,
+    # T-7512: brokered mailbox read/send
+    "recipient_denied": 403, "mail_failed": 502,
 }
 _LEASE_CODES = ("lease_expired", "lease_revoked")
 
@@ -361,11 +399,29 @@ class Credential:
     max_ttl_s: int
     always_ask: bool
     tier: str                            # "reserved" | "agent-managed": the one OpenBao prefix it is read from
-    kind: str = "http-header"            # "http-header" | "ssh-private-key" (usable only by templates)
+    kind: str = "http-header"            # generic HTTP, or a specialized operation-only credential kind
     operation: str = ""                  # fixed local specialized operation, never caller-selected
     chat_id: str = ""                    # root-owned Telegram recipient, never caller-selected
     billing: str = "none"                # "none" | "usage" (ORG-107 A-4: usage-billed credentials need a spend_guard)
     spend_guard: Optional[dict] = None   # the validated attestation; None unless billing == "usage"
+    mailbox_host: str = ""               # verification-mailbox only; never caller-selected
+    mailbox_port: int = 0
+    mailbox_username: str = ""
+    mailbox: Optional[dict] = None       # T-7512 mailbox kind only: validated, root-owned config
+
+    def op_seats(self) -> dict:
+        """operation -> seats allowed to run it. A mailbox declares seats per operation; every other
+        specialized kind has one operation open to all its eligible seats."""
+        if self.mailbox is not None:
+            return {op: cfg["seats"] for op, cfg in self.mailbox["operations"].items()}
+        return {self.operation: self.eligible_seats} if self.operation else {}
+
+    def writer_excluded_seats(self) -> frozenset:
+        """T-7512: on a mailbox, a seat that runs any operation is never its credential's writer; the writers are
+        the remaining eligible seats (agent-managed only). An operator can't overwrite the credential it uses."""
+        if self.mailbox is None:
+            return frozenset()
+        return frozenset().union(*(cfg["seats"] for cfg in self.mailbox["operations"].values()))
 
     def guard_audit(self) -> dict:
         """Audit fields for a usage-billed credential (kind + ref only, no secret); {} otherwise."""
@@ -397,9 +453,11 @@ class CredentialSet:
         self._creds = creds
         self._operations = {}       # operation -> {seat: Credential}; one credential per (operation, seat)
         for cred in creds.values():
-            if cred.operation:
-                by_seat = self._operations.setdefault(cred.operation, {})
-                for seat in cred.eligible_seats:
+            for operation, seats in cred.op_seats().items():
+                if operation not in SEAT_ROUTED_OPERATIONS:     # T-7512: caller-addressed, checked by allows()
+                    continue
+                by_seat = self._operations.setdefault(operation, {})
+                for seat in seats:
                     if seat in by_seat:     # T-2870: several credentials may share an operation only if seats are disjoint
                         raise PolicyError("duplicate credential operation for a seat")
                     by_seat[seat] = cred
@@ -417,6 +475,11 @@ class CredentialSet:
     def for_operation(self, operation: str, seat: str) -> Optional[Credential]:
         """The credential a seat uses for a fixed operation, chosen by the kernel-derived seat, never by the caller."""
         return self._operations.get(operation, {}).get(seat)
+
+    @staticmethod
+    def allows(cred: Credential, operation: str, seat: str) -> bool:
+        """T-7512: may `seat` run `operation` on this caller-named credential?"""
+        return seat in cred.op_seats().get(operation, frozenset())
 
 
 class Seats:
@@ -461,25 +524,48 @@ def _validate_destination(ref: str, d: Any) -> Destination:
     return Destination(host, port, frozenset(methods), tuple(prefixes), allow_private, allow_encoded_slash)
 
 
-def _validate_credential(ref: str, e: Any) -> Credential:
+def _validate_credential(ref: str, e: Any, now: float) -> Credential:
     if not isinstance(ref, str) or not _CANON_RE.match(ref):
         raise PolicyError("bad credential reference")
     if not isinstance(e, dict):
         raise PolicyError(f"{ref}: not an object")
     unknown = set(e) - {"inject", "destinations", "eligible_seats", "blast_radius", "max_ttl_s", "always_ask", "kind", "tier", "telegram",
-                       "billing", "spend_guard", "github"}
+                       "billing", "spend_guard", "github", "verification_mailbox", "mailbox"}
     if unknown:
         raise PolicyError(f"{ref}: unknown keys")
     tier = e.get("tier")          # REQUIRED, no default (ORG-107 A-1): missing or unknown fails the load
     if not isinstance(tier, str) or tier not in TIERS:
         raise PolicyError(f"{ref}: tier must be reserved or agent-managed")
     kind = e.get("kind", "http-header")
-    if not isinstance(kind, str) or kind not in ("http-header", "ssh-private-key", "telegram-send-message", GITHUB_KIND):
+    if not isinstance(kind, str) or kind not in CREDENTIAL_KINDS:
         raise PolicyError(f"{ref}: unknown kind")
+    if kind == ACQUISITION_AUTH_KIND and e.get("always_ask") is not True:
+        # T-6592 H4: provider-management authority is ask-cell by declaration, never only by blast radius, so an
+        # approver keyed on the ask cell can never auto-grant it.
+        raise PolicyError(f"{ref}: an {ACQUISITION_AUTH_KIND} credential must set always_ask true")
+    if kind != VERIFICATION_KIND and "verification_mailbox" in e:
+        raise PolicyError(f"{ref}: verification_mailbox config requires {VERIFICATION_KIND}")
+    if kind != MAILBOX_KIND and "mailbox" in e:
+        raise PolicyError(f"{ref}: mailbox config requires {MAILBOX_KIND}")
+    if kind == MAILBOX_KIND:
+        if any(k in e for k in ("inject", "destinations", "telegram", "github")):
+            raise PolicyError(f"{ref}: a mailbox has no inject or destinations")
+        mb = _validate_mailbox(ref, e.get("mailbox"))
+        cred = _validate_common(ref, e, kind, tier=tier, now=now,
+                                operation=VERIFICATION_OPERATION if VERIFICATION_OPERATION in mb["operations"] else "",
+                                mailbox_host=mb["imap_host"], mailbox_port=mb["imap_port"],
+                                mailbox_username=mb["address"], mailbox=mb)
+        # Reserved: no writer seats exist, so eligible_seats is exactly the operation seats. Agent-managed: the
+        # extra eligible seats are A-2(2) acquisition writers only; allows() keeps them off every operation.
+        union = frozenset().union(*(cfg["seats"] for cfg in mb["operations"].values()))
+        if len(e["eligible_seats"]) != len(cred.eligible_seats) or not union <= cred.eligible_seats \
+                or (tier == "reserved" and cred.eligible_seats != union):
+            raise PolicyError(f"{ref}: eligible_seats must cover the operations' seats (exactly, when reserved)")
+        return cred
     if kind == "ssh-private-key":
         if "inject" in e or "destinations" in e:
             raise PolicyError(f"{ref}: an ssh-private-key credential has no inject and no destinations")
-        return _validate_common(ref, e, kind, tier=tier)
+        return _validate_common(ref, e, kind, tier=tier, now=now)
     if kind == "telegram-send-message":
         if "inject" in e or "destinations" in e:
             raise PolicyError(f"{ref}: a telegram-send-message credential has no inject and no destinations")
@@ -492,14 +578,30 @@ def _validate_credential(ref: str, e: Any) -> Credential:
         if (not isinstance(chat_id, str) or not chat_id or len(chat_id) > 128
                 or any(ord(c) < 32 or ord(c) == 127 for c in chat_id)):
             raise PolicyError(f"{ref}: bad telegram chat_id")
-        return _validate_common(ref, e, kind, tier=tier, operation=operation, chat_id=chat_id)
+        return _validate_common(ref, e, kind, tier=tier, operation=operation, chat_id=chat_id, now=now)
     if kind == GITHUB_KIND:
         if "inject" in e or "destinations" in e:
             raise PolicyError(f"{ref}: a {GITHUB_KIND} credential has no inject and no destinations")
         github = e.get("github")
         if not isinstance(github, dict) or set(github) != {"operation"} or github["operation"] != GITHUB_OPERATION:
             raise PolicyError(f"{ref}: github must be exactly operation={GITHUB_OPERATION}")
-        return _validate_common(ref, e, kind, tier=tier, operation=GITHUB_OPERATION)
+        return _validate_common(ref, e, kind, tier=tier, operation=GITHUB_OPERATION, now=now)
+    if kind == VERIFICATION_KIND:
+        if tier != "reserved" or any(k in e for k in ("inject", "destinations", "telegram", "github")):
+            raise PolicyError(f"{ref}: a verification mailbox is reserved and has no inject or destinations")
+        cfg = e.get("verification_mailbox")
+        if not isinstance(cfg, dict) or set(cfg) != {"operation", "host", "port", "username"}:
+            raise PolicyError(f"{ref}: verification_mailbox must be exactly operation+host+port+username")
+        operation, host, port, username = cfg["operation"], cfg["host"], cfg["port"], cfg["username"]
+        if operation != VERIFICATION_OPERATION:
+            raise PolicyError(f"{ref}: unsupported verification mailbox operation")
+        if (not isinstance(host, str) or host != host.lower()
+                or not re.fullmatch(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+                or port != 993 or not isinstance(username, str) or username != username.lower()
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._+-]{0,63}@example\.org", username)):
+            raise PolicyError(f"{ref}: bad verification mailbox endpoint")
+        return _validate_common(ref, e, kind, tier=tier, operation=operation, now=now,
+                                mailbox_host=host, mailbox_port=port, mailbox_username=username)
     if "telegram" in e:
         raise PolicyError(f"{ref}: telegram config requires telegram-send-message kind")
     if "github" in e:
@@ -518,11 +620,77 @@ def _validate_credential(ref: str, e: Any) -> Credential:
     if not isinstance(dests, list) or not dests:
         raise PolicyError(f"{ref}: bad destinations")
     destinations = tuple(_validate_destination(ref, d) for d in dests)
-    return _validate_common(ref, e, kind, header, fmt, destinations, tier=tier)
+    return _validate_common(ref, e, kind, header, fmt, destinations, tier=tier, now=now)
+
+
+def _mail_filter(ref: str, value, name: str):
+    """"any" or a tuple of lowercase exact addresses / "@domain" entries (1..32); no default exists."""
+    if value == "any":
+        return "any"
+    if (not isinstance(value, list) or not 1 <= len(value) <= 32
+            or not all(isinstance(v, str) and len(v) <= 254 and _MAIL_FILTER_RE.fullmatch(v) for v in value)
+            or len(set(value)) != len(value)):          # set() only after every item is known to be a str
+        raise PolicyError(f"{ref}: mailbox {name} must be \"any\" or a list of lowercase addresses/@domains")
+    return tuple(value)
+
+
+def _mail_endpoint(ref: str, value, port: int, name: str) -> tuple[str, int]:
+    if (not isinstance(value, dict) or set(value) != {"host", "port"} or not isinstance(value["host"], str)
+            or not _MAIL_HOST_RE.fullmatch(value["host"]) or not _is_int(value["port"]) or value["port"] != port):
+        raise PolicyError(f"{ref}: bad mailbox {name} endpoint")
+    return value["host"], port
+
+
+_MAIL_OP_KEYS = {
+    VERIFICATION_OPERATION: {"seats"},
+    MAIL_INBOX_OPERATION: {"seats", "senders"},
+    MAIL_SEND_OPERATION: {"seats", "recipients", "daily_cap"},
+}
+
+
+def _validate_mailbox(ref: str, cfg) -> dict:
+    """T-7512: one mailbox, fixed endpoints and address, and an explicit seat set per operation."""
+    if not isinstance(cfg, dict) or "operations" not in cfg:
+        raise PolicyError(f"{ref}: mailbox config missing")
+    ops = cfg["operations"]
+    if not isinstance(ops, dict) or not ops or set(ops) - set(_MAIL_OP_KEYS):
+        raise PolicyError(f"{ref}: mailbox operations must be a non-empty subset of {sorted(_MAIL_OP_KEYS)}")
+    wanted = {"address", "display_name", "imap", "operations"} | ({"smtp"} if MAIL_SEND_OPERATION in ops else set())
+    if set(cfg) != wanted:
+        raise PolicyError(f"{ref}: mailbox must be exactly {sorted(wanted)}")
+    address, name = cfg["address"], cfg["display_name"]
+    if not isinstance(address, str) or not _MAIL_ADDRESS_RE.fullmatch(address):
+        raise PolicyError(f"{ref}: bad mailbox address")
+    if not isinstance(name, str) or not _MAIL_NAME_RE.fullmatch(name):
+        raise PolicyError(f"{ref}: bad mailbox display_name")
+    imap_host, imap_port = _mail_endpoint(ref, cfg["imap"], 993, "imap")
+    smtp_host, smtp_port = _mail_endpoint(ref, cfg["smtp"], 465, "smtp") if "smtp" in cfg else ("", 0)
+    out_ops = {}
+    for op, ocfg in ops.items():
+        if not isinstance(ocfg, dict) or set(ocfg) != _MAIL_OP_KEYS[op]:
+            raise PolicyError(f"{ref}: mailbox operation {op} must be exactly {sorted(_MAIL_OP_KEYS[op])}")
+        seats = ocfg["seats"]
+        if (not isinstance(seats, list) or not seats
+                or not all(isinstance(x, str) and _SEAT_RE.match(x) for x in seats)
+                or len(set(seats)) != len(seats)):      # set() only after every item is known to be a str
+            raise PolicyError(f"{ref}: bad seats for mailbox operation {op}")
+        out = {"seats": frozenset(seats)}
+        if op == MAIL_INBOX_OPERATION:
+            out["senders"] = _mail_filter(ref, ocfg["senders"], "senders")
+        if op == MAIL_SEND_OPERATION:
+            out["recipients"] = _mail_filter(ref, ocfg["recipients"], "recipients")
+            cap = ocfg["daily_cap"]
+            if not _is_int(cap) or not 1 <= cap <= MAIL_SEND_DAILY_CAP_MAX:
+                raise PolicyError(f"{ref}: mailbox daily_cap must be 1..{MAIL_SEND_DAILY_CAP_MAX}")
+            out["daily_cap"] = cap
+        out_ops[op] = out
+    return {"address": address, "display_name": name, "imap_host": imap_host, "imap_port": imap_port,
+            "smtp_host": smtp_host, "smtp_port": smtp_port, "operations": out_ops}
 
 
 def _validate_common(ref: str, e: dict, kind: str, header: str = "", fmt: str = "", destinations: tuple = (),
-                     *, tier: str, operation: str = "", chat_id: str = ""):
+                     *, tier: str, now: float, operation: str = "", chat_id: str = "", mailbox_host: str = "",
+                     mailbox_port: int = 0, mailbox_username: str = "", mailbox: Optional[dict] = None):
     seats = e.get("eligible_seats")
     if not isinstance(seats, list) or not all(isinstance(s, str) and _SEAT_RE.match(s) for s in seats):
         raise PolicyError(f"{ref}: bad eligible_seats")
@@ -535,9 +703,9 @@ def _validate_common(ref: str, e: dict, kind: str, header: str = "", fmt: str = 
     always = e.get("always_ask", False)
     if not isinstance(always, bool):
         raise PolicyError(f"{ref}: always_ask not bool")
-    billing, guard = _validate_spend_guard(ref, e, br)
+    billing, guard = _validate_spend_guard(ref, e, br, now)
     return Credential(ref, header, fmt, destinations, frozenset(seats), dict(br), mx, always, tier, kind,
-                      operation, chat_id, billing, guard)
+                      operation, chat_id, billing, guard, mailbox_host, mailbox_port, mailbox_username, mailbox)
 
 
 _GUARD_KEYS = {
@@ -556,7 +724,7 @@ def _guard_text_ok(v) -> bool:
             and not any(ord(c) < 32 or ord(c) == 127 for c in v))
 
 
-def _validate_spend_guard(ref: str, e: dict, br: dict):
+def _validate_spend_guard(ref: str, e: dict, br: dict, now: float):
     """ORG-107 A-4: a usage-billed credential goes live only with a well-formed spend_guard attestation.
     `billing: usage` is the authoritative signal and needs a money blast radius. The reverse is not gated."""
     billing = e.get("billing", "none")
@@ -582,12 +750,12 @@ def _validate_spend_guard(ref: str, e: dict, br: dict):
         when = _parse_iso(ts) if ok else 0.0
     except ValueError:
         ok = False
-    if not ok or when > time.time() + _GUARD_SKEW_S:
+    if not ok or when > now + _GUARD_SKEW_S:
         raise PolicyError(f"{ref}: spend_guard timestamp invalid")
     return billing, dict(guard)
 
 
-def load_credentials(path) -> CredentialSet:
+def load_credentials(path, *, clock=None) -> CredentialSet:
     """Fail-closed loader: any violation raises PolicyError; there is no partial load."""
     raw = _read_file(path)
     try:
@@ -599,7 +767,8 @@ def load_credentials(path) -> CredentialSet:
     creds = doc.get("credentials")
     if not isinstance(creds, dict) or set(doc) - {"schema", "credentials"}:
         raise PolicyError("credentials file: bad shape")
-    return CredentialSet({ref: _validate_credential(ref, e) for ref, e in creds.items()})
+    now = time.time() if clock is None else clock.time()
+    return CredentialSet({ref: _validate_credential(ref, e, now) for ref, e in creds.items()})
 
 
 def load_seats(path) -> Seats:
@@ -669,7 +838,7 @@ class MemoryStore:
         with self._lock:
             versions = self._versions.get((tier, c), [])
             if version > len(versions):
-                raise StoreError("no such version")
+                raise StoreError(STORE_NO_SUCH_VERSION)
             item = versions[version - 1]
             return {"version": item["version"], "value": item["value"], "marker": dict(item["marker"])}
 
@@ -868,7 +1037,7 @@ class BaoStore:
         meta = outer.get("metadata") if isinstance(outer, dict) else None
         actual = meta.get("version") if isinstance(meta, dict) else None
         if status == 404:
-            raise StoreError("no such version")
+            raise StoreError(STORE_NO_SUCH_VERSION)
         if status != 200 or actual != version or not isinstance(data, dict) or not isinstance(data.get("value"), str):
             raise StoreError("store refused the versioned read")
         marker = data.get("_pantheon_acquisition")
@@ -883,13 +1052,24 @@ class Auditor:
     FIELDS = ("seat", "uid", "pid", "cred", "grant_id", "request_id", "method", "host", "path", "query_keys",
               "status", "bytes_out", "bytes_in", "redactions", "decision", "matrix", "reason", "error")
     # B3 run fields: present in a record only when the caller supplies them (B2 record shape is unchanged).
-    EXTRA_FIELDS = ("template", "kind", "remote", "run_id", "params", "git_exit", "duration_ms", "pushed",
+    EXTRA_FIELDS = ("template", "kind", "tier", "remote", "run_id", "params", "git_exit", "duration_ms", "pushed",
                     "pushed_confirmed", "side", "plane", "voided_request_ids", "acquisition_receipt_id",
                     "operation", "expected_version", "result_version", "prior_version", "source_version",
                     "idempotency_key", "acquisition_state", "spend_guard_kind", "spend_guard_ref", "verified_at",
                     "created_repo",
                     # T-6593: present only on the fetched (write-without-return) path
-                    "acquisition_source", "recipe", "upstream_status", "exposed_at_acquisition", "params_digest")
+                    "acquisition_source", "recipe", "upstream_status", "exposed_at_acquisition", "params_digest",
+                    "provider_disposition",
+                    # T-6594: metadata only; the artifact and mail content are deliberately absent
+                    "acquisition", "service", "address", "artifact_kind", "session",
+                    # T-7512: mail metadata only; a body, a raw subject or message text is never an audit field
+                    "recipients", "subject_sha256", "message_id", "send_outcome", "sends_in_window",
+                    "message_count", "omitted_count", "uids",
+                    # T-7841: the pid that created the acquisition record, on replay/resume/recovery rows only
+                    "original_pid",
+                    # T-7897: the acquisition record's own seat on provider revoke rows and on retirement refusals,
+                    # where a caller's replace acts on (or is held up by) a record another seat may have created
+                    "record_seat")
 
     def __init__(self, path, clock):
         self._path, self._clock = str(path), clock
@@ -1041,6 +1221,18 @@ class Grant:
         return r
 
 
+_FETCH_AUTHORITY_SEAL = object()
+
+
+class _FetchAuthorityCommit:
+    """Unserializable, same-stack authority created only after a complete acquisition send."""
+
+    __slots__ = ("_seal", "grant", "auth_ref")
+
+    def __init__(self, seal, grant: Grant, auth_ref: str):
+        self._seal, self.grant, self.auth_ref = seal, grant, auth_ref
+
+
 @dataclass(eq=False)
 class PendingRequest:
     request_id: str
@@ -1106,6 +1298,10 @@ class AcquisitionRecord:
     source: str = "interactive"
     recipe: Optional[str] = None
     params_digest: Optional[str] = None      # SHA-256 of the caller's (non-secret) params; never of a value
+    provider_key_id: Optional[str] = None    # validated non-secret provider lifecycle identifier
+    prior_provider_key_id: Optional[str] = None
+    provider_revoke_state: Optional[str] = None  # pending_old | old_revoked | new_revoked | cleanup_failed
+    #   | late_store_old_revoked (T-7740: late-landed record whose old key a later replace retired)
 
     LEGACY_FIELDS = ("acquisition_receipt_id", "idempotency_key", "operation", "cred", "seat", "uid", "pid",
                      "expected_version", "expected_result_version", "prior_version", "source_version",
@@ -1116,6 +1312,10 @@ class AcquisitionRecord:
         out = {name: getattr(self, name) for name in self.LEGACY_FIELDS}
         if self.source != "interactive":     # an interactive record stays loadable by a T-6591 proxy (rollback)
             out.update(source=self.source, recipe=self.recipe, params_digest=self.params_digest)
+            if self.provider_key_id is not None:
+                out.update(provider_key_id=self.provider_key_id,
+                           prior_provider_key_id=self.prior_provider_key_id,
+                           provider_revoke_state=self.provider_revoke_state)
         return out
 
 
@@ -1406,6 +1606,16 @@ def has_hit(blobs, patterns: list) -> bool:
     return False
 
 
+def _provider_id_echoes(provider_id: str, value: str) -> bool:
+    """T-6592 H1 / T-7740 (ii): does a "non-secret" provider id share a 12-byte window (or a whole encoded form)
+    with the minted value, in any letter case? The id charset is [A-Za-z0-9_-], so ASCII case folding is exact.
+    Floor, for recipe reviewers: overlaps shorter than 12 bytes and partial re-encodings are NOT detected; a
+    provider whose ids legitimately share 12 or more bytes with its keys always refuses (mint, then revoke)."""
+    pats = build_patterns(value, value)
+    pid = provider_id.encode("utf-8")
+    return has_hit([pid], pats) or has_hit([pid.lower()], [p.lower() for p in pats])
+
+
 def _decode_body(body: bytes, encodings: list) -> bytes:
     toks = [t.strip().lower() for v in encodings for t in v.split(",") if t.strip()]
     toks = [t for t in toks if t != "identity"]
@@ -1547,9 +1757,18 @@ class CredentialProxy:
                  admin_uids=(0,), upstream_timeout_s: float = 30.0, peer_cred: Optional[Callable] = None,
                  reaper_interval_s: float = REAPER_INTERVAL_S, templates=None,
                  runner_socket=DEFAULT_RUNNER_SOCKET, runner_peer_uid: Optional[int] = None,
-                 recipes=None):
+                 recipes=None, verifications=None, verification_imap_factory=None, mail_imap_factory=None,
+                 mail_smtp_factory=None, notify_approval_tier: bool = False):
         self.creds, self.seats, self.store = credentials, seats, store
+        # T-7740 (a): add tier/kind to the approval_pending notification. Off by default: a relay older than T-7740
+        # quarantines unknown keys, so this is turned on only after the relay that accepts them is deployed.
+        self.notify_approval_tier = notify_approval_tier
         self.recipes = recipes                        # T-6593: None disables the fetch route (acquisitions_fetch_disabled)
+        self.verifications = verifications            # T-6594: root-owned projection of the hand-curated register
+        self._verification_imap_factory = verification_imap_factory
+        self._mail_imap_factory = mail_imap_factory    # T-7512 transport seams (None: the stdlib TLS clients)
+        self._mail_smtp_factory = mail_smtp_factory
+        self._mail_sends: dict = {}       # cred ref -> [epoch of each recipient-send], persisted (rolling 24h cap)
         self.templates = templates                    # None disables B3 (templates_disabled)
         self._runner_socket = Path(runner_socket)
         self._runner_peer_uid = -1 if runner_peer_uid is None else int(runner_peer_uid)
@@ -1582,6 +1801,7 @@ class CredentialProxy:
         self._stop = threading.Event()
         self._load_state()
         self._load_acquisition_state()
+        self._load_mail_sends()
         self.audit.write("startup", reason=f"{len(self._grants)} grants, {len(self._requests)} requests loaded")
         self._flush_pending_withdrawals(best_effort=True)
         self._warn_stale_spend_guards()
@@ -1590,8 +1810,12 @@ class CredentialProxy:
         c = self.creds.get(ref) if isinstance(ref, str) else None
         return c.guard_audit() if c is not None else {}
 
+    def _use_guard_fields(self, event: str, ref) -> dict:
+        """Attach spend provenance only once a request is a billable `use`, including failed uses."""
+        return self._guard_fields(ref) if event == "use" else {}
+
     def _warn_stale_spend_guards(self) -> None:
-        """A provider-side attestation older than 90 days is a warning, never a refusal (the proxy can't re-verify it)."""
+        """Warn once after immutable credential load; a config restart reloads and rechecks attestations."""
         now = self.clock.time()
         for ref in sorted(self.creds.refs()):
             g = self.creds.get(ref).spend_guard
@@ -1711,8 +1935,11 @@ class CredentialProxy:
         try:
             for raw in doc["acquisitions"]:
                 legacy = set(AcquisitionRecord.LEGACY_FIELDS)
-                # A T-6591 file (exactly the legacy field set) or a T-6593 one (legacy + the three new fields).
-                if (not isinstance(raw, dict) or set(raw) not in (legacy, set(AcquisitionRecord.__dataclass_fields__))):
+                # A T-6591 file, a T-6593 fetched file, or a lifecycle-aware fetched file.
+                fetched_fields = legacy | {"source", "recipe", "params_digest"}
+                lifecycle_fields = fetched_fields | {"provider_key_id", "prior_provider_key_id",
+                                                      "provider_revoke_state"}
+                if not isinstance(raw, dict) or set(raw) not in (legacy, fetched_fields, lifecycle_fields):
                     raise TypeError
                 rec = AcquisitionRecord(**raw)
                 if rec.source == "interactive":
@@ -1723,6 +1950,16 @@ class CredentialProxy:
                                   and isinstance(rec.params_digest, str)
                                   and _PARAMS_DIGEST_RE.match(rec.params_digest) is not None
                                   and rec.exposed_at_acquisition is False and rec.operation != "revert")
+                    if rec.provider_key_id is not None:
+                        fetched_ok = (fetched_ok
+                                      and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rec.provider_key_id) is not None
+                                      and (rec.prior_provider_key_id is None or re.fullmatch(
+                                          r"[A-Za-z0-9_-]{1,128}", rec.prior_provider_key_id) is not None)
+                                      and rec.provider_revoke_state in (
+                                          None, "pending_old", "old_revoked", "new_revoked", "cleanup_failed",
+                                          "late_store_old_revoked"))
+                    elif rec.prior_provider_key_id is not None or rec.provider_revoke_state is not None:
+                        fetched_ok = False
                 if (not fetched_ok or not _ACQUISITION_RECEIPT_RE.match(rec.acquisition_receipt_id)
                         or not _IDEMPOTENCY_KEY_RE.match(rec.idempotency_key)
                         or rec.operation not in ("create", "replace", "revert")
@@ -1743,6 +1980,47 @@ class CredentialProxy:
             records = [r.record() for r in self._acquisitions.values()]
         _atomic_write(self.state_dir, "acquisitions.json",
                       _json_body({"schema": SCHEMA_ACQUISITION_STATE, "acquisitions": records}))
+
+    def _load_mail_sends(self) -> None:
+        """T-7512: the persisted per-recipient send stamps. Malformed fails the start closed, like the other state."""
+        path = self.state_dir / "mail_sends.json"
+        if not path.exists() and not path.is_symlink():
+            return
+        doc = self._read_state("mail_sends.json")      # present: every shape, `{}` included, must validate
+        sends = doc.get("sends")
+        try:
+            if set(doc) != {"schema", "sends"} or doc["schema"] != SCHEMA_MAIL_SENDS or not isinstance(sends, dict):
+                raise TypeError
+            out = {}
+            for ref, stamps in sends.items():
+                if canonical_ref(ref) != ref or not isinstance(stamps, list) or len(stamps) > 4096:
+                    raise TypeError
+                out[ref] = [_parse_iso(t) for t in stamps if isinstance(t, str)]
+                if len(out[ref]) != len(stamps):
+                    raise TypeError
+        except (TypeError, ValueError, AttributeError):
+            raise PolicyError("state file mail_sends.json is malformed") from None
+        self._mail_sends = out
+
+    def _mail_reserve(self, ref: str, count: int, cap: int) -> int:
+        """Reserve `count` recipient-sends inside the rolling 24h window and persist BEFORE any SMTP byte.
+        A full window refuses the whole send; a failed persist refuses it too (nothing is partially sent).
+        A stamp in the future (wall clock stepped back) still counts, so the cap fails closed."""
+        now = self.clock.time()
+        with self._lock:
+            stamps = [t for t in self._mail_sends.get(ref, []) if now - t < MAIL_SEND_WINDOW_S]
+            if len(stamps) + count > cap:
+                raise Refusal("rate_limited", reason="daily_cap")
+            updated = dict(self._mail_sends)
+            updated[ref] = stamps + [now] * count
+            doc = {"schema": SCHEMA_MAIL_SENDS,
+                   "sends": {r: [_iso(t) for t in v] for r, v in sorted(updated.items())}}
+            try:
+                _atomic_write(self.state_dir, "mail_sends.json", _json_body(doc))
+            except OSError:
+                raise Refusal("state_unavailable") from None
+            self._mail_sends = updated
+            return len(updated[ref])
 
     def _persist(self) -> None:
         with self._lock:
@@ -2103,6 +2381,7 @@ class CredentialProxy:
 
     def _serve(self, conn, plane: str, caller: Caller) -> None:
         rd = _Reader(conn)
+        response_flights = []
         try:
             req = _parse_request(rd, self._body_limit if plane == "data" else MAX_CONTROL_BODY)
             path, query = _split_target(req)
@@ -2111,15 +2390,22 @@ class CredentialProxy:
                 status, obj = self._admin(caller, req, path)
             elif host_raw == CONTROL_HOST:
                 if len(req.body) > MAX_CONTROL_BODY and path not in ("/v1/runs", "/v1/acquisitions",
-                                                                     TELEGRAM_CONTROL_PATH):
+                                                                     TELEGRAM_CONTROL_PATH,
+                                                                     MAIL_SEND_CONTROL_PATH):
                     raise Refusal("body_too_large")
-                status, obj = self._control(caller, req, path, query)
+                status, obj = self._control(caller, req, path, query, response_conn=conn,
+                                            response_flights=response_flights)
             else:
                 self._data(conn, caller, req, path, query)
                 return
             _send_json(conn, status, obj)
         except Refusal as r:
             _send_json(conn, r.status, {"error": r.code, **r.extra})
+        finally:
+            if response_flights:
+                with self._lock:
+                    for grant in response_flights:
+                        grant.inflight.discard(conn)
 
     @staticmethod
     def _body_limit(req: Req) -> int:
@@ -2133,6 +2419,15 @@ class CredentialProxy:
         if (req.method == "POST" and (req.one("host") or "").lower() == CONTROL_HOST
                 and req.target.split("?", 1)[0] == TELEGRAM_CONTROL_PATH):
             return MAX_TELEGRAM_BODY
+        if (req.method == "POST" and (req.one("host") or "").lower() == CONTROL_HOST
+                and req.target.split("?", 1)[0] == VERIFICATION_CONTROL_PATH):
+            return MAX_CONTROL_BODY
+        if (req.method == "POST" and (req.one("host") or "").lower() == CONTROL_HOST
+                and req.target.split("?", 1)[0] == MAIL_SEND_CONTROL_PATH):
+            return MAX_MAIL_SEND_BODY
+        if (req.method == "POST" and (req.one("host") or "").lower() == CONTROL_HOST
+                and req.target.split("?", 1)[0] == MAIL_INBOX_CONTROL_PATH):
+            return MAX_CONTROL_BODY
         return MAX_BODY
 
     # ----------------------------------------------------------- control plane
@@ -2146,7 +2441,8 @@ class CredentialProxy:
             raise Refusal("bad_request")
         return obj
 
-    def _control(self, caller: Caller, req: Req, path: str, query: str = ""):
+    def _control(self, caller: Caller, req: Req, path: str, query: str = "", *, response_conn=None,
+                 response_flights=None):
         m, parts = req.method, path.split("/")
         if path == TELEGRAM_CONTROL_PATH:
             if m != "POST":
@@ -2164,6 +2460,22 @@ class CredentialProxy:
             if m != "POST":
                 raise Refusal("bad_request", 405)
             return self._fetch_acquire(caller, req)
+        if path == VERIFICATION_CONTROL_PATH:
+            if m != "POST":
+                raise Refusal("bad_request", 405)
+            if response_conn is None or response_flights is None:
+                raise Refusal("internal_error")
+            return self._verification_read(caller, req, query, response_conn, response_flights)
+        if path == MAIL_INBOX_CONTROL_PATH:
+            if m != "POST":
+                raise Refusal("bad_request", 405)
+            if response_conn is None or response_flights is None:
+                raise Refusal("internal_error")
+            return self._mail_inbox(caller, req, query, response_conn, response_flights)
+        if path == MAIL_SEND_CONTROL_PATH:
+            if m != "POST":
+                raise Refusal("bad_request", 405)
+            return self._mail_send(caller, req, query)
         if path == "/v1/whoami":
             if m != "GET":
                 raise Refusal("bad_request", 405)
@@ -2233,7 +2545,8 @@ class CredentialProxy:
         elif (not isinstance(value, str) or not value or len(value.encode("utf-8")) > MAX_ACQUISITION_VALUE):
             raise Refusal("bad_request")
         cred = self.creds.get(ref)
-        if cred is None or cred.tier != "agent-managed" or caller.seat not in cred.eligible_seats:
+        if (cred is None or cred.tier != "agent-managed" or caller.seat not in cred.eligible_seats
+                or (cred.mailbox is not None and caller.seat in cred.writer_excluded_seats())):
             self.audit.write("acquisition_denied", seat=caller.seat, uid=caller.uid, pid=caller.pid,
                              cred=ref, operation=operation, error="acquisition_denied")
             raise Refusal("acquisition_denied")
@@ -2250,7 +2563,7 @@ class CredentialProxy:
                 raise Refusal("idempotency_conflict")
             if prior.state == "complete":
                 self.audit.write("acquisition_replayed", seat=caller.seat, uid=caller.uid, pid=caller.pid,
-                                 cred=ref, operation=operation,
+                                 original_pid=prior.pid, cred=ref, operation=operation,
                                  acquisition_receipt_id=prior.acquisition_receipt_id,
                                  expected_version=expected, result_version=prior.result_version,
                                  idempotency_key=idem, acquisition_state="complete",
@@ -2268,10 +2581,14 @@ class CredentialProxy:
         # equality cannot be checked without retaining a forbidden value-derived digest.
         # T-6593: source, recipe and params digest are part of the identity, so an interactive command can
         # never complete, resume or replay a fetched record with its own value (or the reverse).
-        return (rec.operation, rec.cred, rec.expected_version, rec.replacement_receipt_id,
-                rec.seat, rec.uid, rec.pid, rec.source, rec.recipe, rec.params_digest
+        # T-7841: pid is attribution only (T-6591): kernel-derived seat+uid are the authorization, and the
+        # original CLI process has usually exited by the time a replay arrives. The record keeps the original
+        # pid; replay/resume/recovery audit rows name both (pid, original_pid).
+        same = (rec.operation, rec.cred, rec.expected_version, rec.replacement_receipt_id,
+                rec.seat, rec.uid, rec.source, rec.recipe, rec.params_digest
                 ) == (cmd.operation, cmd.cred, cmd.expected_version, cmd.replacement_receipt_id,
-                      caller.seat, caller.uid, caller.pid, cmd.source, cmd.recipe, cmd.params_digest)
+                      caller.seat, caller.uid, cmd.source, cmd.recipe, cmd.params_digest)
+        return same
 
     @staticmethod
     def _acquisition_public(rec: AcquisitionRecord, replayed: bool) -> dict:
@@ -2284,6 +2601,9 @@ class CredentialProxy:
                "replayed": replayed}
         if rec.source == "fetched":          # receipt metadata only: nothing from the provider's response
             out.update(source=rec.source, recipe=rec.recipe)
+            if rec.provider_key_id is not None:
+                out["provider_key_id"] = rec.provider_key_id
+                out["prior_provider_key_id"] = rec.prior_provider_key_id
         return out
 
     @staticmethod
@@ -2308,6 +2628,8 @@ class CredentialProxy:
                 "rotation_by_brokered_minting": rec.rotation_by_brokered_minting}
         if rec.source == "fetched":          # T-6593: keys appear only here, so interactive markers are unchanged
             marker.update(source=rec.source, recipe=rec.recipe)
+            if rec.provider_key_id is not None:
+                marker["provider_key_id"] = rec.provider_key_id
         return marker
 
     @staticmethod
@@ -2339,6 +2661,15 @@ class CredentialProxy:
         if (replaced is None or replaced.state != "complete" or replaced.operation != "replace"
                 or replaced.cred != cmd.cred or replaced.seat != caller.seat or replaced.uid != caller.uid
                 or replaced.result_version != cmd.expected_version or not _is_int(replaced.prior_version)):
+            raise Refusal("acquisition_denied")
+        if replaced.source == "fetched" and replaced.prior_provider_key_id is not None:
+            # T-7740 H2: this replace retired (or still owes the retirement of) the provider key held by its
+            # prior version. Reverting would store a dead key under an interactive marker with no provider id,
+            # and no brokered replace could rotate it again. Rotate forward with a new brokered replace instead.
+            self.audit.write("acquisition_denied", seat=caller.seat, uid=caller.uid, pid=caller.pid,
+                             cred=cmd.cred, operation=cmd.operation,
+                             acquisition_receipt_id=replaced.acquisition_receipt_id,
+                             error="revert_source_provider_revoked")
             raise Refusal("acquisition_denied")
         try:
             source = self.store.read_version(cmd.cred, "agent-managed", replaced.prior_version)
@@ -2388,10 +2719,23 @@ class CredentialProxy:
             raise Refusal("acquisition_partial") from None
         if not self._same_acquisition(rec, cmd, caller) or not self._marker_matches(rec, stored):
             raise Refusal("idempotency_conflict")
+        self._audit_resumed("acquisition_recovered", rec, caller)
         self._record_acquisition(rec)
         return self._finish_acquisition(rec, caller, replayed=True)
 
+    def _audit_resumed(self, event: str, rec: AcquisitionRecord, caller: Caller) -> None:
+        """Distinguish a resume/recovery from a fresh acquisition and name both pids (T-7841).
+
+        acquisition_resumed / acquisition_recovered mean an ATTEMPT: they are written before the outcome,
+        so they can precede a refusal."""
+        self.audit.write(event, seat=caller.seat, uid=caller.uid, pid=caller.pid, original_pid=rec.pid,
+                         cred=rec.cred, operation=rec.operation,
+                         acquisition_receipt_id=rec.acquisition_receipt_id,
+                         expected_version=rec.expected_version, idempotency_key=rec.idempotency_key,
+                         acquisition_state=rec.state, **self._fetch_audit(rec))
+
     def _resume_acquisition(self, rec: AcquisitionRecord, cmd: AcquisitionCommand, caller: Caller):
+        self._audit_resumed("acquisition_resumed", rec, caller)
         stored = self._read_predicted(rec)
         if stored is not None and self._marker_matches(rec, stored):
             rec.result_version = rec.expected_result_version
@@ -2406,12 +2750,14 @@ class CredentialProxy:
         if rec.state in ("store_written", "audit_complete") or rec.source == "fetched":
             # a fetched record never re-fetches and has no caller value to write: only a stored version recovers it
             raise Refusal("acquisition_partial")
+        # Attribution note (T-7841): the value written here is the resumer's cmd.value, while the marker and
+        # receipt pid name the process that opened the record.
         value = cmd.value
         if cmd.operation == "revert":
             _source, value, _flags = self._revert_source(cmd, caller)
         return self._write_acquisition(rec, value, caller)
 
-    def _write_acquisition(self, rec: AcquisitionRecord, value: str, caller: Caller):
+    def _write_acquisition(self, rec: AcquisitionRecord, value: str, caller: Caller, *, finish: bool = True):
         try:
             self.audit.write("acquisition_intent", critical=True, seat=caller.seat, uid=caller.uid,
                              pid=caller.pid, cred=rec.cred, operation=rec.operation,
@@ -2476,16 +2822,20 @@ class CredentialProxy:
         except OSError:
             self._audit_partial(rec, caller, "state_unavailable")
             raise Refusal("acquisition_partial") from None
+        if not finish:
+            return None
         return self._finish_acquisition(rec, caller, replayed=False)
 
-    def _audit_partial(self, rec: AcquisitionRecord, caller: Caller, error: str) -> None:
+    def _audit_partial(self, rec: AcquisitionRecord, caller: Caller, error: str, *,
+                       name_record_seat: bool = False) -> None:
+        extra = {"record_seat": rec.seat} if name_record_seat else {}
         try:
             self.audit.write("acquisition_partial", seat=caller.seat, uid=caller.uid, pid=caller.pid,
                              cred=rec.cred, operation=rec.operation,
                              acquisition_receipt_id=rec.acquisition_receipt_id,
                              expected_version=rec.expected_version, result_version=rec.result_version,
                              prior_version=rec.prior_version, source_version=rec.source_version,
-                             error=error, acquisition_state=rec.state, **self._fetch_audit(rec))
+                             error=error, acquisition_state=rec.state, **extra, **self._fetch_audit(rec))
         except Exception:
             log.error("acquisition partial audit failed")
 
@@ -2773,15 +3123,23 @@ class CredentialProxy:
                                  self.clock.time(), deadline_mono=self.clock.monotonic() + REQUEST_TTL_S)
             self._requests[rec.request_id] = rec
             try:
+                under = self.creds.get(cred.cred) if is_tmpl else cred
                 self.audit.write("approval_pending", critical=True, seat=caller.seat, uid=caller.uid,
                                  pid=caller.pid, cred=ref, request_id=rec.request_id, decision="ask",
-                                 matrix=matrix, reason=reason)
+                                 matrix=matrix, reason=reason, kind=cred.kind,
+                                 tier=under.tier if under is not None else None)
             except Refusal:
                 self._requests.pop(rec.request_id, None)
                 raise
             self._persist()
+            tier_fields = {}
+            if self.notify_approval_tier:
+                tier_fields["kind"] = cred.kind
+                if under is not None:
+                    tier_fields["tier"] = under.tier
             self._notify("approval_pending", seat=caller.seat, cred=ref, decision="ask", ttl_s=ttl,
-                         reason=reason, request_id=rec.request_id, **({"quarantined": True} if quarantined else {}))
+                         reason=reason, request_id=rec.request_id, **({"quarantined": True} if quarantined else {}),
+                         **tier_fields)
             return 202, {"request_id": rec.request_id, "state": "pending", "decision": "ask"}
 
     def _poll(self, caller: Caller, rid: str):
@@ -2877,7 +3235,8 @@ class CredentialProxy:
                 raise Refusal("unknown_credential")
             if cred.kind == "ssh-private-key":
                 raise Refusal("template_only")
-            if cred.kind in ("telegram-send-message", GITHUB_KIND):
+            if cred.kind in ("telegram-send-message", GITHUB_KIND, VERIFICATION_KIND, MAILBOX_KIND,
+                             ACQUISITION_AUTH_KIND):
                 raise Refusal("operation_only")
             if caller.seat not in cred.eligible_seats:
                 raise Refusal("not_eligible")
@@ -2922,7 +3281,8 @@ class CredentialProxy:
                 ev = "use" if r.code.startswith("upstream_") else "use_denied"
                 try:   # B4 7-04: once the value may have gone out, the use record is critical (fail closed)
                     self.audit.write(ev, critical=ev == "use" and trace["sent"],
-                                     status=r.status if ev == "use" else None, error=r.code, **base)
+                                     status=r.status if ev == "use" else None, error=r.code,
+                                     **self._use_guard_fields(ev, ref), **base)
                 except Refusal as ar:
                     _send_json(conn, ar.status, {"error": ar.code})
                     return
@@ -2942,6 +3302,228 @@ class CredentialProxy:
             return
         _send(conn, status, headers + [("Content-Length", str(len(body)))] if req.method != "HEAD" else headers,
               body, head_only=req.method == "HEAD")
+
+    # ---------------------------------------------- A-3 brokered verification-mail read (T-6594)
+    def _verification_read(self, caller: Caller, req: Req, query: str, response_conn, response_flights):
+        """Return one registered verification link/code; never mail, headers, or the mailbox credential."""
+        self._audit_gate()
+        if self.verifications is None:
+            raise Refusal("verifications_disabled")
+        if query or req.all("content-type") != ["application/json"]:
+            raise Refusal("bad_request")
+        body = self._body_obj(req)
+        if set(body) != {"acquisition"} or not isinstance(body["acquisition"], str):
+            raise Refusal("bad_request")
+        try:
+            pending = self.verifications.pending(body["acquisition"], caller.seat)
+        except _verification_mod().PolicyError:
+            pending = None
+        if pending is None:
+            raise Refusal("verification_not_pending")
+        cred = self.creds.for_operation(VERIFICATION_OPERATION, caller.seat)
+        if cred is None:
+            raise Refusal("unknown_credential" if not self.creds.has_operation(VERIFICATION_OPERATION)
+                          else "not_eligible")
+        grant = self._require_grant(caller.seat, cred.ref)
+        response_flights.append(grant)
+        self._register(grant, response_conn)
+        self._check_live(grant)
+        fields = dict(seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=cred.ref,
+                      grant_id=grant.grant_id, method="IMAP", host=cred.mailbox_host, path="INBOX",
+                      acquisition=pending.acquisition, service=pending.service, address=pending.address,
+                      artifact_kind=pending.artifact_kind, session=pending.session)
+        timeout = min(30.0, self._upstream_timeout, self._remaining(grant))
+        if timeout < 1.0:
+            self._check_live(grant)
+            raise Refusal("lease_expired")
+        reader = _verification_mod().VerificationMailbox(
+            cred.mailbox_host, cred.mailbox_port, cred.mailbox_username,
+            timeout_s=timeout, imap_factory=self._verification_imap_factory,
+        )
+        attempted = False
+        try:
+            password = self._read_value(cred, grant)
+            attempted = True
+            artifact = reader.read(pending, password)
+            try:
+                current = self.verifications.pending(pending.acquisition, caller.seat)
+            except _verification_mod().PolicyError:
+                current = None
+            if current != pending:
+                raise Refusal("verification_not_pending")
+            self._check_live(grant)  # a mid-read revoke/expiry withholds the artifact
+            if has_hit([artifact.value.encode("utf-8")], build_patterns(password, password)):
+                self._on_reflection(seat=caller.seat, uid=caller.uid, pid=caller.pid, under=cred.ref,
+                                    grant=grant, side="response", plane="verification", method="IMAP",
+                                    host=cred.mailbox_host)
+                raise Refusal("value_reflected")
+        except _verification_mod().ReadError as exc:
+            if attempted:
+                with self._lock:
+                    grant.uses += 1
+                    self._persist()
+            self.audit.write("verification_read", critical=True, status=502, error=str(exc), **fields)
+            raise Refusal("verification_failed", reason=str(exc)) from None
+        except Refusal as exc:
+            self.audit.write("verification_read", critical=True, status=exc.status, error=exc.code, **fields)
+            raise
+        with self._lock:
+            grant.uses += 1
+            self._persist()
+        self.audit.write("verification_read", critical=True, status=200, **fields)
+        return 200, {"artifact_kind": artifact.kind, "artifact": artifact.value}
+
+    # ---------------------------------------------- T-7512 brokered mailbox: readInbox + send
+    # Reflection hits use the existing mailbox plane "verification": the deployed notify relay accepts only its
+    # fixed PLANES set, so a new plane name would drop the above-bar notification until the relay is redeployed.
+    def _mail_cred(self, caller: Caller, body: dict, operation: str) -> Credential:
+        """The caller names the mailbox; the kernel seat must be in that operation's seat set."""
+        ref = canonical_ref(body.get("cred"))
+        if ref is None:
+            raise Refusal("bad_request")
+        cred = self.creds.get(ref)
+        if cred is None or cred.mailbox is None:
+            raise Refusal("unknown_credential")
+        if not self.creds.allows(cred, operation, caller.seat):
+            mb = cred.mailbox
+            send = operation == MAIL_SEND_OPERATION
+            self.audit.write("use_denied", seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=ref,
+                             method="SMTP" if send else "IMAP",
+                             host=(mb["smtp_host"] or None) if send else mb["imap_host"],
+                             path=None if send else "INBOX", error="not_eligible", operation=operation)
+            raise Refusal("not_eligible")
+        return cred
+
+    def _mail_inbox(self, caller: Caller, req: Req, query: str, response_conn, response_flights):
+        """Sanitized, bounded, read-only inbox view; every field is marked untrusted data."""
+        self._audit_gate()
+        if query or req.all("content-type") != ["application/json"]:
+            raise Refusal("bad_request")
+        body = self._body_obj(req)
+        if "cred" not in body or set(body) - {"cred", "limit", "after_uid"}:
+            raise Refusal("bad_request")
+        mail = _mailbox_mod()
+        limit, after = body.get("limit", mail.INBOX_MAX_LIMIT), body.get("after_uid")
+        if (not _is_int(limit) or not 1 <= limit <= mail.INBOX_MAX_LIMIT
+                or (after is not None and (not _is_int(after) or not 0 <= after < 2 ** 32))):
+            raise Refusal("bad_request")
+        cred = self._mail_cred(caller, body, MAIL_INBOX_OPERATION)
+        mb = cred.mailbox
+        fields = dict(seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=cred.ref, method="IMAP",
+                      host=mb["imap_host"], path="INBOX", operation=MAIL_INBOX_OPERATION)
+        grant = None
+        attempted = False
+        try:
+            grant = self._require_grant(caller.seat, cred.ref)
+            fields["grant_id"] = grant.grant_id
+            response_flights.append(grant)
+            self._register(grant, response_conn)
+            self._check_live(grant)
+            timeout = min(30.0, self._upstream_timeout, self._remaining(grant))
+            if timeout < 1.0:
+                self._check_live(grant)
+                raise Refusal("lease_expired")
+            reader = mail.InboxReader(mb["imap_host"], mb["imap_port"], mb["address"], timeout_s=timeout,
+                                      imap_factory=self._mail_imap_factory)
+            password = self._read_value(cred, grant)
+            attempted = True
+            result = reader.read(password, limit=limit, after_uid=after,
+                                 senders=mb["operations"][MAIL_INBOX_OPERATION]["senders"])
+            self._check_live(grant)  # a mid-read revoke/expiry withholds the messages
+            if has_hit([_json_body(result)], build_patterns(password, password)):
+                self._on_reflection(seat=caller.seat, uid=caller.uid, pid=caller.pid, under=cred.ref,
+                                    grant=grant, side="response", plane="verification", method="IMAP",
+                                    host=mb["imap_host"])
+                raise Refusal("value_reflected")
+        except _verification_mod().ReadError as exc:
+            if attempted:
+                with self._lock:
+                    grant.uses += 1
+                    self._persist()
+            self.audit.write("mail_inbox_read", critical=True, status=502, error=str(exc), **fields)
+            raise Refusal("mail_failed", reason=str(exc)) from None
+        except Refusal as exc:
+            self.audit.write("mail_inbox_read", status=exc.status, error=exc.code, **fields)
+            raise
+        with self._lock:
+            grant.uses += 1
+            self._persist()
+        self.audit.write("mail_inbox_read", critical=True, status=200, message_count=len(result["messages"]),
+                         omitted_count=len(result["omitted"]), uids=[m["uid"] for m in result["messages"]],
+                         **fields)
+        return 200, result
+
+    def _mail_send(self, caller: Caller, req: Req, query: str):
+        """Send as the mailbox's own fixed identity, with the proxy's footer, under the per-recipient cap."""
+        self._audit_gate()
+        if query or req.all("content-type") != ["application/json"]:
+            raise Refusal("bad_request")
+        body = self._body_obj(req)
+        if set(body) != {"cred", "to", "subject", "text"}:     # no from/sender/reply_to/cc/bcc/headers, ever
+            raise Refusal("bad_request")
+        mail = _mailbox_mod()
+        try:
+            to, subject, text = mail.validate_send(body["to"], body["subject"], body["text"])
+        except mail.SendInputError:
+            raise Refusal("bad_request") from None
+        cred = self._mail_cred(caller, body, MAIL_SEND_OPERATION)
+        mb = cred.mailbox
+        op = mb["operations"][MAIL_SEND_OPERATION]
+        base = dict(seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=cred.ref, method="SMTP",
+                    host=mb["smtp_host"], operation=MAIL_SEND_OPERATION, recipients=list(to),
+                    subject_sha256=hashlib.sha256(subject.encode("utf-8")).hexdigest())
+        grant = None
+        reserved = False
+        message_id = None
+        try:
+            if not mail.recipients_allowed(to, op["recipients"]):
+                raise Refusal("recipient_denied")
+            grant = self._require_grant(caller.seat, cred.ref)
+            base["grant_id"] = grant.grant_id
+            self._check_live(grant)
+            password = self._read_value(cred, grant)
+            try:
+                raw, message_id = mail.compose(mb["address"], mb["display_name"], to, subject, text,
+                                               epoch=self.clock.time())
+            except mail.SendInputError:
+                raise Refusal("internal_error") from None
+            base["message_id"] = message_id
+            if has_hit([raw], build_patterns(password, password)):
+                raise ValueReflected("request")
+            window = self._mail_reserve(cred.ref, len(to), op["daily_cap"])
+            reserved = True
+            base["sends_in_window"] = window
+            self.audit.write("mail_send", critical=True, send_outcome="attempt", **base)
+            timeout = min(30.0, self._upstream_timeout, self._remaining(grant))
+            if timeout < 1.0:
+                self._check_live(grant)
+                raise Refusal("lease_expired")
+            self._check_live(grant)
+            sender = mail.MailSender(mb["smtp_host"], mb["smtp_port"], mb["address"], timeout_s=timeout,
+                                     smtp_factory=self._mail_smtp_factory)
+            sender.send(password, raw, to)
+        except ValueReflected as vr:
+            self._on_reflection(seat=caller.seat, uid=caller.uid, pid=caller.pid, under=cred.ref, grant=grant,
+                                side=vr.side, plane="verification", method="SMTP", host=mb["smtp_host"])
+            raise Refusal("value_reflected") from None
+        except mail.SendError as exc:
+            with self._lock:
+                grant.uses += 1
+                self._persist()
+            self.audit.write("mail_send", critical=True, status=502, error=str(exc),
+                             send_outcome="indeterminate" if exc.indeterminate else "failed", **base)
+            raise Refusal("mail_failed", reason=str(exc)) from None
+        except Refusal as exc:
+            # Every Refusal is raised before the SMTP leg; a reserved slot stays consumed (fail closed).
+            self.audit.write("mail_send", status=exc.status, error=exc.code, send_outcome="refused",
+                             **({"sends_in_window": base.get("sends_in_window")} if reserved else {}),
+                             **{k: v for k, v in base.items() if k != "sends_in_window"})
+            raise
+        with self._lock:
+            grant.uses += 1
+            self._persist()
+        self.audit.write("mail_send", critical=True, status=200, send_outcome="sent", **base)
+        return 200, {"ok": True, "message_id": message_id}
 
     # -------------------------------------------------------------- upstream leg
     def _telegram_send_message(self, caller: Caller, req: Req, query: str):
@@ -2985,7 +3567,8 @@ class CredentialProxy:
         except Refusal as refusal:
             event = "use" if trace["sent"] else "use_denied"
             self.audit.write(event, critical=event == "use", status=refusal.status if event == "use" else None,
-                             error=refusal.code, grant_id=grant.grant_id if grant else None, **base)
+                             error=refusal.code, grant_id=grant.grant_id if grant else None,
+                             **self._use_guard_fields(event, cred.ref), **base)
             raise
         finally:
             if slot:
@@ -3144,7 +3727,8 @@ class CredentialProxy:
         except Refusal as refusal:
             event = "use" if trace["sent"] else "use_denied"
             self.audit.write(event, critical=event == "use", status=refusal.status if event == "use" else None,
-                             error=refusal.code, grant_id=grant.grant_id if grant else None, **base)
+                             error=refusal.code, grant_id=grant.grant_id if grant else None,
+                             **self._use_guard_fields(event, cred.ref), **base)
             raise
         finally:
             if slot:
@@ -3265,7 +3849,8 @@ class CredentialProxy:
         obj = self._body_obj(req)
         operation, expected, idem = obj.get("operation"), obj.get("expected_version"), obj.get("idempotency_key")
         ref, params = obj.get("recipe"), obj.get("params")
-        if (set(obj) != self._FETCH_KEYS or operation not in ("create", "replace") or not _is_int(expected)
+        if (set(obj) != self._FETCH_KEYS
+                or operation not in ("create", "replace") or not _is_int(expected)
                 or expected < (0 if operation == "create" else 1) or (operation == "create" and expected != 0)
                 or not isinstance(idem, str) or not _IDEMPOTENCY_KEY_RE.match(idem)
                 or not isinstance(ref, str) or not _RECIPE_REF_RE.match(ref) or not isinstance(params, dict)):
@@ -3306,7 +3891,7 @@ class CredentialProxy:
             self.store.read_version(ref, "agent-managed", version)
             return True
         except StoreError as exc:
-            absent = str(exc) == "no such version"
+            absent = str(exc) == STORE_NO_SUCH_VERSION
         if absent:
             return False
         raise Refusal("store_unavailable")
@@ -3320,11 +3905,13 @@ class CredentialProxy:
                 raise Refusal("idempotency_conflict")
             if prior.state == "complete":
                 self.audit.write("acquisition_replayed", seat=caller.seat, uid=caller.uid, pid=caller.pid,
-                                 cred=ref, operation=cmd.operation,
+                                 original_pid=prior.pid, cred=ref, operation=cmd.operation,
                                  acquisition_receipt_id=prior.acquisition_receipt_id, expected_version=expected,
                                  result_version=prior.result_version, idempotency_key=idem,
                                  acquisition_state="complete", **self._fetch_audit(prior))
                 return 200, self._acquisition_public(prior, True)
+            if prior.provider_key_id is not None:
+                return self._resume_provider_lifecycle(prior, recipe, caller)
             if prior.state == "conflict":
                 raise Refusal("version_conflict")
             return self._resume_acquisition(prior, cmd, caller)      # only a stored version recovers a fetched record
@@ -3344,7 +3931,8 @@ class CredentialProxy:
             auth = self.creds.get(recipe.auth)
             deny = dict(seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=recipe.auth, method=recipe.method,
                         host=recipe.host, path=recipe.path, query_keys=[])
-            if auth is None or auth.kind != "http-header" or caller.seat not in auth.eligible_seats:
+            if (auth is None or auth.kind not in ("http-header", ACQUISITION_AUTH_KIND)
+                    or caller.seat not in auth.eligible_seats):
                 self.audit.write("use_denied", error="not_eligible", **deny)
                 raise Refusal("not_eligible")
             if _match_destination(auth, recipe.host, recipe.port, recipe.path, recipe.method) is None:
@@ -3358,6 +3946,32 @@ class CredentialProxy:
             if code:
                 self.audit.write("use_denied", error=code, **deny)
                 raise Refusal(code)
+        prior_provider_id = None
+        if cmd.operation == "replace" and recipe.provider_pointer is not None:
+            try:
+                old = self.store.read_version(ref, "agent-managed", expected)
+            except StoreError:
+                raise Refusal("store_unavailable") from None
+            marker = old.get("marker") if isinstance(old, dict) else None
+            # T-7740 H7: trust the id only from this recipe's own fetched marker for exactly this version and
+            # target. Two recipes may share a target; a renamed recipe cannot retire keys it did not record.
+            if (isinstance(marker, dict) and marker.get("schema") == SCHEMA_ACQUISITION_MARKER
+                    and marker.get("source") == "fetched" and marker.get("recipe") == recipe.ref
+                    and marker.get("cred") == ref and marker.get("version") == expected
+                    and old.get("version") == expected):
+                candidate = marker.get("provider_key_id")
+                if (isinstance(candidate, str) and recipe.provider_id_pattern is not None
+                        and recipe.provider_id_pattern.fullmatch(candidate) is not None
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", candidate)):
+                    prior_provider_id = candidate
+            if prior_provider_id is None:
+                # A caller cannot bind a deletion locator to a pre-existing value. Only a provider id already
+                # carried by the durable store marker is trusted for automatic retirement.
+                raise Refusal("bad_param")
+            # T-7740 H3: BEFORE the fetching record and BEFORE any mint POST, retire old keys that earlier
+            # replaces recorded and that a durably stored newer version superseded. Only recorded
+            # prior_provider_key_ids are ever deleted; a failure refuses here, so nothing is minted.
+            self._retire_superseded_keys(ref, recipe, caller, auth, grant)
         rec = AcquisitionRecord(
             "a_" + secrets.token_hex(24), idem, cmd.operation, ref, caller.seat, caller.uid, caller.pid, expected,
             expected + 1, expected if cmd.operation == "replace" else None, None, None, "fetching", None,
@@ -3367,10 +3981,52 @@ class CredentialProxy:
                          expected_version=expected, idempotency_key=idem, acquisition_state="fetching",
                          **self._fetch_audit(rec))
         self._record_acquisition(rec)                 # `fetching` is durable before any upstream byte
-        value = self._fetch_or_fail(rec, recipe, params, caller, auth, grant)
+        # OpenRouter documents neither create idempotency nor a unique list/current-key join back to this POST.
+        # Process death after authority commit but before response extraction can therefore leave an unknown
+        # provider result. The durable, non-replayable `fetching` state prevents a duplicate mint; it does not
+        # claim that an unidentified provider-side key can be reconciled or cleaned up.
+        value, provider_id, authority_commit = self._fetch_or_fail(rec, recipe, params, caller, auth, grant)
+        if provider_id is not None and _provider_id_echoes(provider_id, value):
+            # H1: the "non-secret" locator shares a 12-byte window with the minted value. It never reaches the
+            # record, the store marker, the audit or the receipt; the just-minted key is revoked with it once.
+            self._revoke_provider(rec, recipe, provider_id, caller, auth, grant, "new", authority_commit)
+            rec.state, rec.error = "partial", "fetch_failed"
+            try:
+                self._persist_acquisitions()
+            except OSError:
+                pass
+            self._audit_partial(rec, caller, "provider_id_echo")
+            raise Refusal("acquisition_partial")
+        rec.provider_key_id = provider_id
+        rec.prior_provider_key_id = prior_provider_id
+        rec.provider_revoke_state = "pending_old" if prior_provider_id is not None else None
+        if provider_id is not None:
+            try:
+                self._persist_acquisitions()
+            except OSError:
+                # No store write happened. Best-effort compensating revoke is still attempted below; with no write
+                # attempted no late landing is possible, so no write-ahead record is required (and none could be
+                # made: the state file just refused a write).
+                self._revoke_new_after_failure(rec, recipe, caller, auth, grant, authority_commit,
+                                               write_ahead=False)
+                raise Refusal("acquisition_partial") from None
         try:
-            return self._write_acquisition(rec, value, caller)
+            if provider_id is None:
+                return self._write_acquisition(rec, value, caller)
+            self._write_acquisition(rec, value, caller, finish=False)
         except Refusal:
+            predicted = self._read_predicted(rec)
+            definitely_not_stored = (rec.state == "conflict"
+                                     or (predicted is not None and predicted.get("value") != value))
+            if predicted is None and not definitely_not_stored:
+                try:
+                    definitely_not_stored = not self._version_exists(rec.cred, rec.expected_result_version)
+                except Refusal:
+                    pass
+            if provider_id is not None and definitely_not_stored:
+                self._revoke_new_after_failure(rec, recipe, caller, auth, grant, authority_commit)
+                if rec.provider_revoke_state != "new_revoked":
+                    raise Refusal("acquisition_partial")
             if rec.state == "fetching":               # the value was fetched but could not be stored
                 rec.state, rec.error = "partial", "fetch_failed"
                 try:
@@ -3378,12 +4034,28 @@ class CredentialProxy:
                 except OSError:
                     pass
             raise
+        if prior_provider_id is not None:
+            if not self._revoke_provider(rec, recipe, prior_provider_id, caller, auth, grant, "old",
+                                         authority_commit):
+                rec.provider_revoke_state = "pending_old"
+                try:
+                    self._persist_acquisitions()
+                except OSError:
+                    pass
+                self._audit_partial(rec, caller, "provider_revoke_failed")
+                raise Refusal("acquisition_partial")
+            rec.provider_revoke_state = "old_revoked"
+            try:
+                self._persist_acquisitions()
+            except OSError:
+                raise Refusal("acquisition_partial") from None
+        return self._finish_acquisition(rec, caller, replayed=False)
 
-    def _fetch_or_fail(self, rec: AcquisitionRecord, recipe, params: dict, caller: Caller, auth, grant) -> str:
-        trace = {"sent": False, "status": None, "out": 0, "in": 0}
+    def _fetch_or_fail(self, rec: AcquisitionRecord, recipe, params: dict, caller: Caller, auth, grant) -> tuple:
+        trace = {"sent": False, "status": None, "out": 0, "in": 0, "authority_commit": None}
         failure = reflected = None
         try:
-            value = self._fetch_leg(recipe, params, auth, grant, trace)
+            value, provider_id, authority_commit = self._fetch_leg(recipe, params, auth, grant, trace)
         except ValueReflected as vr:
             reflected = vr.side
         except Refusal as refusal:
@@ -3401,7 +4073,7 @@ class CredentialProxy:
             self.audit.write("acquisition_fetched", seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=rec.cred,
                              operation=rec.operation, acquisition_receipt_id=rec.acquisition_receipt_id,
                              upstream_status=trace["status"], **self._fetch_audit(rec))
-            return value
+            return value, provider_id, authority_commit
         rec.state, rec.error = "partial", "fetch_failed"
         try:
             self._persist_acquisitions()
@@ -3412,7 +4084,8 @@ class CredentialProxy:
             event = "use" if trace["sent"] else "use_denied"
             self.audit.write(event, critical=False, seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=auth.ref,
                              method=recipe.method, host=recipe.host, path=recipe.path, query_keys=[],
-                             status=trace["status"], error=code, grant_id=grant.grant_id)
+                             status=trace["status"], error=code, grant_id=grant.grant_id,
+                             **self._use_guard_fields(event, auth.ref))
         if reflected:
             self._on_reflection(seat=caller.seat, uid=caller.uid, pid=caller.pid, under=auth.ref if auth else rec.cred,
                                 grant=grant, side=reflected, plane="acquisition", method=recipe.method,
@@ -3425,6 +4098,262 @@ class CredentialProxy:
         if reflected:
             raise Refusal("value_reflected")
         raise Refusal(failure.code, failure.status, **failure.extra)
+
+    def _provider_auth(self, recipe, caller: Caller):
+        """Re-establish the recipe's reviewed authority for a lifecycle retry; returns no value bytes."""
+        auth = self.creds.get(recipe.auth) if recipe.auth is not None else None
+        if (auth is None or auth.kind not in ("http-header", ACQUISITION_AUTH_KIND)
+                or caller.seat not in auth.eligible_seats
+                or _match_destination(auth, recipe.host, recipe.port,
+                                      recipe.revoke_path_prefix + "x", recipe.revoke_method) is None):
+            raise Refusal("acquisition_denied")
+        grant = self._require_grant(caller.seat, auth.ref)
+        return auth, grant
+
+    def _resume_provider_lifecycle(self, rec: AcquisitionRecord, recipe, caller: Caller):
+        self._audit_resumed("acquisition_resumed", rec, caller)
+        stored = self._read_predicted(rec)
+        if rec.state == "conflict":
+            if rec.provider_revoke_state != "new_revoked":
+                auth, grant = self._provider_auth(recipe, caller)
+                self._revoke_new_after_failure(rec, recipe, caller, auth, grant)
+            if rec.provider_revoke_state == "new_revoked":
+                raise Refusal("version_conflict")
+            raise Refusal("acquisition_partial")
+        if stored is None or not self._marker_matches(rec, stored):
+            try:
+                definitely_absent = not self._version_exists(rec.cred, rec.expected_result_version)
+            except Refusal:
+                definitely_absent = False
+            if definitely_absent and rec.provider_revoke_state != "new_revoked":
+                auth, grant = self._provider_auth(recipe, caller)
+                self._revoke_new_after_failure(rec, recipe, caller, auth, grant)
+            raise Refusal("acquisition_partial")
+        if rec.provider_revoke_state in ("new_revoked", "cleanup_failed", "late_store_old_revoked"):
+            # The version landed after this transaction already concluded "not stored" and tried to revoke the
+            # new provider key (a late server-side commit after a client-side timeout). The stored value may be
+            # a dead key, so the record never completes here and the old key is never retired: retiring it
+            # could leave zero live keys behind a "complete" receipt. Recovery is a reviewed manual step.
+            self._audit_partial(rec, caller, "provider_new_key_revoked_after_store")
+            raise Refusal("acquisition_partial")
+        rec.state, rec.result_version, rec.error = "store_written", rec.expected_result_version, None
+        if rec.prior_provider_key_id is not None and rec.provider_revoke_state != "old_revoked":
+            auth, grant = self._provider_auth(recipe, caller)
+            if not self._revoke_provider(rec, recipe, rec.prior_provider_key_id, caller, auth, grant, "old"):
+                rec.provider_revoke_state = "pending_old"
+                try:
+                    self._persist_acquisitions()
+                except OSError:
+                    pass
+                raise Refusal("acquisition_partial")
+            rec.provider_revoke_state = "old_revoked"
+        try:
+            self._persist_acquisitions()
+        except OSError:
+            raise Refusal("acquisition_partial") from None
+        return self._finish_acquisition(rec, caller, replayed=True)
+
+    def _revoke_new_after_failure(self, rec: AcquisitionRecord, recipe, caller: Caller, auth, grant,
+                                  authority_commit=None, *, write_ahead: bool = True) -> None:
+        if write_ahead:
+            # T-7740 (i): a store write was attempted, so it may still land late. Record the cleanup as attempted
+            # and unconfirmed (`cleanup_failed`, which the replay guard refuses on) durably BEFORE the DELETE. If
+            # that cannot be persisted, send nothing: a live key a replay can still retire is recoverable; a
+            # revoked new key that the disk does not know about could let a replay retire the old key too.
+            previous = rec.provider_revoke_state
+            rec.provider_revoke_state = "cleanup_failed"
+            try:
+                self._persist_acquisitions()
+            except OSError:
+                rec.provider_revoke_state = previous
+                self._audit_partial(rec, caller, "state_unavailable")
+                return
+        ok = self._revoke_provider(rec, recipe, rec.provider_key_id, caller, auth, grant, "new",
+                                   authority_commit)
+        rec.provider_revoke_state = "new_revoked" if ok else "cleanup_failed"
+        try:
+            self._persist_acquisitions()
+        except OSError:
+            pass              # with write_ahead the disk already says cleanup_failed, which refuses the same way
+
+    def _retire_superseded_keys(self, ref: str, recipe, caller: Caller, auth, grant) -> None:
+        """T-7740 H3 + late-landed recovery. Called by a lifecycle `replace` BEFORE its fetching record exists and
+        BEFORE any mint POST. For each earlier record of this target AND this recipe whose old-key retirement is
+        outstanding (`pending_old`) or whose new key landed late after it was revoked (`new_revoked`,
+        `cleanup_failed`), and whose own version is durably stored with its marker (so a newer version superseded
+        the old key), DELETE that record's recorded `prior_provider_key_id`, and only that id. A record whose
+        version never landed is skipped: its old key is still the live one. The new key of a late-landed record is
+        never deleted here; while its version is current it is the immediate prior that this replace retires after
+        its own store write. Each DELETE is one counted use of the caller's live grant (grants have no use cap; the
+        lease bounds them). The stale record may belong to another eligible seat (same target and recipe); its
+        audit rows name it as `record_seat` beside the caller's `seat` (T-7897). Any failure refuses before the
+        mint, so live keys never pile up behind a broken DELETE. That includes a store read of a record's version
+        that fails for any reason other than STORE_NO_SUCH_VERSION (T-7897; it used to skip the record): it refuses
+        before that record's DELETE and before any further traffic, though an earlier stale record's in-bound
+        DELETE may already have been sent. A re-DELETE of an id that is already gone succeeds only because 404 is
+        in the recipe's revoke status, which the recipe loader requires for every lifecycle recipe (T-7740 MED-1). The recovery is supervised only
+        when the recipe's auth credential is Reserved and always-ask, so each grant needs an approval (true for the
+        OpenRouter recipe); with an auto-granted auth it is an ordinary seat action."""
+        with self._lock:
+            stale = [r for r in self._acquisitions.values()
+                     if r.source == "fetched" and r.cred == ref and r.recipe == recipe.ref
+                     and r.prior_provider_key_id is not None
+                     and r.provider_revoke_state in ("pending_old", "new_revoked", "cleanup_failed")]
+        for r in sorted(stale, key=lambda x: x.expected_result_version):
+            try:
+                stored = self.store.read_version(r.cred, "agent-managed", r.expected_result_version)
+            except StoreError as exc:
+                if str(exc) == STORE_NO_SUCH_VERSION:
+                    continue                          # never landed: its old key is still the live one
+                # Unknown whether this version superseded the old key: refuse rather than skip (T-7897, P1).
+                self._audit_partial(r, caller, "store_unavailable", name_record_seat=True)
+                raise Refusal("acquisition_partial") from None
+            if not self._marker_matches(r, stored):
+                continue
+            ok = self._revoke_provider(r, recipe, r.prior_provider_key_id, caller, auth, grant, "superseded")
+            if ok:
+                previous = r.provider_revoke_state
+                r.provider_revoke_state = "old_revoked" if previous == "pending_old" else "late_store_old_revoked"
+                try:
+                    self._persist_acquisitions()
+                except OSError:
+                    # A later re-DELETE then finds the key gone; that 404 counts as success only because the loader
+                    # requires 404 in every lifecycle recipe's revoke status (T-7740 MED-1).
+                    r.provider_revoke_state, ok = previous, False
+            if not ok:
+                self._audit_partial(r, caller, "provider_revoke_outstanding", name_record_seat=True)
+                raise Refusal("acquisition_partial")
+
+    def _revoke_provider(self, rec: AcquisitionRecord, recipe, provider_id: str, caller: Caller,
+                         auth, grant, disposition: str, authority_commit=None) -> bool:
+        """One reviewed DELETE. The provider id is validated, non-secret metadata; no response bytes escape.
+        T-7740 H5: every outcome after the send leaves a `use` record, the failure records carry the true reason
+        (a provider 2xx whose critical use record cannot be written is `audit_unavailable`, never a provider
+        failure), and an unexpected exception type is a fixed `internal_error`, never an unaudited escape. False
+        always leaves the caller's record retryable; a retry that finds the key already gone accepts 404."""
+        if (not isinstance(provider_id, str) or recipe.provider_id_pattern is None
+                or recipe.provider_id_pattern.fullmatch(provider_id) is None
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", provider_id) is None):
+            return False
+        if authority_commit is not None and not self._valid_fetch_authority_commit(authority_commit, grant, auth):
+            return False
+        trace = {"sent": False, "status": None, "out": 0, "in": 0}
+
+        def failed(code: str) -> bool:
+            # Two independent non-critical rows: a failure in one (a bug, never I/O: a non-critical append does not
+            # raise) cannot suppress the other. A degraded auditor already refuses the next request at the gate.
+            event = "use" if trace["sent"] else "use_denied"
+            try:
+                self.audit.write(event, seat=caller.seat, uid=caller.uid, pid=caller.pid, cred=auth.ref,
+                                 method="DELETE", host=recipe.host, path=recipe.revoke_path_prefix,
+                                 query_keys=[], status=trace["status"], error=code, grant_id=grant.grant_id,
+                                 **self._use_guard_fields(event, auth.ref))
+            except Exception as exc:
+                log.error("provider revoke use audit failed: %s", type(exc).__name__)
+            try:
+                self.audit.write("acquisition_provider_revoke_failed", seat=caller.seat, uid=caller.uid,
+                                 pid=caller.pid, cred=rec.cred, operation=rec.operation,
+                                 acquisition_receipt_id=rec.acquisition_receipt_id, error=code,
+                                 upstream_status=trace["status"], provider_disposition=disposition,
+                                 record_seat=rec.seat, **self._fetch_audit(rec))
+            except Exception as exc:
+                log.error("provider revoke failure audit failed: %s", type(exc).__name__)
+            return False
+
+        try:
+            status, headers, body, pats = self._provider_delete_exchange(
+                recipe, recipe.revoke_path_prefix + provider_id, auth, grant, trace, authority_commit is not None)
+            blobs = [body] + [k.encode("latin-1", "replace") for k, _ in headers] + [v for _, v in headers]
+            if has_hit(blobs, pats):
+                self._on_reflection(seat=caller.seat, uid=caller.uid, pid=caller.pid, under=auth.ref,
+                                    grant=grant, side="response", plane="acquisition", method="DELETE",
+                                    host=recipe.host)
+                return failed("value_reflected")
+            if status not in recipe.revoke_status or any(k.lower() == "content-encoding" for k, _ in headers):
+                return failed("provider_revoke_failed")
+        except (Refusal, OSError, ssl.SSLError, _Wire, ValueError, http.client.HTTPException):
+            return failed("provider_revoke_failed")
+        except Exception as exc:                      # a bug or a hostile byte: fixed code only, never stringified
+            log.error("provider revoke failure: %s", type(exc).__name__)
+            return failed("internal_error")
+        try:
+            self.audit.write("use", critical=True, seat=caller.seat, uid=caller.uid, pid=caller.pid,
+                             cred=auth.ref, method="DELETE", host=recipe.host, path=recipe.revoke_path_prefix,
+                             query_keys=[], status=status, bytes_out=trace["out"], bytes_in=trace["in"],
+                             redactions=0, grant_id=grant.grant_id, **self._guard_fields(auth.ref))
+        except Refusal:
+            # The provider accepted the DELETE but its use record could not be written: fail closed (retryable)
+            # and say so truthfully. The retry's DELETE is answered 404 (already absent), which the loader requires
+            # in every lifecycle recipe's revoke status, and writes the full pair.
+            return failed("audit_unavailable")
+        self.audit.write("acquisition_provider_revoked", seat=caller.seat, uid=caller.uid, pid=caller.pid,
+                         cred=rec.cred, operation=rec.operation,
+                         acquisition_receipt_id=rec.acquisition_receipt_id,
+                         provider_disposition=disposition, record_seat=rec.seat, **self._fetch_audit(rec))
+        return True
+
+    def _provider_delete_exchange(self, recipe, path: str, auth, grant, trace: dict, committed: bool) -> tuple:
+        """The DELETE wire exchange: resolve, dial the checked address, TLS, send, read. -> (status, headers, body,
+        value patterns of the auth credential). A sent request is one counted use of the grant whatever follows
+        (T-7740 H5: the resume path used to count only a successful DELETE). Without an authority commit the
+        socket is bound to the grant's lease; with one, the committed transaction finishes off the lease."""
+        sock = None
+        try:
+            secret = self._read_value(auth, grant)
+            pats = build_patterns(secret, auth.fmt.replace("{value}", secret))
+            t0 = self._fetch_clock()
+            addrs = list(self._resolver(recipe.host, recipe.port))
+            if not self._all_public(addrs):
+                raise Refusal("address_denied")
+            timeout = min(float(recipe.timeout_s), self._upstream_timeout)
+            if not committed:
+                timeout = min(timeout, self._remaining(grant))
+            if timeout <= 0:
+                raise Refusal("lease_expired")
+            deadline = t0 + timeout
+
+            def left():
+                remaining = deadline - self._fetch_clock()
+                if remaining <= 0:
+                    raise _Wire("timeout")
+                return remaining
+
+            raw = self._acquisition_dial(recipe.host, recipe.port, addrs[0], left())
+            sock = raw
+            if not committed:
+                self._register(grant, raw)
+            raw.settimeout(left())
+            tls = self._ctx.wrap_socket(raw, server_hostname=recipe.host)
+            if not committed:
+                self._register(grant, tls, old=raw)
+            sock = tls
+            if not committed:
+                self._check_live(grant)
+            host_hdr = recipe.host if recipe.port == 443 else f"{recipe.host}:{recipe.port}"
+            head = (f"DELETE {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\n"
+                    "Accept-Encoding: identity\r\nConnection: close\r\nContent-Length: 0\r\n").encode("latin-1")
+            head += auth.header.encode("latin-1") + b": " + auth.fmt.replace(
+                "{value}", secret).encode("utf-8") + b"\r\n\r\n"
+            sock.settimeout(left())
+            sock.sendall(head)
+            trace["sent"], trace["out"] = True, len(head)
+            with self._lock:
+                grant.uses += 1
+                self._persist()
+            status, headers, body = self._read_response(sock, "DELETE", left(), limit=MAX_FETCH_RESPONSE)
+            trace["status"], trace["in"] = status, len(body)
+            if not committed:
+                self._check_live(grant)
+            return status, headers, body, pats
+        finally:
+            if sock is not None:
+                if not committed:
+                    with self._lock:
+                        grant.inflight.discard(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     @staticmethod
     def _acquisition_dial(host: str, port: int, address: str, timeout: float):
@@ -3442,7 +4371,34 @@ class CredentialProxy:
         except (ValueError, TypeError, AttributeError):
             return False
 
-    def _fetch_leg(self, recipe, params: dict, auth, grant, trace: dict) -> str:
+    def _send_fetch_authority_commit(self, grant, auth, sock, payload: bytes, trace: dict):
+        if grant is None:
+            sock.sendall(payload)
+            trace["sent"], trace["out"] = True, len(payload)
+            return None
+        # The fixed recipe bounds payload size, destination and socket timeout. Holding the proxy lock only
+        # across this small send linearizes lease cancellation against the authority commit: a completed revoke
+        # wins before this block, while a complete send detaches/counts before a later revoke can abort it.
+        # Response wait, extraction, store I/O and provider lifecycle work all happen after the lock is released.
+        with self._lock:
+            self._check_live(grant)
+            sock.sendall(payload)
+            trace["sent"], trace["out"] = True, len(payload)
+            grant.inflight.discard(sock)
+            grant.uses += 1
+            self._persist()
+            token = _FetchAuthorityCommit(_FETCH_AUTHORITY_SEAL, grant, auth.ref)
+            trace["authority_commit"] = token
+            return token
+
+    @staticmethod
+    def _valid_fetch_authority_commit(authority_commit, grant, auth) -> bool:
+        return (type(authority_commit) is _FetchAuthorityCommit
+                and authority_commit._seal is _FETCH_AUTHORITY_SEAL
+                and authority_commit.grant is grant
+                and auth is not None and authority_commit.auth_ref == auth.ref)
+
+    def _fetch_leg(self, recipe, params: dict, auth, grant, trace: dict) -> tuple:
         """The fixed upstream call and the extraction. Every failure is a fixed code or a closed-enum reason; a
         Refusal is raised outside any `except` block, so its __context__ never holds a response byte."""
         body = recipe.build_body(params)
@@ -3505,10 +4461,8 @@ class CredentialProxy:
                 sock = tls
                 if grant is not None:
                     self._check_live(grant)
-                trace["sent"] = True
                 sock.settimeout(left())
-                sock.sendall(head + body)
-                trace["out"] = len(head) + len(body)
+                self._send_fetch_authority_commit(grant, auth, sock, head + body, trace)
                 got = self._read_response(sock, recipe.method, left(), limit=MAX_FETCH_RESPONSE)
         except Refusal as r:
             refusal = r
@@ -3523,7 +4477,7 @@ class CredentialProxy:
                     sock.close()
                 except OSError:
                     pass
-        if grant is not None:
+        if grant is not None and not trace["sent"]:
             self._check_live(grant)
         if refusal is not None:
             raise Refusal(refusal.code, refusal.status)
@@ -3570,11 +4524,11 @@ class CredentialProxy:
         for p in params.values():
             if len(p.encode("utf-8")) >= 8 and has_hit([vb], build_patterns(p, p)):
                 raise self._fetch_refusal("value_echo")
-        if grant is not None:
-            with self._lock:
-                grant.uses += 1
-                self._persist()
-        return value
+        try:
+            provider_id = recipe.extract_provider_id(doc)
+        except _recipes_mod().ExtractError as exc:
+            raise self._fetch_refusal(exc.reason) from None
+        return value, provider_id, trace["authority_commit"]
 
     def _read_value(self, cred: Credential, grant: Grant, *, ssh: bool = False) -> str:
         try:
@@ -3939,9 +4893,25 @@ def _client_git_push(sock: str, args) -> int:
 
 
 def _client_main(args) -> int:
+    if args.cmd == "register-row":
+        try:
+            line = _verification_mod().draft_register_row(
+                acquisition=args.acquisition, service=args.service, address=args.address,
+                sender_domain=args.sender_domain, artifact_kind=args.artifact_kind, purpose=args.purpose,
+                seat=args.seat, session=args.session, created=args.created, paid=args.paid,
+                secret_location=args.secret_location,
+            )
+        except _verification_mod().PolicyError as exc:
+            print(f"credential_proxy: row rejected: {exc}", file=sys.stderr)
+            return 2
+        sys.stdout.write(line)
+        return 0
     sock = args.socket
     try:
-        if args.cmd == "acquire" and args.acquire_operation == "fetch":
+        if args.cmd == "verification":
+            status, payload = _client_call(sock, "POST", VERIFICATION_CONTROL_PATH,
+                                           {"acquisition": args.acquisition})
+        elif args.cmd == "acquire" and args.acquire_operation == "fetch":
             try:
                 params = json.loads(args.params)
             except ValueError:
@@ -3949,9 +4919,10 @@ def _client_main(args) -> int:
             if not isinstance(params, dict):
                 print("credential_proxy: --params must be a JSON object", file=sys.stderr)
                 return 2
-            status, payload = _client_call(sock, "POST", FETCH_CONTROL_PATH, {
+            body = {
                 "recipe": args.recipe, "operation": args.operation, "expected_version": args.expected_version,
-                "idempotency_key": args.idempotency_key, "params": params})
+                "idempotency_key": args.idempotency_key, "params": params}
+            status, payload = _client_call(sock, "POST", FETCH_CONTROL_PATH, body)
         elif args.cmd == "acquire":
             body = {"operation": args.acquire_operation, "cred": args.cred,
                     "expected_version": args.expected_version, "idempotency_key": args.idempotency_key}
@@ -4056,10 +5027,22 @@ def _build_from_config(cfg: dict):
         if not isinstance(cfg["acquisition_recipes"], str):
             raise PolicyError("config: acquisition_recipes must be a path")
         recipes = _recipes_mod().load_recipes(cfg["acquisition_recipes"], creds, forbidden_hosts=_store_hosts(cfg))
+    notify_approval_tier = cfg.get("notify_approval_tier", False)
+    if not isinstance(notify_approval_tier, bool):  # optional; turn on only after the T-7740 relay is deployed
+        raise PolicyError("config: notify_approval_tier must be true or false")
+    verifications = None
+    if cfg.get("verification_register") is not None:
+        if not isinstance(cfg["verification_register"], str):
+            raise PolicyError("config: verification_register must be a path")
+        try:
+            verifications = _verification_mod().load_register(cfg["verification_register"])
+        except _verification_mod().PolicyError as exc:
+            raise PolicyError(f"config: verification register rejected: {exc}") from None
     return CredentialProxy(creds, seats, store, state_dir=cfg["state_dir"], audit_path=cfg["audit"],
                            notify_dir=cfg["notify"], admin_uids=cfg.get("admin_uids", [0]), upstream_ssl_context=ctx,
                            upstream_timeout_s=float(cfg.get("upstream_timeout_s", 30.0)), templates=templates,
-                           runner_socket=runner_socket, runner_peer_uid=runner_peer_uid, recipes=recipes)
+                           runner_socket=runner_socket, runner_peer_uid=runner_peer_uid, recipes=recipes,
+                           verifications=verifications, notify_approval_tier=notify_approval_tier)
 
 
 def _serve_main(args) -> int:
@@ -4152,6 +5135,21 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--expected-version", type=int, required=True)
     p.add_argument("--replacement-receipt-id", required=True)
     p.add_argument("--idempotency-key", required=True)
+    verify = sub.add_parser("verification", help="read one bounded artifact for a pending acquisition (A-3)")
+    verify.add_argument("--socket", default=os.environ.get("PANTHEON_CREDPROXY_SOCKET", DEFAULT_PROXY_SOCKET))
+    verify.add_argument("acquisition")
+    draft = sub.add_parser("register-row", help="draft (never write) a hand-curated external-account row")
+    draft.add_argument("acquisition")
+    draft.add_argument("--service", required=True)
+    draft.add_argument("--address", required=True)
+    draft.add_argument("--sender-domain", required=True)
+    draft.add_argument("--artifact-kind", choices=("link", "code"), required=True)
+    draft.add_argument("--purpose", required=True)
+    draft.add_argument("--seat", required=True)
+    draft.add_argument("--session", required=True)
+    draft.add_argument("--created", required=True)
+    draft.add_argument("--paid", choices=("yes", "no"), required=True)
+    draft.add_argument("--secret-location", required=True)
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         return _serve_main(args)

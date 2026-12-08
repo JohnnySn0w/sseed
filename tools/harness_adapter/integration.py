@@ -37,7 +37,9 @@ class HarnessIntegration(Protocol):
     name: str
     communications_managed: bool
 
-    def build_adapter(self, binding: Any, *, harness_home: Path) -> PantheonHarnessAdapter:
+    def build_adapter(
+        self, binding: Any, *, harness_home: Path, disposable_stand_in: bool = False,
+    ) -> PantheonHarnessAdapter:
         ...
 
     def validate_launch_config(self, launch: HarnessLaunchConfig) -> None:
@@ -673,7 +675,9 @@ class _BaseIntegration:
 class ClaudeIntegration(_BaseIntegration):
     name = "claude"
 
-    def build_adapter(self, binding: Any, *, harness_home: Path) -> PantheonHarnessAdapter:
+    def build_adapter(
+        self, binding: Any, *, harness_home: Path, disposable_stand_in: bool = False,
+    ) -> PantheonHarnessAdapter:
         return ClaudeHarnessAdapter(
             binding.role,
             claude_home=harness_home,
@@ -755,12 +759,16 @@ class ClaudeIntegration(_BaseIntegration):
 class CodexIntegration(_BaseIntegration):
     name = "codex"
 
-    def build_adapter(self, binding: Any, *, harness_home: Path) -> PantheonHarnessAdapter:
+    def build_adapter(
+        self, binding: Any, *, harness_home: Path, disposable_stand_in: bool = False,
+    ) -> PantheonHarnessAdapter:
         return CodexHarnessAdapter(
             binding.role,
             codex_home=harness_home,
             mailbox_path=binding.mailbox,
             launch=binding.launch,
+            persona=binding.persona,
+            controller_route=not disposable_stand_in,
         )
 
     def prepare_launch(self, binding: Any, adapter: PantheonHarnessAdapter, *, cwd: Path) -> None:
@@ -856,7 +864,9 @@ class HermesIntegration(_BaseIntegration):
     name = "hermes"
     communications_managed = False  # no bot; receive-only mail (plan D-35/D-36)
 
-    def build_adapter(self, binding: Any, *, harness_home: Path) -> PantheonHarnessAdapter:
+    def build_adapter(
+        self, binding: Any, *, harness_home: Path, disposable_stand_in: bool = False,
+    ) -> PantheonHarnessAdapter:
         from tools.harness_adapter.hermes import HermesHarnessAdapter
 
         return HermesHarnessAdapter(

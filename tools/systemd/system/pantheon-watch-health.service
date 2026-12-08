@@ -1,0 +1,8 @@
+[Unit]
+Description=Pantheon watch Health1 exporter (dark T-6646 resource)
+ConditionPathExists=/run/pantheon/health1/watch-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/false
+NoNewPrivileges=yes

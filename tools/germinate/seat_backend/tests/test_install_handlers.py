@@ -279,6 +279,48 @@ def test_engine_id_owned_mkdir_root_receipt_rolls_back_through_the_real_local_ba
         assert top.is_dir()
 
 
+def _fleet_root_op(fs, desired=None):
+    group = MANIFEST.installer["fleet_usage"]["group"]
+    target = fs / MANIFEST.installer["fleet_usage"]["root"].lstrip("/")
+    return _eng_op(
+        "mkdir", op_id="fleet-usage_root", target=str(target),
+        desired=desired or {"mode": "3775", "owner": "root", "group": group},
+        provenance={"installer_privilege": "privileged-helper", "install_root": "/"},
+    )
+
+
+def test_t6810_fleet_usage_root_pre_image_accepts_only_the_manifest_pinned_desired(tmp_path):
+    """The pin is derived from the TRUSTED manifest in the bridge; a forged desired is refused."""
+    core, bridge, fs = _rerooted_bridge_core(tmp_path)
+    op = _fleet_root_op(fs)
+    Path(op.target).parent.mkdir(parents=True)
+    assert op.target not in bridge.allowed_roots  # never an allowed root
+    assert core.rollback_intent(op).before["nofollow_root"] == "/"
+    for desired in ({"mode": "0777", "owner": "nobody", "group": "nogroup"},
+                    {"mode": "2775", "owner": "claude", "group": MANIFEST.installer["fleet_usage"]["group"]}):
+        with pytest.raises(OperationFailed, match="outside allowed roots"):
+            core.rollback_intent(_fleet_root_op(fs, desired))
+
+
+def test_t6810_planned_retain_root_receipt_is_skipped_cleanly_and_forged_ones_refused(tmp_path):
+    core, bridge, fs = _rerooted_bridge_core(tmp_path, rec=LocalHostBackend())
+    op = _fleet_root_op(fs)
+    top = Path(op.target)
+    top.mkdir(parents=True)
+    receipt = MutationRecord(
+        "fleet-usage_root", "mkdir", str(top), _account("mason"), True,
+        {"state": "absent", "nofollow_root": str(fs)}, None,
+    )
+    assert core.can_rollback(receipt).ok
+    core.rollback_mutation(receipt)  # retained by design: no error, never removed
+    assert top.is_dir()
+    for forged in (dataclasses.replace(receipt, operation_id="fleet-usage_turns"),
+                   dataclasses.replace(receipt, operation_id="fleet-usage_bogus")):
+        with pytest.raises(OperationFailed, match="outside allowed roots"):
+            core.rollback_mutation(forged)
+        assert top.is_dir()
+
+
 def test_mkdir_pre_image_intent_and_owned_mkdir_is_lstat_only(tmp_path):
     core, bridge, fs = _rerooted_bridge_core(tmp_path)
     plain = _file_op("mkdir", fs, rel="newdir")
@@ -867,7 +909,7 @@ def _parity_run(tmp_path, kinds, *, persona="mason", seed=None, steps=("execute"
     handlers (core), on two identical tmp trees; return both sides for comparison."""
 
     sides = {}
-    for side in ("direct", "bridge"):
+    for side in ("direct", "agent_herald"):
         # ONE path for both sides (file contents embed it, so fingerprints compare); wiped between runs
         fs = Path(os.path.realpath(tmp_path)) / "fs"
         if fs.exists():
@@ -878,7 +920,7 @@ def _parity_run(tmp_path, kinds, *, persona="mason", seed=None, steps=("execute"
             seed(fs, persona)
         rec = Recorder()
         core = None
-        if side == "bridge":
+        if side == "agent_herald":
             core, _bridge, _ = _rerooted_bridge_core(tmp_path / "core", persona, rec=rec, fs=fs)
         roots = tuple(PI._derive_allowed_roots(MANIFEST, _account(persona), fs).split(","))
         ops = [
@@ -906,7 +948,7 @@ def _parity_run(tmp_path, kinds, *, persona="mason", seed=None, steps=("execute"
                 results.append((item.kind, step, _outcome(call, fs)))
         sides[side] = SimpleNamespace(results=results, tree=_tree(fs), log=_norm(rec.log, fs), events=sorted(rec.events), fs=fs, rec=rec,
                                       ids=[i.operation_id for i in ops], core=core, roots=roots, ops=ops)
-    return sides["direct"], sides["bridge"]
+    return sides["direct"], sides["agent_herald"]
 
 
 def _assert_parity(direct, bridge):
@@ -997,7 +1039,7 @@ def _rollback_scenario(tmp_path, side, drift, persona="mason"):
 @pytest.mark.parametrize("drift", [False, True], ids=["owned", "drifted"])
 def test_verify_and_rollback_parity_file(drift, tmp_path, fake_subprocess):
     want = _rollback_scenario(tmp_path, "direct", drift)
-    got = _rollback_scenario(tmp_path, "bridge", drift)
+    got = _rollback_scenario(tmp_path, "agent_herald", drift)
     assert got == want
     check = json.loads(want[2][1])
     assert check["classification"] == ("drifted" if drift else "owned")

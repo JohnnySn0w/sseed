@@ -572,6 +572,30 @@ apply_role_launch_config() {
 }
 apply_role_launch_config
 
+# T-7917: a controller launch passes `--session-id <uuid>` (the id the Chronicle archives at that
+# session's end). Replaying the captured argv verbatim would hand the NEW process the id of the session
+# that just ended; claude refuses an id that already has a transcript ("already in use"), which would
+# wedge the seat. Every replay therefore mints a fresh id: the flag's value is replaced in place (both
+# `--session-id <v>` and `--session-id=<v>`), and an argv without the flag is left byte-identical.
+# This legacy fallback never writes runtime.json, so the new id is not recorded (the seat's Chronicle
+# end keeps its pre-T-7917 claim key; the controller records ids only for ITS launches).
+argv_refresh_session_id() {
+  local i n=${#CAPTURED_ARGV[@]} new="" old=""
+  for (( i=0; i<n; i++ )); do
+    [[ "${CAPTURED_ARGV[i]}" == "--" ]] && break
+    if [[ "${CAPTURED_ARGV[i]}" == "--session-id" ]] && (( i + 1 < n )); then
+      [[ -n "$new" ]] || new="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || /usr/bin/python3 -c 'import uuid;print(uuid.uuid4())')"
+      old="${CAPTURED_ARGV[i+1]}"; CAPTURED_ARGV[i+1]="$new"; (( i++ ))
+    elif [[ "${CAPTURED_ARGV[i]}" == "--session-id="* ]]; then
+      [[ -n "$new" ]] || new="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || /usr/bin/python3 -c 'import uuid;print(uuid.uuid4())')"
+      old="${CAPTURED_ARGV[i]#*=}"; CAPTURED_ARGV[i]="--session-id=$new"
+    fi
+  done
+  [[ -n "$new" ]] && log "launch config: argv --session-id $old -> $new (a replay never reuses the ended session's id)"
+  return 0
+}
+argv_refresh_session_id
+
 # ---------------------------------------------------------------------------
 # T-3937: build the shared-cargo-target launcher wrapper for echo-building seats.
 # The wrapper runs BEFORE the captured claude and, in ONE place, (a) sets umask 002
@@ -755,7 +779,7 @@ fi
 # ---------------------------------------------------------------------------
 # Steps 2-4: handoff prompt + mtime ack (skipped under --skip-ack).
 # ---------------------------------------------------------------------------
-PROMPT_TEXT="[ctxfill graceful relaunch] Please write a fresh $HANDOFF_FILE capturing your live state (active ticket, in-flight arc, next actions) NOW — your session is about to be cycled to reclaim context. Finish the current thought, write the handoff, and stop; a successor will read it on boot. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
+PROMPT_TEXT="[ctxfill graceful relaunch] Please write a fresh $HANDOFF_FILE capturing your live state (active ticket, in-flight arc, next actions) NOW — your session is about to be cycled to reclaim context. Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. Finish the current thought, write the handoff, and stop; a successor will read it on boot. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
 HANDOFF_FRESH=0   # T-4088: 1 only on a witnessed ack — the resume kick warns the successor otherwise
 
 if [[ "$SKIP_ACK" == "1" ]]; then

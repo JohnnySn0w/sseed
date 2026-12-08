@@ -24,7 +24,7 @@ plus gitignored operational files (.env, vendor, release binary) intact.
 
 ## Why this is distinct from the dispatch-cwd pin
 
-`reference_reviewer_cwd_tmp_worktree_dispatch` covers the SPAWN inheriting a
+`../sop/standard/staging-a-worker-dispatch.md` covers the SPAWN inheriting a
 wrong cwd. Here the cwd was right and verified — the drift came from the
 worker composing absolute paths from the repo's canonical location (its
 training-data-shaped default) instead of its verified toplevel. Pre-flight is

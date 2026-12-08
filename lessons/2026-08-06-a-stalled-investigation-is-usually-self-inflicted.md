@@ -31,7 +31,7 @@ dark boots produced **no MCP log at all**, which means *never spawned*, not *spa
 — a different mechanism with a different fix. The fix arrived only when Recovery stopped fixing the
 theory and **read the actual server log**. → *A theory you can't point at a log line for is a
 guess. Grounding a guess in a fresh "proof" (our 3/3) makes it more dangerous, not less.* (Reinforces
-`feedback_isolating_test_before_root_cause_claim` and `lessons/2026-07-28-name-the-other-hypothesis`.)
+the isolating-test rule and `lessons/2026-07-28-name-the-other-hypothesis`.)
 
 **2. Verifying a proxy, not the capability.** Two separate proxy-checks lied:
 - The "3/3 determinism proof" checked for a **sustained `bun` child process**, never the reply
@@ -88,4 +88,4 @@ theory.
 - `lessons/2026-07-23-proxy-vs-defining-surface-synthesis.md` — mode 2's prior form.
 - `sop/standard/plan-first-dispatch.md` §Evidence map (T-2528) — the up-front discipline that
   forces a claim→source→falsification map, which is mode 1 caught before execution.
-- `feedback_isolating_test_before_root_cause_claim` — the falsifying-test memory this generalises.
+- The per-seat isolating-test rule (run a falsifying test before a root-cause claim): what this generalises.

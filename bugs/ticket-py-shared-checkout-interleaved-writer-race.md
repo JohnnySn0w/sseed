@@ -20,7 +20,7 @@ domain: pantheon, ticket.py, git, race-condition, shared-checkout, tooling
 
 **Posture:** accept-and-monitor. The race window is small (filer runs weekly + on watch actuation; HO batches are occasional) and the failure is loud-on-next-op, not silent. If frequency rises, the structural fix is a lockfile in ticket.py around the add/commit/push critical section (same shape as the mailbox `.consumer.lock`).
 
-**Related:** `reference_ticket_wip_cap_serializes_claims` memory pin (verify every end-state — this is why); `../sop/standard/ticket-flow.md` §Git-mutation discipline prescribes reset-to-origin and re-run as the original actor on a suspected interleave; when local==origin and only the tree is half-staged, the lighter sweep above suffices.
+**Related:** verify every end-state; `../sop/standard/ticket-flow.md` §Git-mutation discipline prescribes reset-to-origin and re-run as the original actor on a suspected interleave; when local==origin and only the tree is half-staged, the lighter sweep above suffices.
 
 ## Keywords
 

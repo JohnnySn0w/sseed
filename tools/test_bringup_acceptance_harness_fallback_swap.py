@@ -68,6 +68,7 @@ from tools.bringup_acceptance.types import (
     TargetInventory,
 )
 from tools.submit_verify import ready_for_submission
+from tools.test_codex_adapter_stand_in_route import enabled_route_home_patch
 
 
 def _skip_unless_disposable_tmux_available(test: unittest.TestCase) -> None:
@@ -518,6 +519,16 @@ class LiveKickDisposableScopeLiveTests(unittest.TestCase):
                 check=False, capture_output=True, text=True,
             )
             self.assertNotEqual(has_session.returncode, 0)
+
+    def test_stand_in_ignores_enabled_controller_route(self) -> None:
+        # T-6886: codex-seat condition (ENABLED route on the home) on any seat.
+        with tempfile.TemporaryDirectory() as tmp, enabled_route_home_patch(Path(tmp) / "h"):
+            work_root = Path(tmp) / "live-kick"
+            with _provenance_patch():
+                evidence = run_live_kick_lands_executes(
+                    work_root=work_root, account=getpass.getuser())
+            self.assertEqual(evidence["mode"], harness_fallback_swap._LIVE_KICK_MODE_STAND_IN)
+            self.assertEqual(evidence["completed_transition"]["phase"], "completed")
 
     def test_teardown_runs_even_when_ack_fails_mid_sequence(self) -> None:
         account = getpass.getuser()

@@ -64,6 +64,9 @@ unset SEND_KEYS_ALLOW_DIALOG_ENTER
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUBMIT_VERIFY_PY="${SUBMIT_VERIFY_PY:-$SCRIPT_DIR/submit_verify.py}"
+CODEX_POST_SEND_PY="${CODEX_POST_SEND_PY:-$SCRIPT_DIR/codex_post_send.py}"  # T-7503
+CODEX_GUARD_BUDGET_S="${CODEX_GUARD_BUDGET_S:-5}"   # T-7503 r2: total guard time (< activity_monitor's 10s)
+CODEX_GUARD_CHECK_TIMEOUT_S="${CODEX_GUARD_CHECK_TIMEOUT_S:-2}"  # T-7503 r2: per-look bound
 
 # ---------------------------------------------------------------------------
 # Constants (inherit from environment if set — allows test overrides).
@@ -216,7 +219,7 @@ _sks_exact_pane() {
   esac
 }
 
-send_keys_submit() {
+_sks_send_core() {
   local pane="$1" text="$2" harness="${3:-$HARNESS}" socket="${4:-$TMUX_SOCKET_NAME}"
   local tpane; tpane="$(_sks_exact_pane "$pane")"
   local attempt pane_text verdict last_check="none"
@@ -449,6 +452,93 @@ send_keys_submit() {
   # on the ack. rc 1 would hard-fail them (exit 3).
   [[ "$last_check" == "pending" || "$last_check" == "empty" ]] && return 2
   return 1
+}
+
+# T-7503: the shared post-send guard. For a codex pane, a send that the needle check read as
+# submitted can still leave our text in the composer (an overflowing paste has no glyph row or
+# footer in view, so submit_verify.py sees no composer; the 3-row poke case false-passed too).
+# codex_post_send.py reads an ESCAPED capture and answers ok | resend-enter | stuck:<why>.
+# ONE more Enter per send, only when the composer holds our text and nothing else and no modal or
+# busy shape is on screen; still stuck afterwards -> rc 2 (unconfirmed), so the caller alerts or
+# defers. A guard that cannot run or read casts no vote (the earlier verdict stands, with a WARNING).
+# Skipped for the boot-dialog dismiss (SEND_KEYS_ALLOW_DIALOG_ENTER=1): it Enters by design.
+_sks_post_send_check() {
+  local tpane="$1" text="$2" socket_args_name="$3"
+  local -n _sks_args="$socket_args_name"
+  local verdict rc=0
+  [[ "$(tmux "${_sks_args[@]}" display-message -p -t "$tpane" '#{pane_in_mode}' 2>/dev/null || echo 1)" == "0" ]] \
+    || { printf 'ok'; return 0; }
+  # Each check is bounded (CODEX_GUARD_CHECK_TIMEOUT_S, default 2s): the caller (activity_monitor: 10s) bounds the whole send.
+  verdict="$(tmux "${_sks_args[@]}" capture-pane -t "$tpane" -p -e 2>/dev/null \
+    | timeout "$CODEX_GUARD_CHECK_TIMEOUT_S" python3 "$CODEX_POST_SEND_PY" --text "$text" 2>/dev/null)" || rc=$?
+  if (( rc != 0 )) || [[ -z "$verdict" ]]; then
+    echo "[send_keys_submit] WARNING: codex post-send guard could not run (rc=$rc); keeping the earlier verdict [T-7503]" >&2
+    printf 'ok'
+    return 0
+  fi
+  printf '%s' "$verdict"
+}
+
+# T-7503 r2: the whole guard (looks, settle sleeps, the extra Enter, the polls after it) stays inside
+# CODEX_GUARD_BUDGET_S (default 5s) so the stuck path returns before activity_monitor's 10s subprocess
+# timeout; the budget is checked before every look and before the keypress.
+_sks_guard_over_budget() {  # _sks_guard_over_budget <start_us> <budget_us>
+  local now; _sks_now_us now
+  (( now - $1 >= $2 ))
+}
+
+_sks_codex_post_send_guard() {
+  local pane="$1" text="$2" socket="$3"
+  local tpane; tpane="$(_sks_exact_pane "$pane")"
+  local -a tmux_socket_args=()
+  [[ -n "$socket" ]] && tmux_socket_args=(-L "$socket")
+  [[ -f "$CODEX_POST_SEND_PY" ]] || return 0
+  local start_us budget_us=0 verdict poll
+  _sks_now_us start_us
+  _sks_usec "$CODEX_GUARD_BUDGET_S" budget_us || budget_us=5000000
+  verdict="$(_sks_post_send_check "$tpane" "$text" tmux_socket_args)"
+  [[ "$verdict" == "ok" ]] && return 0
+  if [[ "$verdict" != "resend-enter" ]]; then
+    echo "[send_keys_submit] ERROR: submit unconfirmed: codex composer still holds our text (${verdict}); NOT pressing Enter (pane $pane) [T-7503]" >&2
+    return 2
+  fi
+  # One unsettled look is not enough (a slow repaint reads as resend-enter, and a dialog can open
+  # in the gap): settle, look again, and press only on a SECOND resend-enter, the look taken
+  # immediately before the keypress (the T-5380 r2 / T-4832 rule).
+  sleep "$INJECT_ENTER_DELAY"
+  if _sks_guard_over_budget "$start_us" "$budget_us"; then
+    echo "[send_keys_submit] ERROR: submit unconfirmed: codex guard budget (${CODEX_GUARD_BUDGET_S}s) spent before the extra Enter; NOT pressing it (pane $pane) [T-7503]" >&2
+    return 2
+  fi
+  verdict="$(_sks_post_send_check "$tpane" "$text" tmux_socket_args)"
+  [[ "$verdict" == "ok" ]] && return 0   # a late repaint: the earlier Enter landed
+  if [[ "$verdict" != "resend-enter" ]]; then
+    echo "[send_keys_submit] ERROR: submit unconfirmed: codex composer still holds our text (${verdict}); NOT pressing Enter (pane $pane) [T-7503]" >&2
+    return 2
+  fi
+  echo "[send_keys_submit] codex composer still holds our text after Enter (two looks); pressing Enter once more [T-7503]" >&2
+  if ! tmux "${tmux_socket_args[@]}" send-keys -t "$tpane" Enter; then
+    echo "[send_keys_submit] ERROR: tmux send-keys (Enter) failed for pane $pane" >&2
+    return 1
+  fi
+  for (( poll=0; poll<=LATE_CONFIRM_POLLS; poll++ )); do
+    sleep "$INJECT_ENTER_DELAY"
+    verdict="$(_sks_post_send_check "$tpane" "$text" tmux_socket_args)"
+    [[ "$verdict" == "ok" ]] && return 0
+    [[ "$verdict" == "resend-enter" ]] || break
+    _sks_guard_over_budget "$start_us" "$budget_us" && break
+    sleep "$LATE_CONFIRM_POLL_S"
+  done
+  echo "[send_keys_submit] ERROR: prompt submit unconfirmed after one extra Enter: codex composer still holds our text (${verdict}) (pane $pane) [T-7503]" >&2
+  return 2
+}
+
+send_keys_submit() {
+  local rc=0
+  _sks_send_core "$@" || rc=$?
+  (( rc == 0 )) || return "$rc"
+  [[ "${3:-$HARNESS}" == "codex" && "${SEND_KEYS_ALLOW_DIALOG_ENTER:-0}" != "1" ]] || return 0
+  _sks_codex_post_send_guard "$1" "$2" "${4:-$TMUX_SOCKET_NAME}"
 }
 
 # ---------------------------------------------------------------------------

@@ -226,7 +226,7 @@ def _start(binding, *, replace: bool, server_pid=123):
     order: list[str] = []
     completed = mock.Mock(returncode=0, stdout="", stderr="")
 
-    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False):
+    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False, incoming=False):
         order.append(f"hook:{cause}")
         return {"status": "ok", "closed_pipe": True}
 
@@ -252,7 +252,8 @@ def _start(binding, *, replace: bool, server_pid=123):
 @pytest.mark.parametrize("replace", [True, False])
 def test_h1_archives_before_the_respawn_and_rearms_after(tmp_path, replace):
     order = _start(_binding(tmp_path), replace=replace)
-    assert order == ["hook:start", "tmux:respawn-pane", "rearm:True"]
+    # T-7639: one read-only pane probe (is a live codex wrapper there to stop first?) precedes the archive
+    assert order == ["tmux:display-message", "hook:start", "tmux:respawn-pane", "rearm:True"]
 
 
 def test_h1_is_byte_identical_tmux_when_hooks_are_off(tmp_path):
@@ -268,7 +269,8 @@ def test_h1_is_byte_identical_tmux_when_hooks_are_off(tmp_path):
         codex_adapter_module, "ensure_model_migration_prompts_hidden"
     ), mock.patch.object(codex_adapter_module, "ensure_worker_guard_hook"):
         rc._start_runtime(binding, _Adapter(binding), replace=False)
-    assert [c.args[0] for c in run.call_args_list] == ["respawn-pane"]
+    # T-7639: plus the one read-only pane probe; the hooks still add no tmux traffic
+    assert [c.args[0] for c in run.call_args_list] == ["display-message", "respawn-pane"]
     helper.assert_not_called()
 
 
@@ -300,7 +302,7 @@ def test_h2_archives_after_the_supervised_session_ends(tmp_path, outcome, cause)
         seen.append(("block",))
         return outcome
 
-    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False):
+    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False, incoming=False):
         seen.append(("hook", cause, stage_if_dead))
 
     with mock.patch.object(rc, "_session_chronicle_end", side_effect=hook):
@@ -329,7 +331,7 @@ def _start_with(binding, *, pid_in_scope=True, server_pid=123, returncode=0, rep
     order: list[str] = []
     completed = mock.Mock(returncode=returncode, stdout="", stderr="respawn failed")
 
-    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False):
+    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False, incoming=False):
         order.append(f"hook:{cause}")
         return {"status": "ok", "closed_pipe": True}
 
@@ -367,7 +369,7 @@ def test_m2_a_refused_preflight_never_touches_the_old_session(tmp_path):
 def test_m2_a_failed_respawn_gives_the_old_session_its_tap_back(tmp_path):
     order, error = _start_with(_binding(tmp_path), returncode=1)
     assert error is not None
-    assert order == ["hook:start", "tmux:respawn-pane", "rearm:True"]
+    assert order == ["tmux:display-message", "hook:start", "tmux:respawn-pane", "rearm:True"]  # T-7639 probe first
 
 
 def test_m2_no_server_reconciles_after_its_preflight(tmp_path):
@@ -466,7 +468,7 @@ def _t6158_one_cycle(tmp_path, monkeypatch, *, block_result, plant_during_start)
         return (rc.RuntimeStart(rc.TMUX_RUNTIME_SCOPE_UNIT, False),
                 rc.RuntimeHandle(b.launch, b.controller.tmux, None, rc._utc_now()))
 
-    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False):
+    def hook(b, *, cause, context=None, state_root=None, stage_if_dead=False, incoming=False):
         causes.append(cause)
 
     with mock.patch.object(rc, "_session_chronicle_end", side_effect=hook):
@@ -503,3 +505,174 @@ def test_t6158_the_seat_sleep_outcome_path_still_chronicles_sleep(tmp_path, monk
     assert causes == ["sleep"]
     assert attempt["outcome"] == "success" and not attempt.get("failure_class")
     assert "controller_observed_seat_sleep" in events
+
+
+# ------------------------------------------------------------------ T-7917: the OUTGOING identity
+def _write_runtime_record(root: Path, **doc) -> Path:
+    path = rc._persona_state("recovery", root) / "runtime.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"persona": "recovery", **doc}))
+    return path
+
+
+def _h1_argv(binding, root, hooks_on_calls, *, incoming=True) -> list[str]:
+    rc._session_chronicle_end(binding, cause="start", state_root=root, incoming=incoming)
+    return hooks_on_calls[-1][0]
+
+
+def _flag(argv: list[str], name: str) -> str | None:
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def test_h1_claude_to_codex_passes_the_outgoing_claude_identity_not_the_incoming_codex(tmp_path, hooks_on):
+    calls, _ = hooks_on
+    _write_runtime_record(tmp_path, harness="claude", launch_cwd="/home/x/pantheon-config",
+                          native_session_ids=["7c1e7d1e-0a5c-4d6e-9d2a-0c1a2b3c4d5e"])
+    argv = _h1_argv(_binding(tmp_path, harness="codex"), tmp_path, calls)
+    assert _flag(argv, "--harness") == "claude"
+    assert _flag(argv, "--cwd") == "/home/x/pantheon-config"
+    assert str(tmp_path) not in (_flag(argv, "--cwd"),)
+
+
+def test_h1_codex_to_claude_passes_the_outgoing_codex_identity(tmp_path, hooks_on):
+    calls, _ = hooks_on
+    _write_runtime_record(tmp_path, harness="codex", launch_cwd="/home/x/codex-cwd",
+                          native_session_ids=["019b0000-1111-7222-8333-444455556666"])
+    argv = _h1_argv(_binding(tmp_path, harness="claude"), tmp_path, calls)
+    assert _flag(argv, "--harness") == "codex" and _flag(argv, "--cwd") == "/home/x/codex-cwd"
+
+
+def test_h1_legacy_record_keeps_the_incoming_cwd_only_when_the_harness_is_unchanged(tmp_path, hooks_on):
+    calls, _ = hooks_on
+    _write_runtime_record(tmp_path, harness="claude")  # a record from before T-7917: no launch_cwd
+    same = _h1_argv(_binding(tmp_path, harness="claude"), tmp_path, calls)
+    assert _flag(same, "--harness") == "claude" and _flag(same, "--cwd") == str(tmp_path)
+    across = _h1_argv(_binding(tmp_path, harness="codex"), tmp_path, calls)
+    assert _flag(across, "--harness") == "claude" and "--cwd" not in across
+
+
+def test_h1_without_any_record_names_no_harness_or_cwd(tmp_path, hooks_on):
+    calls, _ = hooks_on
+    argv = _h1_argv(_binding(tmp_path, harness="codex"), tmp_path, calls)
+    assert "--harness" not in argv and "--cwd" not in argv
+
+
+def test_h2_still_passes_the_ending_binding_identity(tmp_path, hooks_on):
+    calls, _ = hooks_on
+    _write_runtime_record(tmp_path, harness="codex", launch_cwd="/elsewhere")  # possibly stale: H2 ignores it
+    argv = _h1_argv(_binding(tmp_path, harness="claude"), tmp_path, calls, incoming=False)
+    assert _flag(argv, "--harness") == "claude" and _flag(argv, "--cwd") == str(tmp_path)
+
+
+# ------------------------------------------------------------------ T-7917: the id recorded at start
+def _launch_claude_argv(binding) -> tuple[tuple[str, ...], "rc.RuntimeStart"]:
+    seen: dict[str, tuple[str, ...]] = {}
+
+    def start_new_server(target, *, cwd, command_argv, scope_unit, account_home, context=None):
+        seen["argv"] = tuple(command_argv)
+        return mock.Mock(returncode=0, stderr="", stdout="")
+
+    with mock.patch.object(rc, "_default_tmux_server_pid", return_value=None), mock.patch.object(
+        rc, "_prepare_runtime_scope"
+    ), mock.patch.object(rc, "_start_new_server_in_scope", side_effect=start_new_server):
+        started = rc._start_runtime(binding, _Adapter(binding), replace=False)
+    return seen["argv"], started
+
+
+def test_claude_launch_argv_session_id_equals_the_recorded_id(tmp_path):
+    import uuid as _uuid
+
+    binding = _binding(tmp_path, harness="claude")
+    argv, started = _launch_claude_argv(binding)
+    sid = argv[argv.index("--session-id") + 1]
+    assert str(_uuid.UUID(sid)) == sid and started.native_session_id == sid
+    boundary = rc._utc_now()
+    prov = rc.RuntimeSourceProvenance("rev", {}, "sha", boundary, boundary)
+    handle = rc.RuntimeHandle(binding.launch, binding.controller.tmux, None, boundary)
+    assert rc._persist_runtime_record_on_launch(
+        binding, started, handle, boundary_at=boundary, state_root=tmp_path,
+        provenance_fn=lambda **kw: prov) == "persisted"
+    record = json.loads((rc._persona_state("recovery", tmp_path) / "runtime.json").read_text())
+    assert record["native_session_ids"] == [sid] and record["launch_cwd"] == str(tmp_path)
+
+
+def test_every_launch_mints_a_fresh_session_id(tmp_path):
+    """claude refuses an id that already has a transcript: a respawn, a retry after a failed readiness
+    check and a fallback return all launch through _start_runtime, which mints per call."""
+    binding = _binding(tmp_path, harness="claude")
+    ids = {_launch_claude_argv(binding)[1].native_session_id for _ in range(3)}
+    assert len(ids) == 3 and None not in ids
+
+
+def test_codex_launch_carries_no_session_id_flag_and_no_minted_id(tmp_path):
+    binding = _binding(tmp_path, harness="codex")
+    argv, started = _launch_claude_argv(binding)
+    assert "--session-id" not in argv and started.native_session_id is None
+
+
+def test_codex_appserver_thread_id_is_recorded_once_ready(tmp_path):
+    binding = _binding(tmp_path, harness="codex")
+    adapter = mock.Mock()
+    adapter.appserver_ready_thread_id.return_value = "019b0000-1111-7222-8333-444455556666"
+    start = rc.RuntimeStart(rc.TMUX_RUNTIME_SCOPE_UNIT, False)
+    assert rc._native_session_ids_for_record(
+        binding, start, state_root=tmp_path, adapter=adapter) == ["019b0000-1111-7222-8333-444455556666"]
+    assert rc._with_ready_native_session_id(start, adapter).native_session_id == "019b0000-1111-7222-8333-444455556666"
+    adapter.appserver_ready_thread_id.return_value = None  # TUI codex / receipt not valid
+    assert rc._native_session_ids_for_record(binding, start, state_root=tmp_path, adapter=adapter) == []
+
+
+def test_attach_carries_the_prior_records_ids_only_for_the_same_runtime(tmp_path):
+    binding = _binding(tmp_path, harness="claude")
+    attached = rc.RuntimeStart(rc.TMUX_RUNTIME_SCOPE_UNIT, False, attached=True)
+    boundary = rc._utc_now()
+    prov = rc.RuntimeSourceProvenance("rev", {}, "sha", boundary, boundary)
+    handle = rc.RuntimeHandle(binding.launch, binding.controller.tmux, None, boundary)
+    argv, started = _launch_claude_argv(binding)
+    rc._persist_runtime_record_on_launch(binding, started, handle, boundary_at=boundary,
+                                         state_root=tmp_path, provenance_fn=lambda **kw: prov)
+    assert rc._native_session_ids_for_record(binding, attached, state_root=tmp_path) == [started.native_session_id]
+    other = _binding(tmp_path, harness="codex")  # the record is another runtime's: nothing carried
+    assert rc._native_session_ids_for_record(other, attached, state_root=tmp_path) == []
+
+
+# ------------------------------------------------------------------ T-7917: reconcile
+def test_reconcile_ids_come_from_the_live_process_argv_first():
+    sid = "7c1e7d1e-0a5c-4d6e-9d2a-0c1a2b3c4d5e"
+    binding = _binding(Path("/nonexistent-t7917"), harness="claude")
+    assert rc._reconciled_native_session_ids(
+        binding, {}, ["claude", "--session-id", sid], 1, proc_root=Path("/nonexistent")) == [sid]
+    assert rc._reconciled_native_session_ids(
+        binding, {}, ["claude", f"--session-id={sid}"], 1, proc_root=Path("/nonexistent")) == [sid]
+    assert rc._argv_session_id(["claude", "--", "--session-id", sid]) is None
+    assert rc._argv_session_id(["claude", "--session-id", "not-a-uuid"]) is None
+
+
+def _fake_proc(root: Path, pid: int, *, started_at: datetime, btime: int = 1_000_000) -> None:
+    ticks = int((started_at.timestamp() - btime) * os.sysconf("SC_CLK_TCK"))
+    (root / str(pid)).mkdir(parents=True)
+    fields = ["S"] + ["0"] * 18 + [str(ticks)] + ["0"] * 5
+    (root / str(pid) / "stat").write_text(f"{pid} (claude) " + " ".join(fields) + "\n")
+    (root / "stat").write_text(f"cpu 0 0 0\nbtime {btime}\n")
+
+
+def test_reconcile_carries_prior_ids_only_when_the_record_postdates_the_process(tmp_path):
+    binding = _binding(tmp_path, harness="claude")
+    target = rc._target_text(binding.controller.tmux)
+    proc_started = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    _fake_proc(tmp_path, 4242, started_at=proc_started)
+    prior = {"harness": "claude", "tmux_target": target, "native_session_ids": ["abcd-1234"],
+             "started_at": rc._iso(proc_started + timedelta(seconds=3))}
+    # same runtime (config drift): the record was written after this process started
+    assert rc._reconciled_native_session_ids(binding, prior, ["claude"], 4242, proc_root=tmp_path) == ["abcd-1234"]
+    # an EARLIER process's record predates it: unproven
+    old = {**prior, "started_at": rc._iso(proc_started - timedelta(hours=2))}
+    assert rc._reconciled_native_session_ids(binding, old, ["claude"], 4242, proc_root=tmp_path) is None
+    # another harness, another target, no ids, or an unreadable process start prove nothing
+    assert rc._reconciled_native_session_ids(binding, {**prior, "harness": "codex"}, ["claude"], 4242,
+                                             proc_root=tmp_path) is None
+    assert rc._reconciled_native_session_ids(binding, {**prior, "tmux_target": "x:y.0"}, ["claude"], 4242,
+                                             proc_root=tmp_path) is None
+    assert rc._reconciled_native_session_ids(binding, {**prior, "native_session_ids": []}, ["claude"], 4242,
+                                             proc_root=tmp_path) is None
+    assert rc._reconciled_native_session_ids(binding, prior, ["claude"], 9999, proc_root=tmp_path) is None

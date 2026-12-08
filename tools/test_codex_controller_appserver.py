@@ -224,6 +224,44 @@ def _pid_alive(pid: int) -> bool:
     return stat.rpartition(")")[2].split()[0] != "Z"
 
 
+def _proc_stat(pid: int):
+    """(state, ppid, pgrp, sid, starttime) for ``pid`` or None when it is gone."""
+    try:
+        tail = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        return tail[0], int(tail[1]), int(tail[2]), int(tail[3]), int(tail[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _proc_table() -> dict[int, tuple]:
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            stat = _proc_stat(int(entry.name))
+            if stat is not None:
+                table[int(entry.name)] = stat
+    return table
+
+
+def _descendant_pids(table: dict[int, tuple], root: int) -> list[int]:
+    """Transitive children of ``root`` by the ppid chain (any session/group)."""
+    children: dict[int, list[int]] = {}
+    for pid, stat in table.items():
+        children.setdefault(stat[1], []).append(pid)
+    found, queue = [], [root]
+    while queue:
+        for pid in children.get(queue.pop(), ()):
+            found.append(pid)
+            queue.append(pid)
+    return found
+
+
+def _alive_identity(pid: int, starttime: int) -> bool:
+    """True while exactly this (pid, starttime) process runs; zombies and reuse are dead."""
+    stat = _proc_stat(pid)
+    return stat is not None and stat[0] != "Z" and stat[4] == starttime
+
+
 class _GuardTerminated(BaseException):
     """SIGTERM delivered to the guard; unwinds into the cleanup ``finally``."""
 
@@ -262,6 +300,55 @@ def _guard_reap_child(child: subprocess.Popen) -> None:
             pass
 
 
+def _guard_reap_tree(child: subprocess.Popen, guard_pid: int) -> bool:
+    """TERM then KILL every live descendant of the guard, whatever its session.
+
+    The guard is a child subreaper, so descendants orphaned by a dying wrapper
+    reparent to it and stay in the ppid closure.  Each signal goes through a
+    pidfd opened before the (pid, starttime) re-check, so a recycled pid is never
+    signalled.  Non-direct zombies are reaped one pid at a time: waitpid(-1) could
+    steal the direct child's status from ``child`` (Popen would then report 0).
+    Returns True once no descendant remains.
+    """
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + 2
+        signalled: set[tuple[int, int]] = set()
+        while True:
+            table = _proc_table()
+            members = _descendant_pids(table, guard_pid)
+            for pid in members:
+                if table[pid][0] == "Z" and pid != child.pid and table[pid][1] == guard_pid:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+            child.poll()
+            live = [pid for pid in members if table[pid][0] != "Z"]
+            if not live:
+                return True
+            for pid in live:
+                key = (pid, table[pid][4])
+                if key in signalled:
+                    continue
+                signalled.add(key)
+                try:
+                    fd = os.pidfd_open(pid, 0)
+                except OSError:
+                    continue
+                try:
+                    current = _proc_stat(pid)
+                    if current is not None and current[4] == table[pid][4]:
+                        signal.pidfd_send_signal(fd, sig)
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+    return False
+
+
 def _fixture_guard_main(config_json: str, lease_fd: int, ready_fd: int) -> int:
     """Own one real fixture subprocess until its creating test process disappears.
 
@@ -275,7 +362,13 @@ def _fixture_guard_main(config_json: str, lease_fd: int, ready_fd: int) -> int:
     cleanup_paths = [Path(raw).resolve() for raw in config.get("cleanup_paths", [])]
     if any(path == temp_root or temp_root not in path.parents for path in cleanup_paths):
         raise ValueError("fixture cleanup path must be a child of the temporary directory")
+    own_tree = bool(config.get("own_tree"))
     child = None
+    if own_tree:
+        import ctypes
+        # PR_SET_CHILD_SUBREAPER: orphaned descendants reparent to this guard.
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError("PR_SET_CHILD_SUBREAPER failed")
     # The guard shares the test parent's process group, so a terminal Ctrl-C or
     # a group kill reaches it; cleanup must still run (SIGINT) or be reachable
     # (SIGTERM unwinds into the finally below).
@@ -296,8 +389,9 @@ def _fixture_guard_main(config_json: str, lease_fd: int, ready_fd: int) -> int:
         os.write(ready_fd, (json.dumps({
             "guard_pid": os.getpid(), "child_pid": child.pid,
         }, sort_keys=True) + "\n").encode())
-        os.close(ready_fd)
-        ready_fd = -1
+        if not own_tree:
+            os.close(ready_fd)
+            ready_fd = -1
         while child.poll() is None:
             readable, _, _ = select.select([lease_fd], [], [], 0.05)
             if not readable:
@@ -312,8 +406,17 @@ def _fixture_guard_main(config_json: str, lease_fd: int, ready_fd: int) -> int:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         # Reap the child BEFORE removing its tree, on every exit path.
         if child is not None:
+            if own_tree:
+                _guard_reap_tree(child, os.getpid())
             _guard_reap_child(child)
         if ready_fd >= 0:
+            if own_tree and child is not None:
+                # Carry the child's real termination status to the proxy (-sig stays -sig).
+                try:
+                    os.write(ready_fd, (json.dumps(
+                        {"child_returncode": child.returncode}) + "\n").encode())
+                except OSError:
+                    pass
             try:
                 os.close(ready_fd)
             except OSError:
@@ -335,7 +438,8 @@ def _fixture_guard_main(config_json: str, lease_fd: int, ready_fd: int) -> int:
 class _OrphanSafeFixtureProcess:
     """Popen-shaped test helper whose lease cleanup survives parent death."""
 
-    def __init__(self, argv, *, cwd: Path, cleanup_paths=(), env=None, stdout=None):
+    def __init__(self, argv, *, cwd: Path, cleanup_paths=(), env=None, stdout=None,
+                 own_tree: bool = False, text: bool = False):
         lease_read, lease_write = os.pipe()
         ready_read, ready_write = os.pipe()
         config = json.dumps({
@@ -343,7 +447,11 @@ class _OrphanSafeFixtureProcess:
             "cwd": os.fspath(cwd),
             "cleanup_paths": [os.fspath(path) for path in cleanup_paths],
             "env": dict(env or {}),
+            "own_tree": own_tree,
         }, sort_keys=True)
+        self._own_tree = own_tree
+        self._status_fd = -1
+        self._child_returncode = None
         guard_argv = [
             sys.executable, "-m", "tools.test_codex_controller_appserver", "--fixture-guard",
             config, str(lease_read), str(ready_write),
@@ -351,7 +459,7 @@ class _OrphanSafeFixtureProcess:
         self._lease_write = lease_write
         self._guard = subprocess.Popen(
             guard_argv, cwd=REPO, pass_fds=(lease_read, ready_write),
-            stdout=stdout, stderr=subprocess.STDOUT,
+            stdout=stdout, stderr=subprocess.STDOUT, text=text,
         )
         os.close(lease_read)
         os.close(ready_write)
@@ -360,6 +468,8 @@ class _OrphanSafeFixtureProcess:
             if not readable:
                 raise RuntimeError("fixture guard did not report its child")
             raw = os.read(ready_read, 4096)
+            if own_tree:
+                self._status_fd, ready_read = ready_read, -1
             if not raw:
                 raise RuntimeError(f"fixture guard exited before launch (rc={self._guard.poll()})")
             ready = json.loads(raw)
@@ -369,21 +479,44 @@ class _OrphanSafeFixtureProcess:
             self.close()
             raise
         finally:
-            os.close(ready_read)
+            if ready_read >= 0:
+                os.close(ready_read)
         self.stdout = self._guard.stdout
 
     @property
+    def child_returncode(self):
+        """The fixture child's real status (-sig when signalled); None while running."""
+        if not self._own_tree:
+            return self._guard.returncode
+        if self._guard.returncode is None:
+            return None
+        if self._child_returncode is None and self._status_fd >= 0:
+            # The guard has exited: its status record (or EOF) is already in the pipe.
+            raw = os.read(self._status_fd, 4096)
+            try:
+                self._child_returncode = json.loads(raw)["child_returncode"]
+            except (ValueError, KeyError, TypeError):
+                self._child_returncode = self._guard.returncode
+            os.close(self._status_fd)
+            self._status_fd = -1
+        return self._child_returncode
+
+    @property
     def returncode(self):
-        return self._guard.returncode
+        return self.child_returncode
 
     def poll(self):
-        return self._guard.poll()
+        self._guard.poll()
+        return self.returncode
 
     def wait(self, timeout=None):
-        return self._guard.wait(timeout=timeout)
+        self._guard.wait(timeout=timeout)
+        return self.returncode
 
     def communicate(self, timeout=None):
-        return self._guard.communicate(timeout=timeout)
+        result = self._guard.communicate(timeout=timeout)
+        self.returncode  # collect the child status record
+        return result
 
     def close(self):
         if self._lease_write >= 0:
@@ -400,6 +533,11 @@ class _OrphanSafeFixtureProcess:
                     pass
             self._guard.kill()
             self._guard.wait(timeout=2)
+        if self._status_fd >= 0:
+            self.returncode  # drain + close the status pipe (guard has exited)
+            if self._status_fd >= 0:
+                os.close(self._status_fd)
+                self._status_fd = -1
 
     def terminate(self):
         self.close()
@@ -497,6 +635,37 @@ def _fixture_scope_present(unit: str, *, run=subprocess.run) -> bool:
         line.split(maxsplit=1)[0] == f"{unit}.scope"
         for line in result.stdout.splitlines() if line.strip()
     )
+
+
+def _run_controller_tree_probe(outer: Path, status: Path) -> int:
+    """Test parent for T-6794: build the real controller-launch fixture, then idle."""
+    tempfile.tempdir = str(outer)  # the probe's fixture root dies with the test's outer dir
+    case = ControllerAppServerLaunchTests("test_real_wrapper_readiness_guard_has_loaded_host_budget")
+    case.setUp()
+    fixture, _spec, pidfile = case._launch_real_wrapper_fixture("t6794-probe")
+    if not case._wait_for_real_wrapper_readiness(fixture.wrapper):
+        return 2
+    steady = case._wait_for_real_fixture_steady(fixture, pidfile)
+    if not steady:
+        return 3
+    table = _proc_table()
+    tree = [{"pid": pid, "starttime": table[pid][4], "sid": table[pid][3]}
+            for pid in _descendant_pids(table, os.getpid())]
+    document = {
+        "parent_pid": os.getpid(),
+        "wrapper": {"pid": fixture.wrapper_identity.pid,
+                    "starttime": fixture.wrapper_identity.starttime,
+                    "sid": fixture.wrapper_identity.sid},
+        "fakes": steady["records"],
+        "writer_pids": steady["writer_pids"],
+        "tree": tree,
+        "pager_sink": str(fixture.pager_sink),
+    }
+    tmp = status.with_suffix(".tmp")
+    tmp.write_text(json.dumps(document))
+    tmp.rename(status)
+    while True:
+        signal.pause()
 
 
 def _cleanup_fixture_scope(unit: str, launcher: subprocess.Popen, *, run=subprocess.run,
@@ -605,12 +774,24 @@ class _ControllerOwnedFixtureCleanup:
         handles = []
         try:
             for pid, identity in cls._members(group).items():
-                fd = os.pidfd_open(pid, 0)
+                try:
+                    fd = os.pidfd_open(pid, 0)
+                except ProcessLookupError:
+                    continue  # exited and reaped after enumeration: already extinguished
                 handles.append((fd, identity))
             for fd, expected in handles:
-                if _process_identity(expected.pid) != expected:
+                current = _process_identity(expected.pid)
+                if current is None:
+                    continue  # exited after the pidfd was opened: already extinguished
+                # A pid recycled between enumeration and pidfd_open shows up here as
+                # alive with a different identity, so it raises instead of being
+                # signalled (fails closed).  Deliberate, and vanishingly rare.
+                if current != expected:
                     raise RuntimeError(f"fixture pid {expected.pid} changed identity before signal")
-                signal.pidfd_send_signal(fd, sig)
+                try:
+                    signal.pidfd_send_signal(fd, sig)
+                except ProcessLookupError:
+                    continue  # exited between the re-check and the send
         finally:
             for fd, _identity in handles:
                 os.close(fd)
@@ -680,6 +861,12 @@ class _ControllerOwnedFixtureCleanup:
             self.wrapper.wait(timeout=2)
         except subprocess.TimeoutExpired:
             errors.append(f"wrapper pid {self.wrapper.pid} was not reaped")
+        release = getattr(self.wrapper, "close", None)
+        if release is not None:  # lease-guarded wrapper: drop the lease, join the guard
+            try:
+                release()
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(exc)
         if self.wrapper.stdout is not None:
             try:
                 self.wrapper.stdout.close()
@@ -697,6 +884,100 @@ class _ControllerOwnedFixtureCleanup:
                 raise errors[0]
             raise RuntimeError("; ".join(str(error) for error in errors))
         self.closed = True
+
+
+class ControllerOwnedFixtureCleanupRaceTests(unittest.TestCase):
+    """Deterministic races in the fixture's member signalling (T-7642).
+
+    No real pid is touched: every /proc and pidfd surface is mocked.
+    """
+
+    GROUP = _ProcessGroupIdentity(100, 100, 100, 5000)
+    MEMBER = _ProcessGroupIdentity(101, 100, 100, 5001)
+    OTHER = _ProcessGroupIdentity(102, 100, 100, 5002)
+
+    def _signal(self, members, *, identity, pidfd_open, send):
+        cls = _ControllerOwnedFixtureCleanup
+        with mock.patch.object(cls, "_members", return_value=members), \
+                mock.patch(f"{__name__}._process_identity", side_effect=identity), \
+                mock.patch("os.pidfd_open", side_effect=pidfd_open) as opened, \
+                mock.patch("signal.pidfd_send_signal", side_effect=send) as sent, \
+                mock.patch("os.close") as closed:
+            cls._signal_members(self.GROUP, signal.SIGTERM)
+        return opened, sent, closed
+
+    def test_member_gone_at_pidfd_open_is_skipped(self):
+        _opened, sent, _closed = self._signal(
+            {101: self.MEMBER}, identity=lambda pid: self.MEMBER,
+            pidfd_open=ProcessLookupError(3, "No such process"), send=None)
+        sent.assert_not_called()
+
+    def test_member_gone_at_identity_recheck_is_skipped(self):
+        _opened, sent, closed = self._signal(
+            {101: self.MEMBER}, identity=lambda pid: None,
+            pidfd_open=lambda pid, flags: 7, send=None)
+        sent.assert_not_called()
+        closed.assert_called_once_with(7)
+
+    def test_member_gone_at_send_is_skipped(self):
+        _opened, sent, closed = self._signal(
+            {101: self.MEMBER}, identity=lambda pid: self.MEMBER,
+            pidfd_open=lambda pid, flags: 7,
+            send=ProcessLookupError(3, "No such process"))
+        sent.assert_called_once()
+        closed.assert_called_once_with(7)
+
+    def test_gone_member_does_not_stop_live_member_being_signalled(self):
+        def pidfd_open(pid, flags):
+            if pid == 101:
+                raise ProcessLookupError(3, "No such process")
+            return 8
+        _opened, sent, closed = self._signal(
+            {101: self.MEMBER, 102: self.OTHER},
+            identity=lambda pid: self.OTHER, pidfd_open=pidfd_open, send=None)
+        sent.assert_called_once_with(8, signal.SIGTERM)
+        closed.assert_called_once_with(8)
+
+    def test_alive_member_with_changed_identity_still_raises(self):
+        recycled = _ProcessGroupIdentity(101, 999, 999, 9999)
+        cls = _ControllerOwnedFixtureCleanup
+        with mock.patch.object(cls, "_members", return_value={101: self.MEMBER}), \
+                mock.patch(f"{__name__}._process_identity", return_value=recycled), \
+                mock.patch("os.pidfd_open", return_value=7), \
+                mock.patch("signal.pidfd_send_signal") as sent, \
+                mock.patch("os.close") as closed:
+            with self.assertRaisesRegex(RuntimeError, "changed identity"):
+                cls._signal_members(self.GROUP, signal.SIGTERM)
+        sent.assert_not_called()
+        closed.assert_called_once_with(7)
+
+    def test_non_esrch_error_at_pidfd_open_propagates(self):
+        with self.assertRaises(PermissionError):
+            self._signal(
+                {101: self.MEMBER}, identity=lambda pid: self.MEMBER,
+                pidfd_open=PermissionError(1, "Operation not permitted"), send=None)
+
+    def test_non_esrch_error_at_send_propagates_and_closes_fd(self):
+        cls = _ControllerOwnedFixtureCleanup
+        with mock.patch.object(cls, "_members", return_value={101: self.MEMBER}), \
+                mock.patch(f"{__name__}._process_identity", return_value=self.MEMBER), \
+                mock.patch("os.pidfd_open", return_value=7), \
+                mock.patch("signal.pidfd_send_signal",
+                           side_effect=PermissionError(1, "Operation not permitted")), \
+                mock.patch("os.close") as closed:
+            with self.assertRaises(PermissionError):
+                cls._signal_members(self.GROUP, signal.SIGTERM)
+        closed.assert_called_once_with(7)
+
+    def test_extinguish_treats_vanished_member_as_extinguished(self):
+        cls = _ControllerOwnedFixtureCleanup
+        with mock.patch.object(
+                cls, "_members",
+                side_effect=[{101: self.MEMBER}, {101: self.MEMBER}, {}]), \
+                mock.patch("os.pidfd_open", side_effect=ProcessLookupError(3, "x")), \
+                mock.patch("signal.pidfd_send_signal") as sent:
+            cls._extinguish(self.GROUP)
+        sent.assert_not_called()
 
 
 class ControllerAppServerLaunchTests(unittest.TestCase):
@@ -727,6 +1008,11 @@ class ControllerAppServerLaunchTests(unittest.TestCase):
         state = self.home / ".local/state/pantheon/codex-appserver"
         state.mkdir(parents=True, exist_ok=True)
         (state / "thread.json").write_text(json.dumps({"thread_id": "thread-current"}))
+        # T-7432: a seat that RESUMES its thread has a rollout (the supervisor's decide_thread
+        # starts a thread without one fresh, and readiness then follows thread.json instead).
+        rollout = self.home / ".codex/sessions/2026/10/29"
+        rollout.mkdir(parents=True, exist_ok=True)
+        (rollout / "rollout-fixture-thread-current.jsonl").write_text("{}\n")
         return path
 
     def _launch_real_wrapper_fixture(self, raw_nonce: str):
@@ -761,12 +1047,13 @@ class ControllerAppServerLaunchTests(unittest.TestCase):
             "T5740_FAKE_PIDFILE": str(pidfile),
             "T5740_FAKE_THREAD": "thread-current",
             "T5740_FAKE_CWD": str(self.binding.launch_cwd),
-            "T5740_FAKE_MODEL": "gpt-5.6-sol",
+            "T5740_FAKE_MODEL": "gpt-6.2-sol",
             "PYTHONPATH": str(REPO),
         }
-        proc = subprocess.Popen(
-            argv, cwd=spec.cwd, env=env, start_new_session=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        # T-6794: the lease guard (subreaper) owns the whole multi-session tree, so a
+        # SIGKILL of this test process cannot orphan the wrapper, app-server or TUI.
+        proc = _OrphanSafeFixtureProcess(
+            argv, cwd=spec.cwd, env=env, stdout=subprocess.PIPE, text=True, own_tree=True,
         )
         wrapper_identity = _process_identity(proc.pid)
         if (wrapper_identity is None or wrapper_identity.pgrp != proc.pid or
@@ -876,6 +1163,36 @@ class ControllerAppServerLaunchTests(unittest.TestCase):
         receipt = Path(spec.argv[spec.argv.index("--readiness-receipt") + 1])
         self.assertGreaterEqual(len(nonce), 32)
         self.assertFalse(receipt.exists())
+
+    def test_t6621_watchman_argv_differs_only_by_seat_flag(self):
+        """R9: --persona <binding.persona> --seat <seat>; for Watchman both are watchman."""
+        from tools.harness_adapter.integration import CodexIntegration
+
+        self._switch()
+        adapter = CodexIntegration().build_adapter(self.binding, harness_home=self.home)
+        new = adapter.build_interactive_launch(
+            self.binding.controller.tmux, cwd=self.binding.launch_cwd,
+        )
+        legacy = self.adapter.build_interactive_launch(  # no persona: pre-R9 shape
+            self.binding.controller.tmux, cwd=self.binding.launch_cwd,
+        )
+        self.assertEqual(new.argv[new.argv.index("--persona") + 1], "watchman")
+        self.assertEqual(new.argv[new.argv.index("--seat") + 1], "watchman")
+
+        def strip(argv):
+            out = list(argv)
+            i = out.index("--launch-nonce")
+            del out[i:i + 2]
+            return out
+
+        # No-persona adapter (pre-R9 construction) yields the identical argv.
+        self.assertEqual(strip(new.argv), strip(legacy.argv))
+        # Pre-R9 argv shape: `--persona watchman --account ...`; the ONLY addition is the
+        # `--seat watchman` pair right after --persona.
+        i = new.argv.index("--persona")
+        self.assertEqual(new.argv[i:i + 5],
+                         ("--persona", "watchman", "--seat", "watchman", "--account"))
+        self.assertEqual(adapter._appserver_readiness[1], "watchman")
 
     def test_specialist_fallback_builds_controller_owned_runtime_from_its_own_clone(self):
         """T-5741: Specialist must not inherit Watchman account or instance-root assumptions."""
@@ -1339,6 +1656,57 @@ class ControllerAppServerLaunchTests(unittest.TestCase):
         self.assertTrue(root.exists())
         shutil.rmtree(root)
 
+    def test_parent_sigkill_reaps_real_wrapper_appserver_and_tui(self):
+        """T-6794: SIGKILL of the test parent leaves no wrapper/app-server/TUI tree."""
+        outer = Path(tempfile.mkdtemp(prefix="t6794-outer-"))
+        self.addCleanup(shutil.rmtree, outer, True)
+        status = outer / "status.json"
+        probe = subprocess.Popen([
+            sys.executable, "-m", "tools.test_codex_controller_appserver",
+            "--fixture-controller-probe", str(outer), str(status),
+        ], cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        tree = []
+        try:
+            deadline = time.monotonic() + REAL_WRAPPER_READINESS_TIMEOUT_SECONDS + 30
+            while not status.exists() and time.monotonic() < deadline:
+                if probe.poll() is not None:
+                    self.fail(f"controller probe exited before ready (rc={probe.returncode})")
+                time.sleep(0.05)
+            self.assertTrue(status.exists(), "real controller fixture did not become ready")
+            record = json.loads(status.read_text())
+            tree = record["tree"]
+            by_role = {fake["role"]: fake for fake in record["fakes"]}
+            self.assertEqual(set(by_role), {"app-server", "tui"})
+            tracked = {entry["pid"] for entry in tree}
+            for member in (record["wrapper"], by_role["app-server"], by_role["tui"]):
+                self.assertIn(member["pid"], tracked)
+            self.assertTrue(record["writer_pids"])
+            # It must be the real multi-session tree, not a single-child stand-in.
+            self.assertEqual(len({record["wrapper"]["sid"], by_role["app-server"]["sid"],
+                                  by_role["tui"]["sid"]}), 3)
+            self.assertTrue(all(_alive_identity(e["pid"], e["starttime"]) for e in tree))
+
+            os.kill(record["parent_pid"], signal.SIGKILL)
+            probe.wait(timeout=5)
+            self.assertTrue(self._wait_until(
+                lambda: not any(_alive_identity(e["pid"], e["starttime"]) for e in tree),
+                bound=10.0,
+            ), [e["pid"] for e in tree if _alive_identity(e["pid"], e["starttime"])])
+            self.assertFalse(Path(record["pager_sink"]).exists(),
+                             "controller fixture attempted a Recovery page")
+        finally:
+            # Identity-checked: only processes this test recorded are ever signalled.
+            for entry in tree:
+                if _alive_identity(entry["pid"], entry["starttime"]):
+                    try:
+                        os.kill(entry["pid"], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if probe.poll() is None:
+                probe.kill()
+            probe.wait(timeout=5)
+
     def test_scope_cleanup_reaches_kill_all_after_stop_and_launcher_wait_fail(self):
         unit = "t6674-failure-probe"
         state = {"present": True, "killed": False, "stops": 0, "clock": 0.0}
@@ -1536,6 +1904,8 @@ if __name__ == "__main__":
         raise SystemExit(_run_orphan_guard_probe(
             Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
         ))
+    if len(sys.argv) == 4 and sys.argv[1] == "--fixture-controller-probe":
+        raise SystemExit(_run_controller_tree_probe(Path(sys.argv[2]), Path(sys.argv[3])))
     if len(sys.argv) >= 4 and sys.argv[1] == "--fixture-isolated-supervisor":
         raise SystemExit(_run_isolated_supervisor(Path(sys.argv[2]), sys.argv[3:]))
     unittest.main()

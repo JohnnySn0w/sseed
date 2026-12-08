@@ -11,11 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Mapping, Protocol
 
 from tools import mailbox_onboard as MO
 from tools.germinate.components import mailbox as P
@@ -35,6 +36,9 @@ LIVE_KINDS = frozenset({
     "mailbox.adopt-attest",
     "mailbox.attest-retire",
 })
+#: T-6743: the only two kinds the SEAT-scope wake handler serves (see LiveSeatWakeUnitHandler).
+WAKE_SEAT_KINDS: Final = frozenset({"mailbox.wake-unit-install", "mailbox.wake-unit-retire"})
+_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 _SCHEMA = 1
 _REMOVE_KINDS = frozenset({"mailbox.wake-unit-retire", "mailbox.attest-retire"})
 
@@ -118,6 +122,10 @@ class _MailboxLifecycleCore:
         self.current_account = current_account
         self.home = Path(home)
         self.euid = euid
+        #: T-6743: only the SEAT wake handler turns this on for its own persona: an install over a managed but
+        #: disabled unit (a kill between a retire's disable and its save, an out-of-band disable) re-enables it
+        #: through the same ``_provision_wake`` path instead of the "already managed" no-op, so it can verify.
+        self.reenable_managed = False
 
     def _load(self) -> dict[str, Any]:
         try:
@@ -445,7 +453,8 @@ class _MailboxLifecycleCore:
         target_installed = op.target in state["installed"]
         if op.kind == "mailbox.maildir-provision" and target_installed:
             return MutationRecord(op.operation_id, op.kind, op.target, op.owner, False, {"state": _canonical(state)}, _fingerprint(state)), OperationEvidence(op.operation_id, op.layer, op.kind, True, "already provisioned")
-        if op.kind == "mailbox.wake-unit-install" and binding.persona in state["managed_wake"]:
+        if (op.kind == "mailbox.wake-unit-install" and binding.persona in state["managed_wake"]
+                and not (self.reenable_managed and not self._wake_enabled(binding))):
             return MutationRecord(op.operation_id, op.kind, op.target, op.owner, False, {"state": _canonical(state)}, _fingerprint(state)), OperationEvidence(op.operation_id, op.layer, op.kind, True, "already managed")
         if op.kind in ("mailbox.maildir-provision", "mailbox.maildir-mode-repair", P.ACL_CONVERGE_KIND):
             self._require_maildir_preimage(op)
@@ -609,6 +618,139 @@ class _MailboxLifecycleCore:
                 if not self._wake_enabled(binding):
                     raise MailboxLifecycleRefused("rollback enable returned success but the wake unit is not enabled")
         self._save(json.loads(mutation.before["state"]))
+
+
+class LiveSeatWakeUnitHandler:
+    """T-6743: the literal-dark SEAT-scope handler for the sole-wake unit, run as the seat's own uid.
+
+    Served by the existing ``LiveSeatBackend`` (``live_seat_factory(..., live_handlers=)``): that backend
+    already binds ONE account, refuses any other scope, any non-``unprivileged`` installer privilege and
+    any op not owned by the bound account, before a handler is reached. This handler adds the mailbox
+    specifics, all checked BEFORE the lifecycle core (and so before any command or store write):
+
+    * the core is built with exactly ONE manifest binding, whose account is the core's own
+      ``current_account`` (the seat uid; never the hub owner, never another seat) and whose persona is
+      in the manifest sole-wake allowlist;
+    * only ``mailbox.wake-unit-install`` / ``mailbox.wake-unit-retire``, with the exact target
+      ``wake-unit:<persona>`` (so a traversal or foreign persona never forms a unit name), owner equal
+      to the seat account, and ``desired.persona`` equal to the bound persona;
+    * the observation is NARROW and read-only: the seat's own ``is-enabled`` answer plus the durable
+      store (the hub leg's maildir attestation and this seat's managed-unit attestation). It never reads
+      or stats the hub, never runs getfacl, and writes nothing.
+
+    The planner (components/mailbox-wake.py) reads this observation under ``mailbox-organ``.
+    Registered only by tests: ``live_seat_wake_handler`` is behind the literal pin and no production
+    module calls it.
+    """
+
+    name = P.HANDLER
+    tier = HANDLER_TIER
+    kinds = WAKE_SEAT_KINDS
+    component = "mailbox-wake"
+
+    def __init__(self, core) -> None:
+        if not isinstance(core, _MailboxLifecycleCore):
+            raise MailboxLifecycleRefused("the seat wake handler wraps exactly one mailbox lifecycle core")
+        if len(core.bindings) != 1:
+            raise MailboxLifecycleRefused("the seat wake handler must be bound to exactly one persona")
+        ((persona, binding),) = core.bindings.items()
+        if not (_NAME_RE.fullmatch(persona) and isinstance(binding.account, str) and _NAME_RE.fullmatch(binding.account)):
+            raise MailboxLifecycleRefused("the bound persona or account is not a plain name")
+        if binding.account == core.ctx.hub_owner:
+            raise MailboxLifecycleRefused(f"{persona!r} is the hub owner account; the seat wake handler never serves it")
+        if core.current_account != binding.account:
+            raise MailboxLifecycleRefused(
+                f"this process is account {core.current_account!r}; the seat wake handler runs only as {binding.account!r}"
+            )
+        if persona not in core.ctx.wake_timer_personas:
+            raise MailboxLifecycleRefused(f"{persona!r} is not in the manifest sole-wake allowlist")
+        self._core, self._persona, self._account = core, persona, binding.account
+        core.reenable_managed = True
+
+    @property
+    def scope(self) -> str:
+        return f"seat-{self._account}"
+
+    def _refusal(self, kind, owner, target, desired=None, check_desired=False) -> str | None:
+        if kind not in WAKE_SEAT_KINDS:
+            return f"{kind!r} is not a seat wake kind (only {sorted(WAKE_SEAT_KINDS)})"
+        if owner != self._account:
+            return f"op owner {owner!r} is not the bound seat account {self._account!r}"
+        if target != f"wake-unit:{self._persona}":
+            return f"target {target!r} is not 'wake-unit:{self._persona}'; this handler is bound to {self._persona!r}"
+        if check_desired and not (isinstance(desired, Mapping) and desired.get("persona") == self._persona):
+            return f"desired persona is not the bound persona {self._persona!r}"
+        return None
+
+    def _admit(self, op):
+        reason = self._refusal(op.kind, op.owner, op.target, getattr(op, "desired", None), check_desired=True)
+        if reason is not None:
+            raise MailboxLifecycleRefused(f"refused: {reason}")
+        return self._core
+
+    def _admit_mutation(self, mutation):
+        reason = self._refusal(mutation.kind, mutation.owner, mutation.target)
+        if reason is not None:
+            raise MailboxLifecycleRefused(f"refused: {reason}")
+        return self._core
+
+    def observe(self, component: str, scope: str):
+        if component != self.component:
+            raise MailboxLifecycleRefused(f"refused: component {component!r}; this handler serves only {self.component!r}")
+        if scope != self.scope:
+            raise MailboxLifecycleRefused(f"refused: scope {scope!r}; this handler serves only {self.scope!r}")
+        state = self._core._load()
+        enabled = self._core._wake_enabled(self._core.bindings[self._persona])
+        managed = self._persona in state["managed_wake"]
+        return {
+            "context": {"hub_owner": self._core.ctx.hub_owner,
+                        "personas": {self._persona: {"account": self._account, "wake": "sole"}}},
+            "maildirs": {self._persona: {"present": f"maildir:{self._persona}" in state["installed"]}},
+            "units": {self._persona: {"file": managed, "managed": managed, "enabled": enabled}},
+            "installed": sorted(state["installed"]),
+        }
+
+    def preflight(self, op) -> PreflightResult:
+        try:
+            core = self._admit(op)
+        except MailboxLifecycleRefused as exc:
+            return PreflightResult(False, "refused", str(exc))
+        return core.preflight(op)
+
+    def execute(self, op):
+        return self._admit(op).execute(op)
+
+    def verify_operation(self, op):
+        return self._admit(op).verify_operation(op)
+
+    def rollback_intent(self, op):
+        return self._admit(op).rollback_intent(op)
+
+    def can_rollback(self, mutation) -> PreflightResult:
+        try:
+            core = self._admit_mutation(mutation)
+        except MailboxLifecycleRefused as exc:
+            return PreflightResult(False, "refused", str(exc))
+        return core.can_rollback(mutation)
+
+    def rollback_mutation(self, mutation) -> None:
+        self._admit_mutation(mutation).rollback_mutation(mutation)
+
+
+def live_seat_wake_handler(persona: str, manifest_path: Path, repo_root: Path, *, runner, host_identity,
+                           store: MailboxStateStore | None):
+    """Return the seat wake handler for ``persona``; production remains literal-dark (the same pin)."""
+
+    if MAILBOX_EFFECTS_ENABLED is not True:
+        raise LiveMailboxDisabled("mailbox live lifecycle is disabled by its source-level literal dark pin")
+    ctx, bindings = LEGACY.load_context(manifest_path, repo_root)  # pragma: no cover - dark
+    mine = [binding for binding in bindings if binding.persona == persona]  # pragma: no cover
+    if len(mine) != 1:  # pragma: no cover
+        raise MailboxLifecycleRefused(f"{persona!r} is not exactly one manifest binding")
+    return LiveSeatWakeUnitHandler(_MailboxLifecycleCore(  # pragma: no cover
+        ctx, (mine[0],), runner=runner, host_identity=host_identity, store=store,
+        current_account=MO._current_account(), home=Path.home(),
+    ))
 
 
 def live_mailbox_handlers(manifest_path: Path, repo_root: Path, *, runner, host_identity,

@@ -20,6 +20,11 @@ Sections of the JSON report (each a list of ``{section, name, ok, detail}``):
   containment  Claude seats: CLAUDE_CODE_SHELL_PREFIX wired to the shell-box, the wrapper
                executable, the user manager reachable, no fallback-log entries (T-5454).
                Codex-only seats report not-applicable and pass.
+  claude-config  T-7802: the declared Claude settings profile (env keys, permissions allow/deny, MCP allow
+               entries, hook registrations), each declared hook file and each declared link match what the
+               installer would write. A conflicting or missing-source LINK is reported "withheld" (ok, flagged,
+               listed under the report's top-level ``withheld``), exactly as the installer withholds it; a
+               missing settings entry or hook is a failure. Reuses the installer's own classifiers; never writes.
   flip         effective cap-swap, fallback-return and quota support. These read the
                EFFECTIVE binding (persona_bringup.load_binding), so the answer is
                truthful whatever the schema default is.
@@ -43,6 +48,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -70,7 +76,7 @@ UNIT_INSTALL_KINDS = frozenset({"user-unit-install", "seat-periodic-unit-install
 ENABLE_KINDS = frozenset({"timer-enable", "seat-periodic-timer-enable", "seat-service-enable-observe"})
 SECTIONS = (
     "units", "enablement", "ho-resumer", "controller", "viability", "attach", "comms",
-    "containment", "flip",
+    "containment", "claude-config", "flip",
 )
 FALLBACK_LOG_RELATIVE = Path(".local") / "state" / "pantheon" / "shell-box-fallback.log"
 
@@ -367,7 +373,8 @@ def containment_checks(
     additionally gates on the stored trusted_hash equalling codex's own hash; without it the codex
     trust check is presence-only (verify-seat stays hermetic and spawns no codex)."""
     env = os.environ if env is None else env
-    op = next((o for o in plan.operations if o.kind == pim.SETTINGS_ENV_KIND), None)
+    op = next((o for o in plan.operations
+              if o.kind == pim.SETTINGS_ENV_KIND and o.desired.get("env_key") == pim.SHELL_BOX_ENV_KEY), None)  # T-7651: other env ops exist
     codex_op = next((o for o in plan.operations if o.kind == pim.CODEX_HOOK_KIND), None)
     if op is None and codex_op is None:
         note = plan.provenance.get(pim.SHELL_BOX_PROVENANCE_KEY, "not-applicable")
@@ -377,7 +384,7 @@ def containment_checks(
     if op is not None:
         checks.extend(_claude_containment_checks(op))
     if codex_op is not None:
-        checks.extend(_codex_containment_checks(codex_op, read_hooks))
+        checks.extend(codex_containment_checks(codex_op, read_hooks))
     anchor = Path((op or codex_op).target)
     runtime = env.get("XDG_RUNTIME_DIR", "")
     missing = []
@@ -424,8 +431,8 @@ def _claude_containment_checks(op: Any) -> list[dict[str, Any]]:
     return checks
 
 
-def _codex_containment_checks(op: Any, read_hooks: Callable[..., Any] | None) -> list[dict[str, Any]]:
-    """T-5480: on-disk verdict for the codex shell-box hook block in the seat's config.toml."""
+def codex_containment_checks(op: Any, read_hooks: Callable[..., Any] | None) -> list[dict[str, Any]]:
+    """T-5480/T-7294: shared on-disk verdict for the codex shell-box hook block."""
     from tools.harness_adapter import codex_shell_box as csb
 
     config = Path(op.target)
@@ -456,6 +463,182 @@ def _codex_containment_checks(op: Any, read_hooks: Callable[..., Any] | None) ->
             "containment", "codex-hook-hash", digest is not None and digest == st["trusted_hash"],
             "stored trusted_hash equals codex's own hash" if digest and digest == st["trusted_hash"]
             else f"stored {st['trusted_hash']} vs codex {digest or 'unreadable'}"))
+    return checks
+
+
+def _read_prior(op: Any) -> Mapping[str, Any]:
+    """The installer's own read-only receipt read (path -> shas this op created): a stale own copy classifies
+    exactly as the installer's verify classifies it. Reads JSON files only; creates nothing."""
+    return pim.LocalHostBackend()._hook_prior(op)
+
+
+def _no_command_runner(argv: Sequence[str], env: Mapping[str, str]) -> tuple[int, str, str]:
+    return 127, "", "verify-seat is read-only: no command is ever run"
+
+
+# Whitespace AND shell punctuation/quotes: a hook named inside `bash -c '...; K'` or `"K"` must still be collected.
+_SHELL_SPLIT_RE = re.compile(r"[\s'\"`;&|()<>]+")
+
+
+def _live_hook_commands(doc: Any, event: str, base: str) -> list[str]:
+    """Every live command registered under ``event`` whose text names ``base`` (loose match, so a command that
+    only mentions the hook is still judged). Read-only; tolerant of odd shapes."""
+    out: list[str] = []
+    hooks = doc.get("hooks") if isinstance(doc, Mapping) else None
+    groups = hooks.get(event) if isinstance(hooks, Mapping) else None
+    for group in groups if isinstance(groups, list) else ():
+        entries = group.get("hooks") if isinstance(group, Mapping) else None
+        for entry in entries if isinstance(entries, list) else ():
+            command = entry.get("command") if isinstance(entry, Mapping) else None
+            if isinstance(command, str) and any(
+                    t.rsplit("/", 1)[-1] == base for t in _SHELL_SPLIT_RE.split(command) if t):
+                out.append(command)
+    return out
+
+
+def _same_interpreter(live: str, declared: str, base: str) -> bool:
+    """Bare exec and the PLAIN interpreter for the file's extension (bash for .sh — the hooks' shebang; never sh, which is
+    dash here and fails on bash syntax — python3 for .py) are the same command; any flag (`python3 -S`) is compared exactly."""
+    plain = {"", "python3"} if base.endswith(".py") else {"", "bash"}
+    return live == declared or (live in plain and declared in plain)
+
+
+def hook_registration_checks(sec: str, doc: Any, desired: Mapping[str, Any], home: str) -> list[dict[str, Any]]:
+    """One row per declared (event, basename) (T-7797). The expected path is the declared command's CLASS-bound
+    script path (clone / deployed / shared), nothing else. Every live same-basename registration under the event is
+    parsed with the installer's strict grammar (one script token, no shell syntax); the row passes only when at
+    least one equals the bound path AND every other one does too. Basename alone proves nothing."""
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in pim._ccfg._wanted_hooks(desired):
+        event, base = item["event"], pim._ccfg.hook_basename(item["command"])
+        if (event, base) in seen or not base:
+            continue
+        seen.add((event, base))
+        name = f"hook-reg:{event}:{base}"
+        declared = pim._ccfg.parse_hook_command(item["command"])
+        if declared is None:
+            rows.append(_check(sec, name, False, f"declared command is outside installer grammar: {item['command']!r}"))
+            continue
+        expected = declared[0].replace("{home}", home)
+        declared = (expected, declared[1])
+        parsed_cmd = lambda c: (lambda q: (q[0].replace("{home}", home), q[1]) if q else None)(  # noqa: E731
+            pim._ccfg.parse_hook_command(c))
+        live = _live_hook_commands(doc, event, base)
+        if not live:
+            rows.append(_check(sec, name, False, f"absent: {base} not registered for {event}"))
+            continue
+        parsed = [parsed_cmd(c) for c in live]
+        paths = [(f"{p[1]} {p[0]}".strip()) if p else f"<outside installer grammar: {c!r}>" for p, c in zip(parsed, live)]
+        good = [p is not None and p[0] == declared[0] and _same_interpreter(p[1], declared[1], base) for p in parsed]
+        if all(good):
+            rows.append(_check(sec, name, True, f"present at the bound path {expected} for {event}"))
+        elif any(good):
+            rows.append(_check(sec, name, False, f"foreign registration alongside: {paths} (bound: {expected})"))
+        elif any(p is None for p in parsed):
+            rows.append(_check(sec, name, False,
+                               f"outside installer grammar: {paths} (bound: {expected})"))
+        elif all(p[0] == declared[0] for p in parsed):
+            rows.append(_check(sec, name, False,
+                               f"interpreter mismatch: {paths} (declared: {f'{declared[1]} {expected}'.strip()})"))
+        else:
+            bound = f"{declared[1]} {expected}".strip()
+            rows.append(_check(sec, name, False, f"path-form mismatch: {paths} (bound: {bound})"))
+    return rows
+
+
+def hook_withheld_rows(sec: str, plan: Any) -> list[dict[str, Any]]:
+    """Declared hooks the plan withheld by HOOK_ALLOWLIST (provenance ``claude_hooks_withheld``,
+    "name (reason); ..."): informational rows, never failing the seat."""
+    note = (getattr(plan, "provenance", None) or {}).get("claude_hooks_withheld", "")
+    rows: list[dict[str, Any]] = []
+    for chunk in (c for c in str(note).split("; ") if c):
+        m = re.match(r"^(\S+) \((.*)\)$", chunk)
+        name, reason = (m.group(1), m.group(2)) if m else (chunk, "")
+        row = _check(sec, f"hook-withheld:{name}", True, f"withheld: {name} ({reason})")
+        row["withheld"] = True
+        rows.append(row)
+    return rows
+
+
+def claude_config_checks(
+    plan: Any, *, port: Any = None, prior_of: Callable[[Any], Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """T-7802: read-only parity of the declared Claude state (B4 slices 1-3) via the installer's own
+    classifiers: ``_settings_env_verdict`` / ``_ccfg`` merge helpers for the settings file and
+    ``_hooks.classify_item`` over a LocalPort for the files. Never writes."""
+    sec = "claude-config"
+    env_ops = [o for o in plan.operations
+               if o.kind == pim.SETTINGS_ENV_KIND and o.desired.get("env_key") != pim.SHELL_BOX_ENV_KEY]
+    merge = next((o for o in plan.operations if o.kind == pim.SETTINGS_MERGE_KIND), None)
+    install = next((o for o in plan.operations if o.kind == pim.HOOK_INSTALL_KIND), None)
+    if not (env_ops or merge or install):
+        return [_check(sec, "claude-config-applicable", True, "not-applicable: no declared Claude settings, hooks or links"),
+                *hook_withheld_rows(sec, plan)]
+    checks: list[dict[str, Any]] = []
+
+    def load(target: str) -> tuple[Any, str]:
+        path = Path(target)
+        try:
+            return pim._settings_env_parse(path.read_bytes() if path.exists() else None), ""
+        except (OSError, pim.OperationFailed) as exc:
+            return None, str(exc)
+
+    for op in env_ops:
+        key, value = op.desired["env_key"], op.desired["env_value"]
+        doc, problem = load(op.target)
+        state, detail = pim._settings_env_verdict(doc, key, value)
+        checks.append(_check(sec, f"env-{key}", state == "matching" and not problem, problem or detail))
+    if merge is not None:
+        doc, problem = load(merge.target)
+        try:
+            desired = pim._settings_merge_desired(merge)
+            perms = pim._ccfg._permissions(doc) or {}
+            verdict, vdetail = pim._ccfg.merge_verdict(doc, desired) if doc is not None else ("absent", "")
+            hooks_missing = pim._ccfg._missing_hooks(doc, desired)
+        except pim.OperationFailed as exc:
+            problem = problem or str(exc)
+        if problem:
+            checks += [_check(sec, name, False, problem) for name in ("settings-allow", "settings-deny", "hook-registrations")]
+        else:
+            for name, key in (("settings-allow", "allow"), ("settings-deny", "deny")):
+                have = perms.get(key, [])
+                missing = [e for e in desired[key] if e not in have]
+                clash = verdict == "conflicting"
+                ok = not missing and not clash
+                detail = (f"{len(desired[key])} {key} entries present" if ok
+                          else vdetail if clash and not missing
+                          else f"{len(missing)} of {len(desired[key])} {key} entries missing: {missing[:5]}")
+                checks.append(_check(sec, name, ok, detail))
+            names = [f"{h['event']}:{pim._ccfg.hook_basename(h['command'])}" for h in hooks_missing]
+            checks.append(_check(sec, "hook-registrations", not names,
+                                 "every declared hook registered" if not names else f"not registered: {names}"))
+            home = install.desired["home"] if install is not None else str(Path(merge.target).parent.parent)
+            checks += hook_registration_checks(sec, doc, desired, home)
+    checks += hook_withheld_rows(sec, plan)
+    if install is not None:
+        port = port or pim._boot.LocalPort(_no_command_runner)
+        try:
+            files = pim._hooks.parse_files(install)
+            withheld_plan = pim._hooks.parse_withheld(install)
+            prior = (prior_of or _read_prior)(install)
+            rows = pim._hooks._classify_all(port, files, install, prior)
+        except pim.OperationFailed as exc:
+            return checks + [_check(sec, "claude-files", False, str(exc))]
+        for item, state, detail in rows:
+            link = item["cls"] in pim._hooks.LINK_CLASSES
+            name = f"link:{item['name']}" if link else f"hook-file:{item['name']}"
+            if state == "withheld":
+                row = _check(sec, name, True, f"withheld: {detail}")
+                row["withheld"] = True
+            else:
+                row = _check(sec, name, state == "matching",
+                             detail if state == "matching" else f"{state}: {detail}")
+            checks.append(row)
+        for item in withheld_plan:
+            row = _check(sec, f"link:{item['name']}", True, f"withheld: {item['path']} ({item['reason']})")
+            row["withheld"] = True
+            checks.append(row)
     return checks
 
 
@@ -499,8 +682,13 @@ def verify_seat(
         *attach_checks(plan, run),
         *comms_checks(manifest_path, persona, plan, run, root=root),
         *containment_checks(plan, env=env, which=which, read_hooks=read_hooks),
+        *claude_config_checks(plan),
         *flip_checks(manifest_path, persona),
     ]
+    return assemble_report(plan, persona, checks)
+
+
+def assemble_report(plan: Any, persona: str, checks: list[dict[str, Any]]) -> dict[str, Any]:
     failed = [c for c in checks if not c["ok"]]
     return {
         "schema": "pantheon-persona-verify-seat/v1",
@@ -508,5 +696,6 @@ def verify_seat(
         "account": plan.account,
         "ok": not failed,
         "failed": failed,
+        "withheld": [c for c in checks if c.get("withheld")],  # T-7802: informational, never fails the seat
         "sections": {name: [c for c in checks if c["section"] == name] for name in SECTIONS},
     }

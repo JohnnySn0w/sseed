@@ -475,8 +475,14 @@ class RecoveryTableTests(Base):
         p.tick()
         self.assertTrue(wait_for(
             lambda: p.client._carrier.get("dm-causal-writer") == carrier))
-        self.assertNotEqual(self.state_of("dm-causal-writer"), cd.AMBIGUOUS,
-                            "stale failure incorrectly moved the delivery to held")
+        # Deterministic (T-6788): _note_carrier sets carrier and floor atomically under
+        # _cv, so once the carrier is visible the floor exists and the stale failure
+        # cannot be this delivery's terminal. No dependence on a later settle.
+        with p.client._cv:
+            self.assertEqual(p.client._carrier_generation_floor.get("dm-causal-writer"),
+                             p.client._completion_generation)
+            self.assertNotIn("dm-causal-writer", p.client._carrier_terminal_outcome)
+        self.assertTrue(wait_for(lambda: self.state_of("dm-causal-writer") == cd.ACCEPTED))
 
         self.server.complete(carrier, text="done")
         self.settle(p, "dm-causal-writer", cd.DELIVERED)

@@ -33,7 +33,7 @@ from tools.test_persona_installer_systemctl_port import RecordingBackend, contex
 
 INVOCATION = "0123456789abcdef0123456789abcdef"
 OLD_INVOCATION = "fedcba9876543210fedcba9876543210"
-NEW_INVOCATION = "00000000000000000000000000000000"
+NEW_INVOCATION = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OTHER_INVOCATION = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 MUTATING = {"start", "stop", "enable", "disable", "restart", "daemon-reload", "reset-failed", "kill"}
 

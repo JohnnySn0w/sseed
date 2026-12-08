@@ -29,18 +29,22 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools import codex_rotation_ack  # noqa: E402
 from tools import handoff_first  # noqa: E402
 
 MAILBOX_ROOT = Path("/home/post-office/mailbox")
-# persona -> its own inbox name (consultant's persona key is 'codex').
-SEAT_INBOX = {"codex": "codex", "watchman": "watchman"}
+# persona -> its own inbox name (consultant's persona key is 'codex'). T-7452: specialist's codex runtime is
+# the SAME seat on its fallback harness (one interactive runtime at a time on agent-specialist; the
+# ACP-bridge second executor is retired), so it shares specialist's inbox and the seat-level ~/HANDOFF.md.
+SEAT_INBOX = {"codex": "codex", "watchman": "watchman", "specialist": "specialist"}
 DEFAULT_MAX_AGE_HOURS = 24.0
 DEFAULT_ACK_TIMEOUT_SECONDS = 20 * 60.0
 CHECKPOINT_SUBJECT = "HANDOFF checkpoint (T-6115): please refresh your HANDOFF"
 CHECKPOINT_PROMPT = (
     "Routine HANDOFF checkpoint (T-6115); nothing is ending. Rewrite {path} now with your role, "
     "current state, in-flight work, open items (ticket ids) and next actions, so a fresh thread "
-    "could resume from it alone. Rewrite it even if nothing changed: the checkpoint waits for the "
+    "could resume from it alone. "
+    "Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. Rewrite it even if nothing changed: the checkpoint waits for the "
     "file's modification time. Then carry on with your work."
 )
 
@@ -56,7 +60,8 @@ def checkpoint(*, persona: str, home: Path, send: Callable[[str, str, str], obje
                now: float | None = None, max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
                ack_timeout_seconds: float = DEFAULT_ACK_TIMEOUT_SECONDS,
                sleep: Callable[[float], None] = time.sleep,
-               monotonic: Callable[[], float] = time.monotonic) -> Outcome:
+               monotonic: Callable[[], float] = time.monotonic,
+               persona_state_root: Path | None = None) -> Outcome:
     if persona not in SEAT_INBOX:
         raise ValueError(f"not a codex seat persona: {persona!r} (known: {sorted(SEAT_INBOX)})")
     handoff = home / "HANDOFF.md"
@@ -73,6 +78,14 @@ def checkpoint(*, persona: str, home: Path, send: Callable[[str, str, str], obje
         timeout_seconds=ack_timeout_seconds, sleep=sleep, monotonic=monotonic,
         prompt=CHECKPOINT_PROMPT)
     if result.confirmed:
+        # T-7432: a REAL ack (never the "fresh" short-circuit above) is the rotation freshness signal.
+        # T-7452: only when codex is the LIVE runtime. On specialist the claude runtime answers this
+        # checkpoint (useful: it refreshes the shared HANDOFF), but its ack must not license
+        # rotating the codex thread, whose context that HANDOFF never captured.
+        if codex_rotation_ack.live_harness_is_codex(home, persona=persona,
+                                                    persona_state_root=persona_state_root):
+            codex_rotation_ack.record_ack(codex_rotation_ack.state_dir_for(home), handoff_path=handoff,
+                                          source="checkpoint")
         return Outcome("written", result.reason, 0)
     return Outcome("no-ack", result.reason, 3)
 

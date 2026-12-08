@@ -13,7 +13,7 @@ Run `mcp__pantheon-mcp-codex__codex_second_opinion` as a **detail skeptic over a
 ## Do NOT use it for
 
 - **Big-picture / strategy / taste / org-shape calls** — its weak axis. Ask "is this specific claim true / is this design hole real," never "what should our architecture be."
-- **Anything needing repo or live-system access it doesn't have** — it runs in an ephemeral tmpdir with only what you pipe in. Not a substitute for reading the actual code/datastore (ground-truth-over-narrative; `feedback_isolating_test_before_root_cause_claim`).
+- **Anything needing repo or live-system access it doesn't have** — it runs in an ephemeral tmpdir with only what you pipe in. Not a substitute for reading the actual code/datastore (ground-truth-over-narrative; `../../lessons/2026-07-28-name-the-other-hypothesis-before-asserting-a-state.md`).
 - **As a decision-maker or ratifier** — advisory only. Goal-level + externals stay the operator's; methodology stays HO's. It informs DECISIONS, it doesn't make or ratify them.
 - **Replacing the reviewer-subagent** in the dispatch chain — a second *opinion*, not the DECISIONS-boundary reviewer that gates a merge.
 - **Confirming something a cheap local check already settles** — if a grep, a test, or a doc read gives ground truth, spend that, not a codex call (D10).
@@ -27,7 +27,6 @@ Run `mcp__pantheon-mcp-codex__codex_second_opinion` as a **detail skeptic over a
 ## Cross-references
 
 - `notes/2026-06-13-codex-second-opinion-fit.md` — the fit-finding evidence (full wet-run detail; this SOP is the distilled procedure).
-- Auto-memory pin `reference_codex_second_opinion_fit.md` — the same triptych in HO's user-scope memory.
 - `rulebook/directives.md` D10 (context-frugality — don't spend a codex call where a local check settles it).
 - `architecture/adr/ORG-018` — codex-as-MCP-tool (this is the second-opinion-at-plan-review shape of that decision).
 - [`codex-planning-spec-review.md`](codex-planning-spec-review.md) / `architecture/adr/ORG-041` — **sibling channel, not a supersedure**: the mandatory planning-phase gate for qualifying arcs (multi-unit / new-component / third-party-protocol / supervised-infrastructure), with its own triggers. This SOP stays the ad-hoc falsifiable-detail-check channel of the same `codex_second_opinion` tool.

@@ -471,6 +471,16 @@ _INSTALL_KIND_MAP = {
     "seat-claude-settings-env": ("seat-claude-settings-env", "seat", "stageable"),
     "seat-codex-hook-config": ("seat-codex-hook-config", "seat", "stageable"),
     "seat-claude-workspace-trust": ("seat-claude-workspace-trust", "seat", "stageable"),
+    "seat-claude-settings-merge": ("seat-claude-settings-merge", "seat", "stageable"),  # T-7651
+    "seat-claude-hook-install": ("seat-claude-hook-install", "seat", "stageable"),  # T-7651 S2
+    "seat-claude-onboarding": ("seat-claude-onboarding", "seat", "stageable"),
+    "seat-git-identity": ("seat-git-identity", "seat", "stageable"),
+    "seat-manifest-pin-bootstrap": ("seat-manifest-pin-bootstrap", "seat", "stageable"),
+    "seat-npm-global-install": ("seat-npm-global-install", "seat", "stageable"),
+    "seat-pip-user-install": ("seat-pip-user-install", "seat", "stageable"),
+    "seat-profile-line": ("seat-profile-line", "seat", "stageable"),
+    "seat-user-unit-mask": ("seat-user-unit-mask", "seat", "stageable"),
+    "seat-venv": ("seat-venv", "seat", "stageable"),
     "seat-periodic-daemon-reload": ("seat-periodic-daemon-reload", "seat", "stageable"),
     "seat-periodic-timer-enable": ("seat-periodic-timer-enable", "seat", "stageable"),
     "seat-periodic-timer-observe": ("seat-periodic-timer-observe", "seat", "stageable"),
@@ -1696,7 +1706,7 @@ def plan_remove(request):
     if _is_recovery_role(role_key):  # Recovery D15 (T-5859): the recovery tier is never decommissioned here
         raise _refuse("role-protected", f"{persona} ({role_key}) is the recovery tier")
     try:
-        identity = HR.identities(HR.load_instance(REPO_ROOT / "instance.yaml")).get(role_key)
+        identity = HR.identities(HR.load_instance(REPO_ROOT / "instance.yaml"), REPO_ROOT).get(role_key)
     except HR.IdentityRefused as exc:
         raise _refuse("identity-refused", str(exc)) from None
     if identity is None:
@@ -2020,7 +2030,7 @@ def plan_restore(request):
         from tools.persona_installer import REPO_ROOT
 
         try:
-            ident = HR.identities(HR.load_instance(REPO_ROOT / "instance.yaml")).get(doc.get("role"))
+            ident = HR.identities(HR.load_instance(REPO_ROOT / "instance.yaml"), REPO_ROOT).get(doc.get("role"))
         except HR.IdentityRefused as exc:
             raise _refuse("root-residue-mismatch", f"managed root identity refused: {exc}") from None
         if ident is None or ident.account != account or ident.root_half != "managed":

@@ -167,10 +167,12 @@ MAX_INEFFECTIVE_POKES_DEFAULT = 1
 # means the turn ended and the seat is waiting on itself. Also the minimum age of an
 # interactive-await (AskUserQuestion/EnterPlanMode) before it is escalated.
 P1B_LOG_QUIET_SECONDS = 15 * 60
-# Rollback lever: "log" (default) or "pane". "pane" restores the pre-T-5793 P1.b path
-# verbatim: the Claude-transcript structural signals (T-3071 text-final turn, T-0297
-# interactive tool_use, which POKES), no interactive-await escalation, and no positive
-# pane gate before a text poke. Read per run, so a unit drop-in flips it.
+# Rollback lever: "log" (default) or "pane". "pane" restores the pre-T-5793 P1.b
+# eligibility signals: the Claude-transcript structural signals (T-3071 text-final
+# turn, T-0297 interactive tool_use, which POKES) and no interactive-await escalation.
+# Both modes retain the final positive pane gate before any text poke: choosing an
+# idle signal never authorizes pasting over a modal or draft (T-6690).
+# Read per run, so a unit drop-in flips it.
 IDLE_SOURCE_ENV = "ACTIVITY_MONITOR_IDLE_SOURCE"
 INTERACTIVE_AWAIT_PREDICATE = "p1b-interactive"
 # T-5815 LOW-1: check_p1b_interactive is tri-state, so only POSITIVE not-blocked evidence
@@ -292,6 +294,9 @@ AGENT_CONFIG: dict[str, dict] = {
                                      "role:head_engineering_orchestrator"}),
         "pantheon_config_path": Path("/home/claude/pantheon-config"),
         "bridge_inbound_key": "orchestrator",
+        # T-7636: the git author name this seat's clone commits under (P1.b's
+        # commit-recency check). orchestrator commits as `orchestrator` although its account is `claude`.
+        "commit_author": "orchestrator",
         # Controller Codex fallbacks consume the primary ChatGPT subscription. The
         # quota exporter names that account's app-server seat (consultant), never this
         # persona. Keep the account explicit so a runtime swap does not infer billing
@@ -322,6 +327,7 @@ AGENT_CONFIG: dict[str, dict] = {
         "ticket_targets": frozenset({"artisan"}),
         "pantheon_config_path": Path("/home/agent_sub2/pantheon-config"),
         "bridge_inbound_key": "artisan",
+        "commit_author": "agent_sub2",  # T-7636: artisan commits as its account
         "codex_subscription_account": "codex",
         # T-3557(e): sub-orch seats count ACTIVE tickets only. An unclaimed
         # inbox ticket is undispatched/pending for a scope-managed seat, not
@@ -337,8 +343,31 @@ AGENT_CONFIG: dict[str, dict] = {
         "ticket_targets": frozenset({"mason"}),
         "pantheon_config_path": Path("/home/agent_sub1/pantheon-config"),
         "bridge_inbound_key": "mason",
+        "commit_author": "agent_sub1",  # T-7636: mason commits as its account
         "codex_subscription_account": "codex",
         # T-3557(e): sub-orch seats count ACTIVE tickets only (see artisan note).
+        "queue_states": ("active",),
+    },
+    # T-7520: Herald (account agent_herald, control-plane, own Telegram bot since T-7577). Same
+    # NARROW scope as the sub-orch seats above (P1.a/P1.b/P1.d only; no teams_dir, so the
+    # P1.c Layer-3 apparatus bails). operator-inbound is read from the seat's own session
+    # jsonl via telegram_inbound (operator_last_inbound), which needs no per-seat field, so a
+    # Telegram seat is configured exactly like artisan. bridge_inbound_key is the persona label,
+    # never the common-word account. P1.b's commit-recency check uses `commit_author`
+    # (T-7636: Herald commits as `agent_herald`, artisan/mason as agent_sub2/agent_sub1), not this key. The ledger id and ticket targets are the role id `agent_herald` (ORG-100 role;
+    # 5 ledger entries use it). The @herald timer is NOT enabled by this change; when it is,
+    # give it the bounded-poke drop-in like artisan (review of T-7520).
+    "herald": {
+        "tmux_target_pane": "agent_herald-main:0",
+        "sudo_user": "agent_herald",
+        "jsonl_dir": Path("/home/agent_herald/.claude/projects/-home-agent-herald-pantheon-config"),
+        "ledger_agent_id": "agent_herald",
+        "ticket_targets": frozenset({"herald", "agent_herald", "role:agent_herald"}),
+        "pantheon_config_path": Path("/home/agent_herald/pantheon-config"),
+        "bridge_inbound_key": "herald",
+        "commit_author": "agent_herald",  # T-7636: Herald commits as `agent_herald <agent_herald@pantheon.local>`
+        "codex_subscription_account": "codex",
+        # Active tickets only (see artisan note): an unclaimed inbox ticket is pending, not stuck work.
         "queue_states": ("active",),
     },
 }
@@ -2383,14 +2412,15 @@ def _poke_activity_marker(cfg: dict, agent: str, predicate: str,
     """Newest activity for the runtime a poke would actually reach.
 
     Claude's transcript remains the historical marker for every legacy path.
-    P1.b on a controller-selected fallback is different: its upstream idle
-    decision came from that runtime's own log, so judging a Codex poke against
-    the stale, capped Claude transcript would immediately call a successful
-    fallback poke ineffective.  Fail closed to zero when the live log cannot be
+    P1.a and P1.b on a controller-selected fallback are different: the poke
+    reaches that runtime, so judging a Codex poke against the stale, capped
+    Claude transcript would immediately call a successful fallback poke
+    ineffective (T-5758 for P1.b; T-7303 for P1.a, a false ineffective-poke-idle
+    alert on orchestrator 2026-11-25).  Fail closed to zero when the live log cannot be
     read; bounded-poke still prevents churn.
     """
     harness = active_harness or _active_runtime_harness(agent, cfg)
-    if predicate == "p1b" and harness != "claude-code":
+    if predicate in ("p1a", "p1b") and harness != "claude-code":
         reading = p1b_idle_reading(cfg, agent)
         if reading.harness == harness and reading.last_event_ts is not None:
             return int(reading.last_event_ts)
@@ -2432,8 +2462,9 @@ def check_p1b(
     del bridge_url  # signature-preserved; no longer consulted (T-3075)
     name = agent or str(cfg.get("bridge_inbound_key") or "")
     log_mode = idle_source() != "pane"
-    # T-5807: gate on the ACTIVE harness's log, resolved once (the same resolver the idle
-    # reading uses). pane mode keeps its own jsonl-based signals, so it resolves directly.
+    # T-5807: log mode gates on the ACTIVE harness's log, resolved once by the same
+    # IdleReading used below. Pane mode is the complete pre-T-5793 Claude-jsonl
+    # eligibility path; the live harness is resolved later, at the dispatch boundary.
     reading = p1b_idle_reading(cfg, agent) if log_mode else None
     if reading is not None and (reading.verdict is not harness_idle.Verdict.IDLE
                                 or (reading.quiet_s or 0) < P1B_LOG_QUIET_SECONDS):
@@ -2442,7 +2473,13 @@ def check_p1b(
         # T-5807 (D15 b): checked BEFORE the operator gate, so a WORKING seat never pays
         # the 4 MB cross-account rollout tail.
         return False
-    harness = reading.harness if reading is not None else _active_runtime_harness(name, cfg)
+    # The pane rollback is the complete pre-T-5793 Claude-transcript path, not merely
+    # its two await predicates.  Resolving the controller-selected runtime here made
+    # a Codex-selected seat enter operator_last_inbound's Codex branch without the
+    # log-mode IdleReading it requires, so the rollback lever always read unlocatable
+    # and could never fire.  The eventual poke still resolves the live runtime at the
+    # dispatch boundary; only this legacy eligibility probe stays on Claude's jsonl.
+    harness = reading.harness if reading is not None else "claude-code"
     jsonl = None
     if harness == "claude-code" or not log_mode:
         jsonl = find_latest_jsonl(cfg["jsonl_dir"], cfg["sudo_user"])
@@ -2521,7 +2558,9 @@ def check_p1b(
     if agent_committed_recently(
         cfg["pantheon_config_path"],
         cfg["sudo_user"],
-        cfg["bridge_inbound_key"],
+        # T-7636: the seat's git author, not its persona label (they differ for every
+        # seat but orchestrator). Fallback keeps a config without the key on the old behaviour.
+        cfg.get("commit_author") or cfg["bridge_inbound_key"],
         write_window,
     ):
         return False
@@ -2711,12 +2750,21 @@ def check_p1c(
 # ---------------------------------------------------------------------------
 
 
-P1A_POKE_PROMPT = (
-    "[activity-monitor P1.a] You appear idle (no commit/Telegram/ledger output"
-    " in >1hr) but your queue has >=1 actionable item. Check tickets/inbox/ +"
-    " tickets/active/ for target=orchestrator and pull the next"
-    " completable item."
-)
+def p1a_poke_prompt(cfg: dict) -> str:
+    """The P1.a poke for ONE recipient (T-7479). It names that seat's own actionable
+    queue, using exactly the ready-work predicate's inputs (`count_actionable_tickets`):
+    the seat's `queue_states` dirs and its `ticket_targets`, matched on target OR
+    delivered_to. A regular engineering seat (mason, artisan: active/ only, target mason)
+    is therefore never sent to the head engineering queue."""
+    states = cfg.get("queue_states", ("inbox", "active"))
+    dirs = " + ".join(f"tickets/{s}/" for s in states)
+    targets = ", ".join(sorted(cfg["ticket_targets"]))
+    return (
+        "[activity-monitor P1.a] You appear idle (no commit/Telegram/ledger output"
+        f" in >1hr) but your queue has >=1 actionable item. Check {dirs} for"
+        f" tickets whose target or delivered_to is one of: {targets}; pull the next"
+        " completable item."
+    )
 
 P1B_POKE_PROMPT = (
     "[activity-monitor P1.b] You appear to be in self-imposed wait-state while"
@@ -2785,9 +2833,52 @@ def send_poke(cfg: dict, prompt: str, *, harness: str | None = None) -> bool:
         r = subprocess.run(
             cmd, capture_output=True, text=True, check=False, timeout=_TMUX_TIMEOUT_SECONDS
         )
+        _log_poke_helper_output(cfg, r)
         return r.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired as exc:
+        _log_poke_helper_timeout(cfg, exc)  # T-7503 r2: a stuck helper must not time out silently
         return False
+    except OSError:
+        return False
+
+
+_POKE_LOG_MAX_CHARS = 600
+
+
+def _log_poke_helper_output(cfg: dict, r) -> None:
+    """T-7503: a poke whose text sat unsubmitted for 45 min logged only 'poke sent', because
+    the helper's stdout/stderr were dropped. Always log them on a non-zero exit; on rc 0 log
+    the last non-blank line (the helper's verdict or warning), so the next false pass names
+    the submit verdict. Never raises: logging must not change the poke result."""
+    try:
+        agent = str(cfg.get("agent") or cfg.get("bridge_inbound_key") or "?")
+        out = str(getattr(r, "stdout", "") or "").strip()
+        err = str(getattr(r, "stderr", "") or "").strip()
+        rc = r.returncode
+        if rc != 0:
+            _log(agent, f"poke helper rc={rc} stdout={out[-_POKE_LOG_MAX_CHARS:]!r}"
+                        f" stderr={err[-_POKE_LOG_MAX_CHARS:]!r}")
+            return
+        last = next((ln for ln in reversed((err + "\n" + out).splitlines()) if ln.strip()), "")
+        if last:
+            _log(agent, f"poke helper rc=0 verdict={last.strip()[-_POKE_LOG_MAX_CHARS:]!r}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _log_poke_helper_timeout(cfg: dict, exc: subprocess.TimeoutExpired) -> None:
+    """T-7503 r2: the helper outran _TMUX_TIMEOUT_SECONDS. TimeoutExpired carries what it had
+    written so far (bytes or str); log it so the stuck verdict is not lost. Never raises."""
+    try:
+        def _txt(v) -> str:
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", "replace")
+            return str(v or "").strip()[-_POKE_LOG_MAX_CHARS:]
+        agent = str(cfg.get("agent") or cfg.get("bridge_inbound_key") or "?")
+        _log(agent, f"poke helper TIMEOUT after {_TMUX_TIMEOUT_SECONDS}s"
+                    f" stdout={_txt(exc.stdout)!r} stderr={_txt(exc.stderr)!r}")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _pane_idle_probe(cfg: dict, harness: str | None = None) -> bool | None:
@@ -2919,12 +3010,11 @@ def _note_gate_deferral(cfg: dict, agent: str, predicate: str) -> None:
 
 
 def _gate_text_poke(cfg: dict, agent: str, predicate: str) -> str | None:
-    """The harness for a text poke, or None when the poke must DEFER (log mode only:
-    the pane is not positively inject-safe). pane mode keeps the pre-T-5793 send.
-    T-5815: N consecutive deferrals escalate once to Recovery; a non-deferral re-arms."""
+    """The harness for a text poke, or None when the pane is not positively
+    inject-safe.  The idle-source switch chooses how a poke becomes eligible; it
+    never authorizes pasting over a modal, dialog, busy pane, or draft.  T-5815:
+    N consecutive deferrals escalate once to Recovery; a non-deferral re-arms."""
     harness = _active_runtime_harness(agent, cfg)
-    if idle_source() == "pane":
-        return harness
     safe, reason = _inject_verdict(cfg, agent, harness)
     _track_composer_starvation(agent, reason, int(time.time()))
     if safe:
@@ -3188,7 +3278,16 @@ def quiet_is_attributable(
 
 # T-4141: the pokes this monitor injects. If one never submitted it sits in the
 # composer; flush it with a bare Enter (bounded) instead of stacking another on top.
-STUCK_POKE_PROMPTS = (P1A_POKE_PROMPT, P1B_POKE_PROMPT, P1C_POKE_PROMPT)
+#: the head seat's rendering, kept for importers/tests that name the constant.
+P1A_POKE_PROMPT = p1a_poke_prompt(AGENT_CONFIG["orchestrator"])
+
+
+def stuck_poke_prompts(cfg: dict) -> tuple[str, ...]:
+    """The poke texts this recipient can have stuck in its composer (P1.a is per-seat, T-7479).
+    A config without ``ticket_targets`` cannot have been sent a P1.a, so only P1.b/P1.c are
+    checked; a missing key must never abort the whole stuck-poke check."""
+    p1a = (p1a_poke_prompt(cfg),) if cfg.get("ticket_targets") else ()
+    return p1a + (P1B_POKE_PROMPT, P1C_POKE_PROMPT)
 MAX_STUCK_POKE_REPRESSES = 3
 
 
@@ -3208,7 +3307,7 @@ def _flush_stuck_poke(cfg: dict, agent: str, state_path: Path) -> bool:
         pane_text = capture_pane(cfg["tmux_target_pane"], cfg["sudo_user"])
         profile = sv.get_profile("claude-code")
         stuck = bool(pane_text) and any(
-            sv.should_repress(profile, pane_text, p) for p in STUCK_POKE_PROMPTS)
+            sv.should_repress(profile, pane_text, p) for p in stuck_poke_prompts(cfg))
     except Exception:
         return False
     if not stuck:
@@ -4102,7 +4201,7 @@ def main(argv: list[str] | None = None) -> int:
     # Check P1.a first (it's a stronger signal: completely-idle).
     if not intake_held and check_p1a(cfg, idle_threshold):
         _log(agent, "P1.a fired: idle > threshold + queue ≥ 1")
-        rc = _dispatch_poke(cfg, agent, "p1a", P1A_POKE_PROMPT, state_path,
+        rc = _dispatch_poke(cfg, agent, "p1a", p1a_poke_prompt(cfg), state_path,
                             bounded_enabled=bounded_poke_enabled,
                             max_ineffective=max_ineffective_pokes)
         if rc != USAGE_SUPPRESSED:

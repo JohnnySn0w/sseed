@@ -29,6 +29,11 @@ def _real_engine(tmp_path):
         dest = repo / unit["source"]
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO_ROOT / unit["source"], dest)
+    # T-7648: the real manifest's reference-only group names credential-broker, which must be a registry component
+    _p, broker = H.write_contract(repo, "credential-broker", ops={"install": [H.dir_op("cb-1", "/srv/pantheon/x")]},
+                                  scopes=["system"])
+    hs = yaml.safe_load((repo / "tools/germinate/components/host-substrate.yaml").read_text())["component"]["contract_digest"]
+    H.make_checkout(repo, [H.row(CID, hs), H.row("credential-broker", broker)])
     return F.load_manifest(doc, repo_root=repo), H.engine(tmp_path, repo)
 
 

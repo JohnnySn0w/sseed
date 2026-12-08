@@ -62,13 +62,14 @@ _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 PROMPT_WITH_PATH = (
     "This seat is being put into deep sleep (ORG-106) and this session will end shortly. Please "
     "write a fresh {path} capturing current state, in-flight work, and immediate next actions "
-    "for the session that wakes you. When done, say \"handoff written\" and stop. Rewrite the "
+    "for the session that wakes you. "
+    "Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. When done, say \"handoff written\" and stop. Rewrite the "
     "file even if nothing changed since your last handoff: the sleep waits for the file's "
     "modification time, not for your reply."
 )
 PROMPT_NO_PATH = (
     "This seat is being put into deep sleep (ORG-106) and this session will end shortly. Please "
-    "write your handoff notes now, say \"handoff written\" and stop."
+    "write your handoff notes now. Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. Then say \"handoff written\" and stop."
 )
 
 

@@ -47,6 +47,7 @@ from tools.germinate.engine import handlers_digest as HD
 from tools.germinate.engine import planner_digest as PD
 from tools.germinate.engine.ids import COMPONENT_ID_RE
 from tools.germinate.engine.invariant_digest import InvariantDigestError, compute as compute_list_digest
+from tools.germinate import health1_root_contract as HRC
 from tools.germinate.op_registry import ENGINE_KINDS
 from tools.germinate.registry.contract_digest import ContractDigestError, compute_contract_digest
 from tools.germinate.registry.load import RegistryLoadError, load_file
@@ -84,7 +85,7 @@ OPTIONAL = frozenset(
     }
 )
 _ID_RE = COMPONENT_ID_RE  # T-5949: defined in ids.py (leaf module); re-exported under the old private name
-_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 
 PLANNER_KIND_REFUSAL = (
     "component `{id}` declares `planner_kind: {value}`; only `python` is accepted. External-executable "
@@ -487,6 +488,10 @@ def load_contract(
         raise ContractError(str(exc)) from None
     if body["contract_digest"] != digest:
         raise ContractError(f"{where}: written contract_digest {body['contract_digest']!r} != recomputed {digest} (ORG-081 D-9)")
+    try:
+        HRC.declaration_from_body(body, module_path)
+    except HRC.RootResourceError as exc:
+        raise ContractError(f"{where}: {exc}") from None
     depends_on = _str_list(f"{where}.depends_on", body["depends_on"]) if body["depends_on"] else ()
     if cid in depends_on:
         raise ContractError(f"{where}: a component cannot depend on itself")

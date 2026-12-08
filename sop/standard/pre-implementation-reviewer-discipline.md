@@ -86,7 +86,7 @@ HO design call" rather than answering.
 
 ## When NOT to dispatch the pre-impl reviewer (the cheap-action exception)
 
-Per `feedback_cheap_action_just_try.md` + the cost-asymmetry framing — skip the reviewer step ONLY when:
+Per P7 (cost asymmetry: cheap action over deliberation, `rulebook/principles.md`) — skip the reviewer step ONLY when:
 
 - **Single-file content edit** — typo fix, transition log append, ratify-status field flip
 - **Cron output / mechanical log artifact** — ledger append, journal capture, sync-alert recording
@@ -142,9 +142,8 @@ A subagent operating in a linked worktree (`/tmp/<repo>-T-NNNN`) shares ONE `.gi
 - `sop/standard/testing-depth-and-scope.md` — the matrix the reviewer applies
 - `architecture/adr/ORG-054-project-ontology-and-upward-justification.md` + `sop/standard/project-lifecycle.md` — the authority and procedure the Project/purpose chain check resolves against
 - `rulebook/policies/goal-mapping.md` — where genuinely unmapped/goal-shaped work routes instead of a chain DEFECT
-- `feedback_implementer_dispatch_isolation_worktree_pattern.md` — sibling discipline for implementer dispatch isolation
-- `feedback_cheap_action_just_try.md` — P7 cost-asymmetry counterpart (cheap to dispatch reviewer; expensive to skip)
-- `feedback_reviewer_step_valuable_even_for_one_offs.md` — Recovery's per-account memory pin
+- `sop/standard/staging-a-worker-dispatch.md` — sibling discipline for implementer dispatch isolation
+- `rulebook/principles.md` P7 — cost-asymmetry counterpart (cheap to dispatch reviewer; expensive to skip)
 - [`bugs/git-stash-is-repo-wide-not-worktree-scoped-cross-arc-collision.md`](../../bugs/git-stash-is-repo-wide-not-worktree-scoped-cross-arc-collision.md) — worktree stash-collision hazard (§Worktree git-hygiene above)
 - [`lessons/2026-09-16-reviewer-pre-review-co-spec.md`](../../lessons/2026-09-16-reviewer-pre-review-co-spec.md) — reviewer pre-review co-spec pattern: sending a tightening requirement BEFORE the implementer's candidate freeze can collapse two review rounds into one (T-3782 round 4). A scoped practice adjacent to this SOP's pre-impl dispatch, not part of it — pointer only.
 - T-0471 (the trigger case that surfaced this pattern)

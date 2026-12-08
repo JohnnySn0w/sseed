@@ -23,13 +23,14 @@ def _manifest(bundle: Path) -> Path:
     excluded = ["CLAUDE.md", "AGENTS.md", "HER" + "MES.md"]
     payloads = {
         "python": b"\x7fELF\x02\x01fixture-python",
-        "hermes": b"#!/opt/pantheon/hermes-agent/v0.22.2/bin/python3\n",
-        "runtime-file:lib/python3.12/site-packages/dependency.py": b"PINNED = True\n",
-        "python-config": b"home = /opt/pantheon/hermes-agent/v0.22.2\nversion = 3.12.3\n",
+        "hermes": r.HERMES_LAUNCHER,
+        "runtime-file:app/hermes": b"from hermes_cli.main import main\nmain()\n",
+        "runtime-file:lib/python3.14/site-packages/dependency.py": b"PINNED = True\n",
         "lock": b"dependency==1.0 --hash=sha256:" + b"c" * 64 + b"\n",
         "provenance": json.dumps({
             "hermes_version": "v0.22.2", "hermes_commit": HERMES_COMMIT,
-            "hermes_archive_sha256": HERMES_ARCHIVE, "python_version": "3.12.3",
+            "hermes_archive_sha256": HERMES_ARCHIVE,
+            "python_runtime": r.PYTHON_RUNTIME,
             "offline": True,
         }, sort_keys=True).encode() + b"\n",
         "source-marker": json.dumps({"commit": SOURCE_COMMIT, "sparse": True,
@@ -53,8 +54,8 @@ def _manifest(bundle: Path) -> Path:
     targets = {
         "python": "/opt/pantheon/hermes-agent/v0.22.2/bin/python3",
         "hermes": "/opt/pantheon/hermes-agent/v0.22.2/bin/hermes",
-        "runtime-file:lib/python3.12/site-packages/dependency.py": "/opt/pantheon/hermes-agent/v0.22.2/lib/python3.12/site-packages/dependency.py",
-        "python-config": "/opt/pantheon/hermes-agent/v0.22.2/pyvenv.cfg",
+        "runtime-file:app/hermes": "/opt/pantheon/hermes-agent/v0.22.2/app/hermes",
+        "runtime-file:lib/python3.14/site-packages/dependency.py": "/opt/pantheon/hermes-agent/v0.22.2/lib/python3.14/site-packages/dependency.py",
         "lock": "/opt/pantheon/hermes-agent/v0.22.2/requirements.lock",
         "provenance": "/opt/pantheon/hermes-agent/v0.22.2/PROVENANCE.json",
         "source-marker": f"/opt/pantheon/deepseek-seat/source/{SOURCE_COMMIT}/.pantheon-sparse-source.json",
@@ -87,7 +88,7 @@ def _manifest(bundle: Path) -> Path:
         "hermes_version": "v0.22.2",
         "hermes_commit": HERMES_COMMIT,
         "hermes_archive_sha256": HERMES_ARCHIVE,
-        "python_version": "3.12.3",
+        "python_runtime": r.PYTHON_RUNTIME,
         "source_commit": SOURCE_COMMIT,
         "skills_digest": skills_digest,
         "files": entries,
@@ -113,6 +114,74 @@ def _tree(root: Path) -> dict[str, tuple[bytes, int]]:
         str(p.relative_to(root)): (p.read_bytes(), stat.S_IMODE(p.stat().st_mode))
         for p in root.rglob("*") if p.is_file()
     }
+
+
+def test_total_capacity_admits_measured_closure_and_refuses_one_byte_over_ceiling_before_write(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    measured_closure = 754_171_885
+    expected_ceiling = 805_306_368
+    assert r._MAX_TOTAL == expected_ceiling
+    assert r._enforce_total_capacity(0, measured_closure) == measured_closure
+    assert r._enforce_total_capacity(0, expected_ceiling) == expected_ceiling
+    with pytest.raises(r.InstallError, match="total oversize"):
+        r._enforce_total_capacity(expected_ceiling, 1)
+
+    root = tmp_path / "root"
+    bundle = tmp_path / "bundle"
+    root.mkdir(); bundle.mkdir()
+    root.chmod(0o755); bundle.chmod(0o755)
+    manifest = _manifest(bundle)
+    files = json.loads(manifest.read_text())["files"]
+    fixture_total = sum((bundle / entry["source"]).stat().st_size for entry in files)
+    monkeypatch.setattr(r, "_MAX_TOTAL", fixture_total - 1)
+    with pytest.raises(r.InstallError, match="total oversize"):
+        r.RuntimeInstaller(root, bundle, manifest)
+    assert _tree(root) == {}
+
+
+def test_per_file_cap_remains_192_mib_and_refuses_independently(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert r._MAX_FILE == 192 * 1024 * 1024
+    monkeypatch.setattr(r, "_MAX_FILE", 3)
+    monkeypatch.setattr(r, "_MAX_TOTAL", 1024 * 1024)
+    root = tmp_path / "root"
+    bundle = tmp_path / "bundle"
+    root.mkdir(); bundle.mkdir()
+    root.chmod(0o755); bundle.chmod(0o755)
+    manifest = _manifest(bundle)
+    with pytest.raises(r.InstallError, match="python oversize"):
+        r.RuntimeInstaller(root, bundle, manifest)
+    assert _tree(root) == {}
+
+
+def test_duplicate_and_digest_guards_remain_fail_closed(tmp_path: Path):
+    duplicate_root = tmp_path / "duplicate-root"
+    duplicate_bundle = tmp_path / "duplicate-bundle"
+    duplicate_root.mkdir(); duplicate_bundle.mkdir()
+    duplicate_root.chmod(0o755); duplicate_bundle.chmod(0o755)
+    duplicate_manifest = _manifest(duplicate_bundle)
+    duplicate_doc = json.loads(duplicate_manifest.read_text())
+    duplicate_doc["files"][1]["source"] = duplicate_doc["files"][0]["source"]
+    duplicate_manifest.chmod(0o644)
+    duplicate_manifest.write_text(json.dumps(duplicate_doc, sort_keys=True), encoding="ascii")
+    duplicate_manifest.chmod(0o444)
+    with pytest.raises(r.InstallError, match="manifest duplicate"):
+        r.RuntimeInstaller(duplicate_root, duplicate_bundle, duplicate_manifest)
+    assert _tree(duplicate_root) == {}
+
+    digest_root = tmp_path / "digest-root"
+    digest_bundle = tmp_path / "digest-bundle"
+    digest_root.mkdir(); digest_bundle.mkdir()
+    digest_root.chmod(0o755); digest_bundle.chmod(0o755)
+    digest_manifest = _manifest(digest_bundle)
+    digest_doc = json.loads(digest_manifest.read_text())
+    digest_doc["files"][0]["sha256"] = "0" * 64
+    digest_manifest.chmod(0o644)
+    digest_manifest.write_text(json.dumps(digest_doc, sort_keys=True), encoding="ascii")
+    digest_manifest.chmod(0o444)
+    with pytest.raises(r.InstallError, match="bundle digest mismatch"):
+        r.RuntimeInstaller(digest_root, digest_bundle, digest_manifest)
+    assert _tree(digest_root) == {}
 
 
 def test_missing_empty_and_wrong_pin_refuse_before_write(tmp_path: Path):
@@ -159,6 +228,7 @@ def test_install_is_digest_receipted_read_only_and_repeated_fire_is_noop(tmp_pat
     assert receipt["schema"] == r.RECEIPT_SCHEMA
     assert receipt["manifest_sha256"] == first.manifest_sha256
     assert receipt["source_commit"] == SOURCE_COMMIT
+    assert receipt["python_runtime"] == r.PYTHON_RUNTIME
     assert receipt["files"]
 
 
@@ -209,6 +279,20 @@ def test_stale_receipt_and_role_suffix_retarget_refuse(tmp_path: Path):
     manifest2.chmod(0o644); manifest2.write_text(json.dumps(doc)); manifest2.chmod(0o444)
     with pytest.raises(r.InstallError, match="role target"):
         r.RuntimeInstaller(root2, bundle2, manifest2)
+
+
+@pytest.mark.parametrize("field", ["source_commit", "skills_digest", "python_runtime"])
+def test_receipt_provenance_drift_refuses_repeated_install(tmp_path: Path, field: str):
+    installer, root, _ = _installer(tmp_path)
+    installer.install()
+    receipt = root / r.RECEIPT_PATH
+    value = json.loads(receipt.read_text())
+    value[field] = {} if field == "python_runtime" else "0" * len(value[field])
+    receipt.chmod(0o600)
+    receipt.write_text(json.dumps(value), encoding="ascii")
+    receipt.chmod(0o400)
+    with pytest.raises(r.InstallError, match="provenance drift"):
+        installer.install()
 
 
 def test_intermediate_symlink_and_nonregular_target_refuse(tmp_path: Path):
@@ -280,7 +364,7 @@ def test_live_root_and_flagless_cli_refuse(monkeypatch, capsys):
 
 @pytest.mark.parametrize("role", [
     "python",
-    "runtime-file:lib/python3.12/site-packages/dependency.py",
+    "runtime-file:lib/python3.14/site-packages/dependency.py",
     "source-file:tools/runtime.py",
     "skill-file:pantheon/example/SKILL.md",
 ])
@@ -320,3 +404,63 @@ def test_tampered_manifest_archive_sha_refused_root_untouched(tmp_path: Path):
         r.RuntimeInstaller(root, bundle, manifest)
     assert list(root.iterdir()) == []
     assert _tree(root) == {}
+
+
+@pytest.mark.parametrize("field", [
+    "distribution",
+    "release",
+    "release_commit",
+    "version",
+    "target",
+    "flavor",
+    "archive",
+    "archive_url",
+    "archive_sha256",
+    "minimum_glibc",
+])
+def test_python_runtime_provenance_is_exact_and_receipted(tmp_path: Path, field: str):
+    root = tmp_path / "root"
+    bundle = tmp_path / "bundle"
+    root.mkdir(); bundle.mkdir()
+    root.chmod(0o755); bundle.chmod(0o755)
+    manifest = _manifest(bundle)
+    doc = json.loads(manifest.read_text())
+    doc["python_runtime"][field] = "wrong"
+    manifest.chmod(0o644)
+    manifest.write_text(json.dumps(doc, sort_keys=True), encoding="ascii")
+    manifest.chmod(0o444)
+    with pytest.raises(r.InstallError, match="interpreter pin"):
+        r.RuntimeInstaller(root, bundle, manifest)
+    assert _tree(root) == {}
+
+
+def test_legacy_python_312_manifest_and_absolute_launcher_refuse(tmp_path: Path):
+    root = tmp_path / "root"
+    bundle = tmp_path / "bundle"
+    root.mkdir(); bundle.mkdir()
+    root.chmod(0o755); bundle.chmod(0o755)
+    manifest = _manifest(bundle)
+    doc = json.loads(manifest.read_text())
+    doc["python_runtime"]["version"] = "3.12.3"
+    manifest.chmod(0o644)
+    manifest.write_text(json.dumps(doc, sort_keys=True), encoding="ascii")
+    manifest.chmod(0o444)
+    with pytest.raises(r.InstallError, match="interpreter pin"):
+        r.RuntimeInstaller(root, bundle, manifest)
+
+    bundle2 = tmp_path / "bundle2"
+    bundle2.mkdir(); bundle2.chmod(0o755)
+    manifest2 = _manifest(bundle2)
+    doc2 = json.loads(manifest2.read_text())
+    entry = next(item for item in doc2["files"] if item["role"] == "hermes")
+    payload = bundle2 / entry["source"]
+    payload.chmod(0o644)
+    bad = b"#!/opt/pantheon/hermes-agent/v0.22.2/bin/python3\n"
+    payload.write_bytes(bad)
+    payload.chmod(0o444)
+    entry["sha256"] = hashlib.sha256(bad).hexdigest()
+    manifest2.chmod(0o644)
+    manifest2.write_text(json.dumps(doc2, sort_keys=True), encoding="ascii")
+    manifest2.chmod(0o444)
+    with pytest.raises(r.InstallError, match="entrypoint"):
+        r.RuntimeInstaller(root, bundle2, manifest2)

@@ -1359,12 +1359,20 @@ def _pre_u5_planner(tmp_path):
 #: the CURRENT tools.persona_installer, which now emits that kind; grant the base exactly that
 #: one entry (and assert it is all it lacks), so everything else must still match byte for byte.
 _T5480_KINDS = ("seat-codex-hook-config",)
+#: T-7651: the default-off settings-merge kind joins the map the same way (no default plan emits it).
+_T7651_KINDS = ("seat-claude-settings-merge", "seat-claude-hook-install")
+#: T-7650: the eight default-off seat_bootstrap kinds join the map too. No live seat opts in, so the
+#: plans compared below never emit them (not asserted as exercised, unlike the T-5480 kind).
+_T7650_KINDS = ("seat-claude-onboarding", "seat-git-identity", "seat-manifest-pin-bootstrap",
+                "seat-npm-global-install", "seat-pip-user-install", "seat-profile-line",
+                "seat-user-unit-mask", "seat-venv")
 
 
 def _grant_t5480_kind_mapping(old):
+    granted = _T5480_KINDS + _T7650_KINDS + _T7651_KINDS
     missing = sorted(set(HM._INSTALL_KIND_MAP) - set(old._INSTALL_KIND_MAP))
-    assert missing == sorted(_T5480_KINDS), missing
-    old._INSTALL_KIND_MAP = {**old._INSTALL_KIND_MAP, **{k: HM._INSTALL_KIND_MAP[k] for k in _T5480_KINDS}}
+    assert missing == sorted(granted), missing
+    old._INSTALL_KIND_MAP = {**old._INSTALL_KIND_MAP, **{k: HM._INSTALL_KIND_MAP[k] for k in granted}}
     assert old._INSTALL_KIND_MAP == HM._INSTALL_KIND_MAP
 
 
@@ -1986,3 +1994,73 @@ def test_t5868b_a_non_halting_pause_and_restore_are_unchanged(tmp_path):
     [outcome] = _apply(eng, scope, _desired("running", RESTORE_STAMP))
     back = _rs_state(eng, "specialist")
     assert outcome.state == "SATISFIED" and back["seat_state"] is None and len(back["seat_state_tombstones"]) == 1
+
+
+def _t6818_to_drain(owner_tamper=None, **record_tamper):
+    """A mason pause sim stopped before rs-drain, its paused-intake record optionally tampered."""
+
+    sim = _sim("mason")
+    ops = _pause("mason")
+    by = _by_id(ops)
+    _run(sim, [op for op in ops if op["operation_id"] in ("rs-manifest", "rs-seat-state") or op["operation_id"].startswith("rs-timer-")])
+    if record_tamper or owner_tamper:
+        state = sim.dump_state()
+        rec = state["seats"]["agent_sub1"]["seat_state"]
+        state["seats"]["agent_sub1"]["seat_state"] = dict(rec, **record_tamper, **({"owner": owner_tamper} if owner_tamper else {}))
+        sim.load_state(state)
+    state = sim.dump_state()
+    state["seats"]["agent_sub1"]["units"]["pantheon-inbox-consumer@mason.service"]["ActiveState"] = "active"
+    sim.load_state(state)
+    return sim, _inst(by["rs-drain"]), json.loads(by["rs-seat-state"]["desired"]["document"])["pause_id"]
+
+
+def test_t6818_halt_reason_names_the_plans_pause_id_and_a_valid_record_pages_its_owner():
+    sim, drain, plan_pause = _t6818_to_drain()
+    with pytest.raises(HMH.EscalatingHalt) as info:
+        sim.execute(drain)
+    assert f"pause {plan_pause} HALTED" in info.value.reason
+    assert "failed validation" not in info.value.reason
+    assert info.value.recipients == ("recovery", "orchestrator")
+
+
+def test_t6818_an_invalid_record_still_escalates_without_interpolating_any_record_field():
+    evil = "EVILREASON\x1b[8m"
+    sim, drain, plan_pause = _t6818_to_drain(owner_tamper="evil-owner", reason="")
+    with pytest.raises(HMH.EscalatingHalt) as info:
+        sim.execute(drain)
+    assert f"pause {plan_pause} HALTED" in info.value.reason
+    assert "seat-state record failed validation (1 problem(s))" in info.value.reason
+    assert "evil" not in info.value.reason.lower() and evil not in info.value.reason
+    assert info.value.recipients == ("recovery",)  # an unvalidated owner is never a page recipient
+    assert info.value.recipient == "recovery"
+
+
+def _t6818_halted(sim):
+    ops = _pause("mason")
+    for raw in ops:
+        if raw["operation_id"] == "rs-commit":
+            break
+        sim.execute(_inst(raw))
+    commit = _inst(_by_id(ops)["rs-commit"])
+    exc = HMH.EscalatingHalt("x", recipient="recovery", subject="agent_sub1")
+    run_id = "01HZZZZZZZZZZZZZZZZZZZZZZZ"
+    sim.on_halted(run_id, commit, exc)
+    return commit, exc, run_id
+
+
+def test_t6818_on_halted_is_idempotent_for_a_valid_matching_halted_record():
+    sim = _sim("mason")
+    commit, exc, run_id = _t6818_halted(sim)
+    before = _state(sim, "mason")
+    sim.on_halted(run_id, commit, exc)
+    assert _state(sim, "mason") == before
+
+
+def test_t6818_a_malformed_matching_halted_record_is_refused_not_silently_accepted():
+    sim = _sim("mason")
+    commit, exc, run_id = _t6818_halted(sim)
+    state = sim.dump_state()
+    state["seats"]["agent_sub1"]["seat_state"] = dict(state["seats"]["agent_sub1"]["seat_state"], halted_at="garbage")
+    sim.load_state(state)
+    with pytest.raises(HMH.OperationFailed, match="refusing to accept an invalid halted seat-state record"):
+        sim.on_halted(run_id, commit, exc)

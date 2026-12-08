@@ -34,6 +34,7 @@ from unittest import mock
 from tools import codex_telegram_bridge as bridge
 from tools import persona_bringup
 from tools import runtime_controller as rc
+from tools import runtime_credential_gate as credential_gate
 from tools import t2611_recovery_persona_apply as persona_apply
 from tools.bringup_acceptance import harness_runtime
 from tools.bringup_acceptance.harness_runtime import (
@@ -423,6 +424,13 @@ class OrchestratorCodexBootstrapTest(unittest.TestCase):
                     )
 
             adapters = {item.launch.harness: Adapter(item) for item in candidates}
+            # T-7654: a declared fallback is selectable only once it has signed in; this test
+            # models the healthy-fallback case, so the codex fallback reads as signed in.
+            signed_in = mock.patch.object(
+                credential_gate, "binding_verdict", return_value=credential_gate.CredentialVerdict(True, "signed-in")
+            )
+            signed_in.start()
+            self.addCleanup(signed_in.stop)
 
             class ReceiverBackend:
                 def execute(self, action: str, binding) -> dict[str, object]:

@@ -20,8 +20,26 @@ after the stop restores the old binding and restarts both units (exit 5). The ro
 deleted by this tool. --rollback restores the newest history entry unless Chronicle pruning has
 stamped that entry ``rollout_pruned_at``; that one-rotation-deep rollback is then refused.
 
-Exit: 0 ok (rotated, not-due, busy, dry-run, rolled-back, no-thread); 1 nothing to roll back;
-3 checkpoint not acked (no change); 4 refused (watchman live, or rollback rollout pruned); 5 failed and the
+T-7432: a CONTROLLER-OWNED seat (every codex seat today, watchman included) is not rotated here:
+this prints "controller-owned: rotation runs at launch (T-7432)" and exits 0, so an old timer is not
+a failure. Rotation then happens at the controller's pre-launch point (tools/codex_launch_rotation.py).
+The bespoke path below stays for a non-controller-owned binding.
+
+T-7453: --rollback on a CONTROLLER-OWNED seat restores the newest thread-history entry into
+thread.json with no unit stopped or started, and the next launch resumes that thread. It runs only
+while the seat is provably DOWN: the seat's app-server socket (from its controller route switch,
+~/.config/pantheon/codex-appserver-route.json) refuses or is absent, checked while holding the
+controller's per-persona runtime-operation lock. The lock excludes the controller's lock-holding
+operations (ensure/start); not every launch path takes it (rehydrate, replace, the MCP-startup
+relaunch), so the down check is the guard and the lock only narrows the window. Refused (exit 4,
+nothing changed) when: the route switch is missing or unreadable (unknown must not stand in for
+down), the socket answers or the probe is inconclusive, the controller lock is busy, the entry is
+stamped rollout_pruned_at, or the retired thread's rollout is gone (the supervisor would refuse to
+resume it). The thread bound now, if any and different, is kept as <stamp>-<id>.superseded.
+
+Exit: 0 ok (rotated, not-due, busy, dry-run, rolled-back, no-thread, controller-owned); 1 nothing to roll back;
+3 checkpoint not acked (no change); 4 refused (rollback rollout pruned or missing, or a controller-owned seat not
+provably down, or its controller busy); 5 failed and the
 old binding was restored; 6 failed AND the restore failed (loud: the seat needs a human);
 7 rotated but the seed mail failed; 8 the archive group cannot be applied (no change, also in --dry-run).
 """
@@ -41,13 +59,16 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tools import agent_role_map  # noqa: E402
 from tools import chronicle  # noqa: E402
 from tools import codex_handoff_checkpoint as chk  # noqa: E402
 from tools import codex_delivery as cd  # noqa: E402
 from tools import session_chronicle as sc  # noqa: E402
 from tools.tmux_target import pane_target_lenient as _exact_pane  # noqa: E402
 
-PERSONAS = ("codex", "watchman")
+# T-7452: specialist added for controller pre-launch rotation (codex_launch_rotation). This tool's own
+# live path still refuses every controller-owned persona (specialist included); only dry runs proceed.
+PERSONAS = ("codex", "watchman", "specialist")
 WRITER_UNIT = "codex-seat-delivery.service"
 DAEMON_UNIT = "codex-daemon.service"
 NEW_THREAD_TIMEOUT_S = 180.0
@@ -55,7 +76,12 @@ POLL_S = 2.0
 MAILBOX_ROOT = chk.MAILBOX_ROOT
 PANE_SESSION = "codex-session"
 BUSY_MARK = "Working ("
-WATCHMAN_REFUSAL = "watchman live rotation pending T-6113"
+REFUSAL_FMT = "{persona} live rotation pending T-6113"   # legacy text, kept for importers
+WATCHMAN_REFUSAL = REFUSAL_FMT.format(persona="watchman")
+CONTROLLER_OWNED_MSG = "controller-owned: rotation runs at launch (T-7432)"
+UNKNOWN_AUTHORITY_ROLLBACK_MSG = ("controller-owned rollback refused: the seat's instance.yaml binding is not "
+                                  "positively control-plane (unknown authority); nothing changed")
+ROUTE_REL = Path(".config/pantheon/codex-appserver-route.json")   # harness_adapter/codex.py _APP_SERVER_ROUTE_REL
 HISTORY_DIR = "thread-history"
 IN_FLIGHT = (cd.QUEUED, cd.ACCEPTED)
 SEED_SUBJECT = "Fresh thread after rotation (T-6115)"
@@ -257,12 +283,48 @@ def default_archive(cfg: Config, thread_id: str, rollout: Path, ts: str) -> dict
         root=cfg.chronicle_root, group=cfg.archive_group)
 
 
+#: T-7552: slack between the rollout's last write and a pane log's first stamp before the log is
+#: judged a LATER runtime's (same bound as codex_launch_rotation.TRAILING_FLUSH_S).
+PANE_LOG_SLACK_S = 120.0
+
+
+def pane_log_postdates_rollout(cfg: Config, thread_id: str) -> bool:
+    """T-7552: True when the live pane log's first stamp is later than the old thread's rollout's
+    last write (+ slack): that log was opened by a later runtime (e.g. specialist's claude session, whose
+    runtime.json persist was skipped), so it is not this codex thread's and must not be staged.
+    Unknown (no rollout, no log, no stamp) is False: the existing staging rule stands."""
+    rollout = find_rollout(cfg.codex_home, thread_id)
+    live = (cfg.log_dir or sc.pane_log_dir()) / f"pane-timed-{cfg.persona}.log"
+    if rollout is None or not sc._nonempty(live):
+        return False
+    first = sc._parse_time(sc._pane_first_stamp(live))
+    try:
+        last_write = rollout.stat().st_mtime
+    except OSError:
+        return False
+    return first is not None and first.timestamp() > last_write + PANE_LOG_SLACK_S
+
+
 def default_session_end(cfg: Config, pointer: dict, thread_id: str, when: datetime) -> dict:
     """Runs AFTER the stop, so the pane log is dead and may be staged. stage+certain make the
     claim key (runtime started_at, pane first stamp), which the supervisor's start-reconcile
-    (stage+certain, same runtime) then finds done: one record, not two."""
+    (stage+certain, same runtime) then finds done: one record, not two.
+
+    T-7552: when the live pane log postdates the rollout, it belongs to a later runtime; the
+    record is filed with NO pane log, pinned to the codex runtime identity, and the log is left
+    for its own session's end (the controller's H1 archives it under that runtime)."""
     state_root = cfg.persona_state_root or sc.persona_state_root()
     rt_started = sc._effective_runtime_record(cfg.persona, state_root).get("started_at")
+    if pane_log_postdates_rollout(cfg, thread_id):
+        ident = rt_started if isinstance(rt_started, str) and rt_started \
+            else f"thread-rotation:{thread_id}:{sc._iso(when)}"
+        req = sc.SessionEndRequest(
+            persona=cfg.persona, cause="thread-rotation", account_home=cfg.home,
+            handoff_file=cfg.home / "HANDOFF.md", harness="codex", stage=False, certain=True,
+            no_pane_log=True, rt_pinned=True, rt_started_at=ident,
+            uuid=thread_id, entrypoint="codex_thread_rotate", native_transcript=pointer,
+            state_root=cfg.persona_state_root, chronicle_root=cfg.chronicle_root, log_dir=cfg.log_dir)
+        return sc.session_end(req, now=when)
     pin = {}
     if not isinstance(rt_started, str) or not rt_started:
         # FALLBACK only: a bare codex seat's supervisor now writes runtime.json with started_at
@@ -285,16 +347,54 @@ def archive_group_problem(group: Optional[str]) -> Optional[str]:
 
 
 # ------------------------------------------------------------------ main flow
+def _controller_owned(persona: str) -> bool:
+    """T-6621 (T-7432: now a clean exit 0, rotation runs at launch): live rotation (and its rollback) stops/starts the bespoke codex-daemon + writer
+    units, which a control-plane seat does not have (the controller owns the whole pane).
+    FAIL CLOSED: True (refuse) unless the instance.yaml binding is readable, well-formed and
+    positively bespoke (a mapping with an account and NO `supervisor` marker). A control-plane
+    marker, a lookup error, a malformed binding or an unrecognised marker all refuse: unknown
+    authority must never select the bespoke path. watchman is refused unconditionally (T-6113)."""
+    if persona == "watchman":
+        return True
+    try:
+        binding = agent_role_map.instance_binding(persona)
+    except Exception:  # noqa: BLE001 -- unknown authority refuses
+        return True
+    if not isinstance(binding, dict) or not isinstance(binding.get("account"), str) \
+            or not binding["account"]:
+        return True
+    return binding.get("supervisor") is not None
+
+
+def _positively_control_plane(persona: str) -> bool:
+    """T-7453: the controller-owned rollback writes thread.json, so it needs POSITIVE control-plane
+    authority (a well-formed binding whose supervisor is exactly 'control-plane'); a lookup error,
+    a malformed binding or an unrecognised marker refuses."""
+    try:
+        binding = agent_role_map.instance_binding(persona)
+    except Exception:  # noqa: BLE001 -- unknown authority refuses
+        return False
+    return (isinstance(binding, dict) and isinstance(binding.get("account"), str)
+            and bool(binding["account"]) and binding.get("supervisor") == "control-plane")
+
+
 def rotate(cfg: Config, *, run_cmd=default_run_cmd, sleep: Callable[[float], None] = time.sleep,
            clock: Callable[[], float] = time.time, send=chk._mailbox_send,
            pane_busy: Callable[[], bool] = default_pane_busy,
            checkpoint_fn=chk.checkpoint, archive_fn=default_archive,
            session_end_fn=default_session_end,
-           group_problem: Callable[[Optional[str]], Optional[str]] = archive_group_problem) -> Result:
+           group_problem: Callable[[Optional[str]], Optional[str]] = archive_group_problem,
+           runtime_alive: Optional[Callable[[Path], bool]] = None,
+           operation_lock: Optional[Callable[[str], object]] = None) -> Result:
     if cfg.persona not in PERSONAS:
         return Result("usage", 2, f"unknown persona {cfg.persona!r}")
-    if cfg.persona == "watchman" and (cfg.rollback or not cfg.dry_run):
-        return Result("refused", 4, WATCHMAN_REFUSAL)
+    if (cfg.rollback or not cfg.dry_run) and _controller_owned(cfg.persona):
+        if cfg.rollback:
+            if not _positively_control_plane(cfg.persona):   # unknown authority never writes
+                return Result("rollback-refused", 4, UNKNOWN_AUTHORITY_ROLLBACK_MSG)
+            return _controller_rollback(cfg, clock, runtime_alive=runtime_alive,
+                                        operation_lock=operation_lock)
+        return Result("controller-owned", 0, CONTROLLER_OWNED_MSG)
     units = Units(run_cmd)
     if cfg.rollback:
         return _rollback(cfg, units, clock)
@@ -396,24 +496,142 @@ def _rebind(cfg: Config, old_id: str, rollout: Path, pointer: dict, now: float) 
     return hist
 
 
-def _rollback(cfg: Config, units: Units, clock) -> Result:
+def _newest_history(cfg: Config):
+    """(hist, old_id, record, None) for the newest rollback-able entry, else (.., .., .., Result)."""
     hdir = cfg.state_dir / HISTORY_DIR
     entries = sorted(hdir.glob("*.json")) if hdir.is_dir() else []
     if not entries:
-        return Result("no-history", 1, f"no entries in {hdir}")
+        return None, None, None, Result("no-history", 1, f"no entries in {hdir}")
     hist = entries[-1]
     try:
         doc = json.loads(hist.read_text(encoding="utf-8"))
         old_id, record = doc["old_thread_id"], doc["record"]
     except (OSError, ValueError, KeyError) as exc:
-        return Result("bad-history", 1, f"{hist}: {exc!r}; nothing changed")
+        return None, None, None, Result("bad-history", 1, f"{hist}: {exc!r}; nothing changed")
     if "rollout_pruned_at" in doc:
-        return Result(
+        return None, None, None, Result(
             "rollback-refused",
             4,
             f"{hist.name} has rollout_pruned_at={doc['rollout_pruned_at']!r}; "
             "the original rollout is no longer available, so rollback was refused; nothing changed",
         )
+    return hist, old_id, record, None
+
+
+def _route_socket(cfg: Config) -> tuple[Optional[Path], str]:
+    """The seat's app-server public socket from its controller route switch, or (None, why)."""
+    path = cfg.home / ROUTE_REL
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        sock = Path(str(doc["socket"]))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return None, f"no readable controller route switch at {path} ({type(exc).__name__})"
+    if not sock.is_absolute() or sock.name != "as.sock":
+        return None, f"route switch {path} names an invalid socket {str(sock)!r}"
+    return sock, ""
+
+
+def _lock_state_root(cfg: Config) -> Path:
+    """The controller's persona state root for the SEAT account: the same env overrides as
+    sc.persona_state_root, but the fallback is cfg.home (passwd-derived in main), never Path.home(),
+    because sudo -u can keep the caller's $HOME (the lock would land in the wrong account)."""
+    if cfg.persona_state_root is not None:
+        return Path(cfg.persona_state_root)
+    configured = os.environ.get("PANTHEON_PERSONA_STATE_DIR")
+    if configured:
+        return Path(configured)
+    state_dir = os.environ.get("PANTHEON_STATE_DIR")
+    if state_dir:
+        return Path(state_dir) / "personas"
+    return cfg.home / ".local" / "state" / "pantheon" / "personas"
+
+
+def _default_operation_lock(persona: str, *, state_root: Path):
+    from tools import runtime_controller   # lazy: heavy import, only the controller-owned rollback needs it
+    return runtime_controller.persona_operation_lock(persona, state_root=state_root, blocking=False)
+
+
+def _controller_rollback(cfg: Config, clock, *, runtime_alive=None, operation_lock=None) -> Result:
+    """T-7453: restore the newest thread-history entry for a controller-owned seat that is DOWN.
+
+    No unit is touched; the next controller launch resumes the restored thread. Every refusal
+    leaves thread.json and thread-history/ exactly as they were."""
+    if runtime_alive is None:
+        from tools import codex_launch_rotation as clr   # same liveness rule the launch uses
+        runtime_alive = clr.runtime_alive
+    if operation_lock is None:
+        state_root = _lock_state_root(cfg)
+        def lock(persona):
+            return _default_operation_lock(persona, state_root=state_root)
+    else:
+        lock = operation_lock
+    sock, why = _route_socket(cfg)
+    if sock is None:
+        return Result("rollback-refused", 4, f"cannot prove the seat is down: {why}; nothing changed")
+    try:
+        held = lock(cfg.persona)
+        held.__enter__()
+    except Exception as exc:  # noqa: BLE001 -- OperationLockBusy or an unreadable lock: refuse
+        return Result("rollback-refused", 4,
+                      f"controller runtime operation is busy or unlockable ({type(exc).__name__}: {exc}); "
+                      "retry when the seat is idle; nothing changed")
+    try:
+        if runtime_alive(sock):
+            return Result("rollback-refused", 4,
+                          f"seat runtime is live or not provably down ({sock}); stop the seat first "
+                          "(e.g. harness <persona> sleep), then retry; nothing changed")
+        hist, old_id, record, refused = _newest_history(cfg)
+        if refused is not None:
+            return refused
+        if find_rollout(cfg.codex_home, old_id) is None:
+            return Result("rollback-refused", 4,
+                          f"{hist.name}: thread {old_id} has no rollout under {cfg.codex_home}; the supervisor "
+                          "would refuse to resume it, so rollback was refused; nothing changed")
+        thread_json = cfg.state_dir / "thread.json"
+        cur = _read_id(thread_json)
+        try:   # T-7612: inside the write guard, so an unreadable thread.json is exit 5, never a traceback
+            before = thread_json.read_bytes() if thread_json.exists() else None
+        except OSError as exc:
+            return Result("rollback-failed", 5, f"cannot read {thread_json} ({exc!r}); nothing changed")
+        sup = None
+        try:
+            if cur is not None and cur != old_id:
+                sup = hist.parent / f"{_stamp(clock())}-{cur}.superseded"
+                sup.write_bytes(before)
+            _atomic_write(thread_json, record)
+            os.replace(hist, hist.with_name(hist.name + ".rolledback"))
+        except OSError as exc:
+            return _undo_controller_rollback(thread_json, before, sup, exc)
+    finally:
+        held.__exit__(None, None, None)
+    return Result("rolled-back", 0, f"restored thread {old_id}; the next launch resumes it")
+
+
+def _undo_controller_rollback(thread_json: Path, before: Optional[bytes], sup: Optional[Path],
+                              exc: OSError) -> Result:
+    """A write-phase failure: put thread.json back byte-for-byte and drop the .superseded copy.
+    Exit 5 (failed, old binding restored) or 6 (the restore failed too: loud)."""
+    try:
+        if before is None:
+            thread_json.unlink(missing_ok=True)
+        elif not thread_json.exists() or thread_json.read_bytes() != before:
+            tmp = thread_json.with_name(thread_json.name + ".restore-tmp")
+            tmp.write_bytes(before)
+            os.replace(tmp, thread_json)
+        if sup is not None:
+            sup.unlink(missing_ok=True)
+    except OSError as exc2:
+        return Result("restore-failed", 6,
+                      f"rollback write failed ({exc!r}) AND restoring thread.json failed ({exc2!r}); "
+                      f"inspect {thread_json} by hand before the next launch")
+    return Result("rollback-failed", 5, f"rollback write failed ({exc!r}); thread.json restored as it was")
+
+
+def _rollback(cfg: Config, units: Units, clock) -> Result:
+    hist, old_id, record, refused = _newest_history(cfg)
+    if refused is not None:
+        return refused
+    hdir = hist.parent
     thread_json = cfg.state_dir / "thread.json"
     try:
         units.stop(WRITER_UNIT)

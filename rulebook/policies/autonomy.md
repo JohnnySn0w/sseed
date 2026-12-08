@@ -106,6 +106,7 @@ Skip reason vocab:
 | `recent_telegram` | Last Telegram inbound to this agent was < 5 min ago; bridge `/health.last_inbound_at` |
 | `mid_turn` | Agent tmux pane does not match any sentinel in `IDLE_SENTINELS` (allow-list of known idle TUI footers: `? for shortcuts`, `ctrl+t to hide tasks`, …) — agent is mid-turn. New idle states get added to the tuple as discovered (T-0065). |
 | `tmux_unreachable` | `tmux capture-pane` or `tmux send-keys` returned non-zero |
+| `pane_dialog` | The submit helper refused (exit 3): the pane showed a dialog or modal after the paste, so Enter was not pressed. Operator action: inspect the pane (permission prompt, picker, modal) before touching tmux. Alerts like `tmux_unreachable` and shares its consecutive-skip streak. (T-7899) |
 | `empty_inbox` | No inbox tickets at all targeted at this agent |
 | `dependency_blocked` | Tickets exist but all are blocked on unfinished `depends_on` prereqs; operator action: resolve the blocking ticket |
 | `interactive_required` | Tickets exist and unblocked, but all have `interactive-required` label; operator action: pick up manually or remove the label |

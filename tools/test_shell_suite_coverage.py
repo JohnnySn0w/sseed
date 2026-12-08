@@ -126,6 +126,12 @@ _WRAPPER_REL = "tools/test_shell_suites.py"
 _RERUN = re.compile(r"run_shell_suites|test_shell_suites|test_[\w*?\[\]-]*\.sh")
 _SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
 _IGNORE_LIKE = ("--ignore", "--ignore-glob", "--deselect")
+_TMP_REAPER_PY311_SELECTOR = (
+    "${{ matrix.python-version == '3.11' && "
+    "'--ignore=tools/test_tmp_reaper.py' || '' }}"
+)
+_TMP_REAPER_IGNORE = "--ignore=tools/test_tmp_reaper.py"
+_TMP_REAPER_SELECTOR_MARKER = "__T7316_TMP_REAPER_SELECTOR_ARG__"
 
 
 # Compatibility alias for the existing local call sites. The implementation lives in a
@@ -147,7 +153,10 @@ def _invocations(run: str, is_command: Any) -> list[list[str]]:
     for line in run.replace("\\\n", " ").splitlines():
         for segment in _SEGMENT_SPLIT.split(line.strip()):
             try:
-                tokens = shlex.split(segment, comments=True)
+                lex = shlex.shlex(segment, posix=True, punctuation_chars=True)
+                lex.whitespace_split = True
+                lex.commenters = "#"
+                tokens = list(lex)
             except ValueError:
                 tokens = segment.split()
             for i, tok in enumerate(tokens):
@@ -226,6 +235,53 @@ def _job_problems(job: dict) -> list[str]:
     return why
 
 
+def _without_t7316_selector(run: str) -> tuple[str, list[str]]:
+    """Remove only T-7316's exact selector; every other expression stays fail-closed."""
+    if _TMP_REAPER_SELECTOR_MARKER in run:
+        return run, ["contains the reserved T-7316 selector parsing marker (fail closed)"]
+    count = run.count(_TMP_REAPER_PY311_SELECTOR)
+    why = [] if count == 1 else [
+        "must contain exactly one exact T-7316 Python 3.11 tmp-reaper selector; "
+        f"found {count}"
+    ]
+    start = 0
+    while (offset := run.find(_TMP_REAPER_PY311_SELECTOR, start)) >= 0:
+        before = run[offset - 1] if offset else ""
+        end = offset + len(_TMP_REAPER_PY311_SELECTOR)
+        after = run[end:end + 1]
+        if (before and not before.isspace()) or (after and not after.isspace()):
+            why.append("must place the exact T-7316 selector as a standalone pytest argument")
+        start = end
+    if count == 1:
+        marked = run.replace(_TMP_REAPER_PY311_SELECTOR, _TMP_REAPER_SELECTOR_MARKER)
+        parsed = _pytest_invocations(marked)
+        whole = [args for args in parsed if _is_whole_tree(args)]
+        marker_uses = sum(args.count(_TMP_REAPER_SELECTOR_MARKER) for args in parsed)
+        valid_argument = False
+        if len(whole) == 1:
+            args = whole[0]
+            marker_index = args.index(_TMP_REAPER_SELECTOR_MARKER) if _TMP_REAPER_SELECTOR_MARKER in args else -1
+            positionals, _opts = _options(args)
+            shell_syntax_before_marker = any(
+                (token and set(token) <= set("();<>|&")) or token == "$" or "`" in token
+                for token in args[:marker_index]
+            )
+            valid_argument = (
+                marker_uses == 1
+                and args.count(_TMP_REAPER_SELECTOR_MARKER) == 1
+                and positionals.count(_TMP_REAPER_SELECTOR_MARKER) == 1
+                and not ("--" in args and args.index("--") < marker_index)
+                and not shell_syntax_before_marker
+            )
+        if not valid_argument:
+            why.append(
+                "the exact T-7316 selector must be one ordinary pre-`--` pytest argument of the sole "
+                "whole-tree invocation, not a comment, command, prefix, option value, other invocation, "
+                "or post-`--` token"
+            )
+    return run.replace(_TMP_REAPER_PY311_SELECTOR, ""), why
+
+
 def outcome_check_violations(docs: dict[str, dict]) -> list[str]:
     """The PRIMARY net's wiring: the whole-tree pytest step must write a junit report (with
     `-o junit_family=xunit1`), and a LATER step in the SAME job must run
@@ -236,14 +292,17 @@ def outcome_check_violations(docs: dict[str, dict]) -> list[str]:
     for name, doc in docs.items():
         for job_name, job in (doc.get("jobs") or {}).items():
             steps = job.get("steps") or []
-            if any(_is_whole_tree(args) for step in steps for args in _pytest_invocations(step.get("run") or "")):
+            if any(_is_whole_tree(args) for step in steps
+                   for args in _pytest_invocations(_without_t7316_selector(step.get("run") or "")[0])):
                 out += [f"{name}: job {job_name!r} {why}" for why in _job_problems(job)]
             for i, step in enumerate(steps):
-                for args in _pytest_invocations(step.get("run") or ""):
+                run, selector_problems = _without_t7316_selector(step.get("run") or "")
+                for args in _pytest_invocations(run):
                     if not _is_whole_tree(args):
                         continue
                     label = f"{name}: job {job_name!r} step {step.get('name')!r}"
-                    out += [f"{label} {w}" for w in raw_expression_problems(step.get("run"))]  # T-4385 r3
+                    out += [f"{label} {w}" for w in selector_problems]
+                    out += [f"{label} {w}" for w in raw_expression_problems(run)]  # T-4385 r3
                     out += [f"{label} {w}" for w in _argv_ambiguities(args)]  # T-4367 belt
                     if len(_junit_paths(args)) > 1:
                         out.append(f"{label} passes the junit report flag more than once "
@@ -822,15 +881,69 @@ class TheGuardLogic(unittest.TestCase):
 class TheOutcomeWiringLogic(unittest.TestCase):
     """Fixtures for outcome_check_violations: the wiring must survive a workflow refactor."""
 
-    PYTEST = ('python -m pytest tools/ -q -n auto -o junit_family=xunit1 '
-              '--junitxml="${{ runner.temp }}/r.xml"')
+    PYTEST_BASE = ('python -m pytest tools/ -q -n auto -o junit_family=xunit1 '
+                   '--junitxml="${{ runner.temp }}/r.xml"')
+    PYTEST = f"{PYTEST_BASE} {_TMP_REAPER_PY311_SELECTOR}"
     CHECK = 'python tools/check_shell_suite_outcomes.py "${{ runner.temp }}/r.xml"'
 
     def found(self, *runs: str, matrix: Any = None) -> list[str]:
-        return outcome_check_violations({"ci.yml": _wf(*runs, matrix=matrix)})
+        sanctioned = []
+        for run in runs:
+            invocations = _pytest_invocations(run)
+            if any(_is_whole_tree(args) for args in invocations) and _TMP_REAPER_PY311_SELECTOR not in run:
+                run = f"{run} {_TMP_REAPER_PY311_SELECTOR}"
+            sanctioned.append(run)
+        return outcome_check_violations({"ci.yml": _wf(*sanctioned, matrix=matrix)})
 
     def test_the_real_shape_passes(self):
         self.assertEqual(self.found("pip install pytest", self.PYTEST, self.CHECK), [])
+
+    def test_t7316_selector_and_expression_mutations_fail_closed(self):
+        def check(pytest_run: str) -> list[str]:
+            return outcome_check_violations({"ci.yml": _wf(pytest_run, self.CHECK)})
+
+        self.assertEqual(check(self.PYTEST), [])
+        mutations = {
+            "missing": self.PYTEST_BASE,
+            "duplicate": f"{self.PYTEST} {_TMP_REAPER_PY311_SELECTOR}",
+            "wrong version": self.PYTEST.replace("== '3.11'", "== '3.12'"),
+            "wrong target": self.PYTEST.replace("test_tmp_reaper.py", "test_other.py"),
+            "expanded target": self.PYTEST.replace(
+                _TMP_REAPER_IGNORE,
+                _TMP_REAPER_IGNORE + " --ignore=tools/test_other.py",
+            ),
+            "unconditional ignore": f"{self.PYTEST_BASE} {_TMP_REAPER_IGNORE}",
+            "comment": f"{self.PYTEST_BASE}\n# {_TMP_REAPER_PY311_SELECTOR}",
+            "separate before": f"echo {_TMP_REAPER_PY311_SELECTOR}\n{self.PYTEST_BASE}",
+            "separate after": f"{self.PYTEST_BASE}\necho {_TMP_REAPER_PY311_SELECTOR}",
+            "same-command prefix": (
+                f"{_TMP_REAPER_PY311_SELECTOR} {self.PYTEST_BASE}"
+            ),
+            "option value": f"{self.PYTEST_BASE} --junit-prefix {_TMP_REAPER_PY311_SELECTOR}",
+            "another invocation": (
+                f"{self.PYTEST_BASE}\npytest tools/test_x.py {_TMP_REAPER_PY311_SELECTOR}"
+            ),
+            "post double dash": f"{self.PYTEST_BASE} -- {_TMP_REAPER_PY311_SELECTOR}",
+            "redirection target": f"{self.PYTEST_BASE} > {_TMP_REAPER_PY311_SELECTOR}",
+            "command substitution": f"{self.PYTEST_BASE} $(echo {_TMP_REAPER_PY311_SELECTOR} )",
+            "parenthesized shell": f"{self.PYTEST_BASE} ( {_TMP_REAPER_PY311_SELECTOR} )",
+        }
+        for label, run in mutations.items():
+            with self.subTest(label=label):
+                self.assertTrue(check(run), f"{label} selector mutation was accepted")
+
+        found = check(f"{self.PYTEST} # {_TMP_REAPER_SELECTOR_MARKER}")
+        self.assertTrue(any("reserved" in item and "marker" in item for item in found), found)
+
+        for expression in (
+            "${{ vars.EXTRA_PYTEST_ARGS }}",
+            "${{matrix.python-version == '3.11' && '--ignore=tools/test_tmp_reaper.py' || ''}}",
+            "${{ matrix.python-version == '3.11' && '--ignore=tools/test_other.py' || '' }}",
+            "${{ github.event_name }}",
+        ):
+            with self.subTest(expression=expression):
+                found = check(f"{self.PYTEST} {expression}")
+                self.assertTrue(any("(T-4385 r3)" in item for item in found), found)
 
     def test_the_two_leg_matrix_is_still_one_wired_step(self):
         self.assertEqual(self.found(self.PYTEST, self.CHECK, matrix=["3.11", "3.12"]), [])

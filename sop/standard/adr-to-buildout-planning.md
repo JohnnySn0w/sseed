@@ -40,9 +40,9 @@ Every ADR frontmatter carries `build_disposition: needs-build | no-build-needed 
 
 ### 2. Stand up the scoping ticket (the planning node)
 
-File one `scoping_ticket` per ADR (target `orchestrator`; it is HO planning work). Its job is to decompose the ADR into spec-layers and file the build tickets on ratification. Record it in the ADR frontmatter as `scoping_ticket: T-NNNN`.
+File one `scoping_ticket` per ADR (target `role:head_engineering_orchestrator`; it is HO planning work, and `ticket.py` refuses seat names as targets, T-5239). Its job is to decompose the ADR into spec-layers and file the build tickets on ratification. Record it in the ADR frontmatter as `scoping_ticket: T-NNNN`.
 
-The scoping ticket's disposition satisfies the guard's exemption in one of two terminal ways: it stays open until the build tickets exist and are linked, or it closes (`done/`) once they do — a `done` scoping_ticket also exempts the ADR from the zero-ticket backstop.
+The scoping ticket is a **temporary exemption only while it is open** (`inbox/` or `active/`). Close it only after the build tickets exist and are linked. Once the scoping ticket moves to `done/`, the zero-ticket backstop re-arms: the ADR stays clean because the linked build tickets are now join-visible, not because a completed planning ticket permanently masks the gap. If a scoping ticket closes without producing build tickets, grooming must flag the ADR again.
 
 ### 3. Decompose the ADR into spec-layers
 

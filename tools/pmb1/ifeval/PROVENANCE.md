@@ -3,15 +3,15 @@
 Original work: google-research/instruction_following_eval (Copyright 2023 The Google Research Authors,
 Apache License 2.0, `LICENSE-Apache-2.0`). This copy is taken from EleutherAI's lm-evaluation-harness port,
 **lm_eval 0.4.8** wheel (`lm_eval-0.4.8-py3-none-any.whl`, sha256
-`0000000000000000000000000000000000000000000000000000000000000000`; the wheel is MIT, `LICENSE-MIT-lm_eval`),
+`2ba377e067affcfcd27b73d6c045f8ce9ff88accd56176d9a86af3c12b0e01f6`; the wheel is MIT, `LICENSE-MIT-lm_eval`),
 path `lm_eval/tasks/ifeval/`. Downloaded 2026-10-17.
 
 | File here | Original sha256 (as extracted from the wheel) | License |
 |---|---|---|
-| `instructions.py` | `0000000000000000000000000000000000000000000000000000000000000000` | Apache-2.0 (Google header kept) |
-| `instructions_registry.py` | `0000000000000000000000000000000000000000000000000000000000000000` | Apache-2.0 (Google header kept) |
-| `instructions_util.py` | `0000000000000000000000000000000000000000000000000000000000000000` | Apache-2.0 (Google header kept) |
-| `utils.py` | `0000000000000000000000000000000000000000000000000000000000000000` | MIT (EleutherAI), adapting Google's Apache-2.0 `evaluation_lib.py` |
+| `instructions.py` | `2d9670e538e6201665363b9db156fb2c27016b9287eb9790ea55d3520036bb00` | Apache-2.0 (Google header kept) |
+| `instructions_registry.py` | `9db1c062cdb70a91420d3789a588235a1064c2b9a1a66e09e5fb9df9e7584a6c` | Apache-2.0 (Google header kept) |
+| `instructions_util.py` | `e8c4d9187bac1482d93941fb46469609c3ae78d896195bfcb300a0707d492567` | Apache-2.0 (Google header kept) |
+| `utils.py` | `1ab8f14808c826f93f2364883487ed63cf4267980bf4761fda8053899c013632` | MIT (EleutherAI), adapting Google's Apache-2.0 `evaluation_lib.py` |
 | `ifeval_input_data.jsonl` | `1a6b2ec85ab96cfd0d7ef938511b6f34e1b5abec4340eb11a50240707d0d9734` | huggingface.co/datasets/google/IFEval (dataset card states Apache-2.0; not re-checked offline); 541 records, unmodified |
 
 ## Every edit (the rest is byte-identical to the original)

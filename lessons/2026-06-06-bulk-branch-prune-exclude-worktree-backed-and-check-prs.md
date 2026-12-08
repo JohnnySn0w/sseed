@@ -34,4 +34,4 @@ Before any bulk `git push origin --delete` of a branch glob:
 4. **Know the repo's pre-push hook.** On echo, deletes trip the cargo gate; use `--no-verify` for pure ref-restore of already-merged commits, but never to bypass the gate on a real content push.
 5. **Verify-don't-trust on the delete set itself** — print the resolved branch list and eyeball it before piping into `--delete`. The list ballooned from an expected ~30 to 48 between two checks (origin advanced); a glob captured at command-time is not the glob you reasoned about a minute earlier.
 
-Sibling: [[reference_pantheon_bugs_directory]]. The clean cases (pantheon-config, pantheon-pwa) are the norm; this lesson is the guard for repos with long-lived feature branches + worktrees + build-gate pre-push hooks (echo, and any future Rust/CI-gated project repo).
+Sibling: the `bugs/` catalog. The clean cases (pantheon-config, pantheon-pwa) are the norm; this lesson is the guard for repos with long-lived feature branches + worktrees + build-gate pre-push hooks (echo, and any future Rust/CI-gated project repo).

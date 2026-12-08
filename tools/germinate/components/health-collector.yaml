@@ -31,13 +31,13 @@ component:
   steward: recovery
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:3c204cbcb41c31a56996db342445f4afb7ad24a3aa9271977a97065fd98959c3
+  handlers_digest: sha256:11c2f93e1686ce48cd2aa45a8743df6d11431b07f6698829bfa0f72c4a2d965b
+  planner_digest: sha256:e623f3760609a03d0f4d758be3342766d37927183d6390eb2d283a1bb988f2ec
   depends_on: [host-substrate]
   scopes: [system]
   invariant_list_id: org.pantheon.health-collector/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:05cdb853229725f8446c4138c25f87d1099b62ca8e7224649b6f889aff569287
   privilege:
     seat: [health-collector.unit-install, health-collector.unit-retire, health-collector.adopt-attest,
            health-collector.subscription-attest, health-collector.attest-retire]
@@ -48,7 +48,7 @@ component:
     repair: plan_repair
     remove: plan_remove
     verify:
-      invariant_list_ref: org.pantheon.health-collector/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.health-collector/v1@sha256:05cdb853229725f8446c4138c25f87d1099b62ca8e7224649b6f889aff569287
   gates:
     - {id: health-collector-retire, irreversible: false, note: "retires the collector and watcher units and the engine attestations; blinds the health plane until reinstalled; never the out dir", approval: {class: operator}}
   receipts:

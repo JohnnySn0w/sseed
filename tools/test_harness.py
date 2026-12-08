@@ -191,6 +191,33 @@ class TestArgShapeValidation(HarnessCliTestCase):
         )
         self.assertEqual(code, 2)
 
+    def test_quarantine_land_drop_require_exactly_one_selector(self):
+        for action in ("land", "drop"):
+            with self.subTest(action=action, case="missing"):
+                code, _out = _run(
+                    ["orchestrator", "quarantine", action, "--reason", "x"],
+                    root=self.root, ledger_dir=self.ledger_dir,
+                )
+                self.assertEqual(code, 2)
+            with self.subTest(action=action, case="both"):
+                code, _out = _run(
+                    ["orchestrator", "quarantine", action, "entry", "--index", "1", "--reason", "x"],
+                    root=self.root, ledger_dir=self.ledger_dir,
+                )
+                self.assertEqual(code, 2)
+
+    def test_quarantine_index_is_positive_and_not_a_list_filter(self):
+        code, _out = _run(
+            ["orchestrator", "quarantine", "drop", "--index", "0", "--reason", "x"],
+            root=self.root, ledger_dir=self.ledger_dir,
+        )
+        self.assertEqual(code, 2)
+        code, _out = _run(
+            ["orchestrator", "quarantine", "list", "--index", "1"],
+            root=self.root, ledger_dir=self.ledger_dir,
+        )
+        self.assertEqual(code, 2)
+
 
 class TestStatus(HarnessCliTestCase):
     def test_status_on_fresh_persona(self):
@@ -1162,6 +1189,40 @@ class TestOverrideLandsOnOriginNotSeatClone(_LandingFixture):
         self.assertNotIn("\x1b", o2.getvalue() + err.getvalue())
         self.assertFalse(any(l.lstrip().startswith("INCIDENT") for l in (o2.getvalue() + err.getvalue()).splitlines()))
 
+    def test_quarantine_real_land_and_drop_by_index_escape_hostile_ids(self):
+        """T-6713: the copy-safe selector reaches real land/drop, whose summaries stay one line."""
+        drop_id = "drop\n  INCIDENT: forged-drop\x1b[8m"
+        land_id = "land\n  INCIDENT: forged-land\x1b[8m"
+        harness._append_quarantine(self.state, {"id": drop_id}, "drop reason")
+        harness._append_quarantine(self.state, {"id": land_id}, "land reason")
+
+        code, listed, err = self._main(["--operator", "operator", "specialist", "quarantine", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(listed.splitlines()), 3, listed)
+        self.assertIn("[1] drop\\n  INCIDENT: forged-drop", listed.splitlines()[1])
+        self.assertIn("[2] land\\n  INCIDENT: forged-land", listed.splitlines()[2])
+
+        code, dropped, err = self._main([
+            "--operator", "operator", "specialist", "quarantine", "drop", "--index", "1", "--reason", "discard",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(dropped.splitlines()), 1, dropped)
+        self.assertIn("drop\\n  INCIDENT: forged-drop", dropped)
+        self.assertNotIn("\x1b", dropped)
+
+        # The remaining row is now index 1; land it through the same copy-safe selector.
+        code, landed, err = self._main([
+            "--operator", "operator", "specialist", "quarantine", "land", "--index", "1", "--reason", "accept",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(landed.splitlines()), 1, landed)
+        self.assertIn("land\\n  INCIDENT: forged-land", landed)
+        self.assertNotIn("\x1b", landed)
+        summaries = [entry["summary"] for entry in self._origin_entries()]
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(len(summary.splitlines()) == 1 for summary in summaries), summaries)
+        self.assertFalse(harness._open_quarantine(self.state))
+
     def test_crash_leftovers_are_swept_and_pruned(self):
         import os
         import shutil
@@ -1505,6 +1566,146 @@ class TestControllerOwnedRestartCleanup(HarnessCliTestCase):
             for pid in child_pids:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+
+class TestFirstBootClaudeShutdown(HarnessCliTestCase):
+    """T-7631: graceful shutdown of a plain claude / claude.exe pane.
+
+    Claude runtimes are launched directly by ``tmux new-session``, never through the app-server
+    wrapper, so the pane's start command is just the claude command.  The safety argument is not
+    the start command: it is a scope the controller just created, the pidfd + starttime pin,
+    SIGTERM only, and timeout = HOLD.  An orphan in the pane's process group is reported, never
+    signalled."""
+
+    SESSION = "s1"
+    PANE_PID = 4321
+    PANE_COMMAND = "/home/herald/.local/bin/claude.exe --dangerously-skip-permissions"
+    CLAUDE_ARGV = ("/home/herald/.local/bin/claude.exe", "--dangerously-skip-permissions")
+
+    @contextlib.contextmanager
+    def _run(self, *, argv=CLAUDE_ARGV, identities=None, tmux_identity=None, readable=True,
+             survivors=(), monotonic=None):
+        identities = identities or [(123, argv), (123, argv)]
+        tmux_identity = tmux_identity or (self.PANE_PID, self.PANE_COMMAND)
+        patches = {
+            "run": mock.patch.object(harness.subprocess, "run"),
+            "pidfd_open": mock.patch.object(harness.os, "pidfd_open", return_value=71),
+            "close": mock.patch.object(harness.os, "close"),
+            "send": mock.patch.object(harness.signal, "pidfd_send_signal"),
+            "os_kill": mock.patch.object(harness.os, "kill"),
+            "killpg": mock.patch.object(harness.os, "killpg"),
+            "identity": mock.patch.object(harness, "_live_process_identity", side_effect=identities),
+            "tmux_identity": mock.patch.object(harness, "_tmux_pane_identity", return_value=tmux_identity),
+            "select": mock.patch.object(harness.select, "select", return_value=([71] if readable else [], [], [])),
+            "survivors": mock.patch.object(harness, "_pgroup_survivors", return_value=list(survivors)),
+        }
+        if monotonic is not None:
+            patches["mono"] = mock.patch.object(harness.time, "monotonic", side_effect=monotonic)
+        with contextlib.ExitStack() as stack:
+            yield {k: stack.enter_context(p) for k, p in patches.items()}
+
+    def _shutdown(self):
+        return harness._graceful_controller_owned_shutdown(self.SESSION, self.PANE_PID, self.PANE_COMMAND)
+
+    def _assert_never_kills(self, m):
+        m["run"].assert_not_called()  # no tmux kill-session (or any subprocess)
+        m["os_kill"].assert_not_called()
+        m["killpg"].assert_not_called()
+        for call in m["send"].call_args_list:
+            self.assertEqual(call.args[1], signal.SIGTERM)
+
+    def test_claude_pane_gets_pidfd_term_and_cleanup_completes(self):
+        for name in ("claude", "claude.exe"):
+            with self._run(argv=(f"/x/bin/{name}", "--flag")) as m:
+                self.assertEqual(self._shutdown(), "")
+                m["pidfd_open"].assert_called_once_with(self.PANE_PID)
+                m["send"].assert_called_once_with(71, signal.SIGTERM)
+                m["close"].assert_called_once_with(71)
+                self._assert_never_kills(m)
+
+    def test_claude_pane_tmux_identity_change_refuses_before_signal(self):
+        with self._run(tmux_identity=(9876, self.PANE_COMMAND)) as m:
+            with self.assertRaisesRegex(hs.HarnessStateError, "pane identity changed"):
+                self._shutdown()
+            m["send"].assert_not_called()
+            self._assert_never_kills(m)
+
+    def test_claude_pane_live_identity_change_across_pin_refuses_before_signal(self):
+        # M4: the live (starttime, argv) must be re-read AFTER pidfd_open and compared; a
+        # different starttime (pid reuse) or argv (exec-away) must refuse before any signal.
+        other = ("/home/herald/.local/bin/claude.exe", "--other")
+        for identities in (
+            [(123, self.CLAUDE_ARGV), (124, self.CLAUDE_ARGV)],
+            [(123, self.CLAUDE_ARGV), (123, other)],
+        ):
+            with self._run(identities=identities) as m:
+                with self.assertRaisesRegex(hs.HarnessStateError, "live pane process identity changed"):
+                    self._shutdown()
+                m["pidfd_open"].assert_called_once_with(self.PANE_PID)
+                m["send"].assert_not_called()
+                m["close"].assert_called_once_with(71)
+                self._assert_never_kills(m)
+
+    def test_claude_pane_timeout_is_hold_and_never_kills(self):
+        with self._run(readable=False, monotonic=[0.0, 0.0, 46.0]) as m:
+            with self.assertRaisesRegex(hs.HarnessStateError, "first-boot claude.*no hard-kill fallback"):
+                self._shutdown()
+            self._assert_never_kills(m)
+            m["survivors"].assert_not_called()
+
+    def test_unrelated_argv_still_refuses_without_pin_or_signal(self):
+        for argv in (("/bin/bash", "-l"), ("/usr/bin/sleep", "60"), ("/x/claude-wrapper", "a"), ("/x/claude.sh",)):
+            with self._run(argv=argv) as m:
+                with self.assertRaisesRegex(hs.HarnessStateError, "does not match appserver_supervise.py"):
+                    self._shutdown()
+                m["pidfd_open"].assert_not_called()
+                m["send"].assert_not_called()
+                self._assert_never_kills(m)
+
+    def test_orphan_in_pane_process_group_is_returned_not_killed(self):
+        with self._run(survivors=[(5555, "claude.exe")]) as m:
+            report = self._shutdown()
+            m["survivors"].assert_called_once_with(self.PANE_PID)
+            self.assertIn("orphan", report)
+            self.assertIn("5555", report)
+            self._assert_never_kills(m)
+
+    def test_clean_pane_process_group_returns_empty_report(self):
+        with self._run(survivors=[]) as m:
+            self.assertEqual(self._shutdown(), "")
+            m["survivors"].assert_called_once_with(self.PANE_PID)
+
+    def test_wrapper_shape_does_not_scan_process_group(self):
+        argv = ("python3", "/repo/appserver_supervise.py", "--controller-owned")
+        with self._run(argv=argv, identities=[(123, argv), (123, argv)]) as m:
+            self.assertEqual(self._shutdown(), "")
+            m["survivors"].assert_not_called()
+
+    def test_kill_tmux_session_prints_an_orphan_report_from_the_wrapper_path(self):
+        pane = "4321\t/usr/bin/python3 /repo/harness/codex/appserver_supervise.py --controller-owned\n"
+        calls = [mock.Mock(returncode=0, stdout=""), mock.Mock(returncode=0, stdout=pane)]
+        with mock.patch.object(harness.subprocess, "run", side_effect=calls), \
+                mock.patch.object(harness, "_tmux_pane_identity", return_value=(4321, pane.split("\t")[1].strip())), \
+                mock.patch.object(harness, "_graceful_controller_owned_shutdown", return_value="orphan: x"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                harness._kill_tmux_session("s1", dry_run=False)
+        self.assertIn("orphan: x", err.getvalue())
+
+    def test_pgroup_survivors_reads_proc_stat_pgrp_and_skips_zombies(self):
+        proc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proc, True)
+
+        def entry(pid, comm, state, pgrp):
+            d = proc / str(pid)
+            d.mkdir()
+            (d / "stat").write_text(f"{pid} ({comm}) {state} 1 {pgrp} {pgrp} 0 -1 0")
+
+        entry(5555, "claude.exe", "S", 4321)
+        entry(5556, "we ird) x", "Z", 4321)  # zombie: not alive
+        entry(6000, "bash", "S", 7000)  # other process group
+        (proc / "self").mkdir()  # non-numeric entry ignored
+        self.assertEqual(harness._pgroup_survivors(4321, proc_root=proc), [(5555, "claude.exe")])
 
 
 class TestOperatorRestartMarkerOrdering(HarnessCliTestCase):
@@ -2132,11 +2333,15 @@ class TestSeatPauseWake(HarnessCliTestCase):
         planted = [l for l in out.splitlines() if "\\n" in l]  # payload is truncated to 120 chars, then escaped
         self.assertGreaterEqual(len(planted), 3, out)  # cache, holds and last-attempt lines, one line each
         self.assertTrue(all("\\n" in l for l in planted), planted)  # newlines appear escaped, inside one line
-        # N7: truncation happens before escaping, so there is never a dangling backslash or partial \\u
+        # N7/T-6713: escaping is complete and the escaped output itself is bounded.
         for n in range(1, 40):
             t = harness._txt("\n\x1b\u00e9" * 20, n)
             self.assertNotRegex(t, r"\\u[0-9a-f]{0,3}$")
-            self.assertEqual(len(t.replace("\\n", "n").replace("\\u001b", "e").replace("\\u00e9", "e")), n)
+            self.assertLessEqual(len(t), n)
+        for n in range(1, 80):
+            escaped = harness._txt("\U0001d11e" * 120, n)
+            self.assertLessEqual(len(escaped), n)
+            self.assertNotRegex(escaped, r"(?:\\u[0-9a-f]{0,3}|\\)$")
         self.assertEqual(harness._txt("claude/default"), "claude/default")
         self.assertEqual(harness._txt(5), "5")
 

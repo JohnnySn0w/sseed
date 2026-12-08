@@ -82,6 +82,18 @@ ARTIFACT_ROOTS = ("screenshots",)
 TICKET_DIR_RE = re.compile(r"^T-\d+$")
 
 DEFAULT_GRACE = timedelta(days=30)
+
+# T-7799: an evidence dir can double as a test fixture (screenshots/T-6172 was read by
+# tools/test_codex172_dialogs.py; the 12-06 sweep removed it and turned main CI red). Before any
+# removal, scan code/config files outside these top-level dirs: any line that mentions "screenshots"
+# marks every T-id on it as referenced, and a referenced dir is always kept. Conservative by design:
+# an over-match only keeps a dir longer.
+REFERENCE_SCAN_SKIP_DIRS = frozenset({".git", "screenshots", "tickets", "ledger", "node_modules", "target"})
+REFERENCE_SCAN_SUFFIXES = frozenset({".py", ".sh", ".rs", ".ts", ".js", ".toml", ".yaml", ".yml", ".json", ".cfg"})
+# The publication-boundary manifest classifies paths of a PINNED source commit (not HEAD); listing a
+# dir there is not a dependency, and counting it would pin every classified dir forever.
+REFERENCE_SCAN_SKIP_PATHS = frozenset({Path("seed/publication-boundary")})
+_TICKET_ID_RE = re.compile(r"\bT-\d+\b")
 _THRESHOLD_RE = re.compile(r"^(\d+)([hd])$")
 
 # --- tmp-target domain (T-1506) ---------------------------------------------
@@ -222,10 +234,45 @@ def _ticket_stale_reason(
     return False, f"done only {_fmt_age(age)} ago (within grace)"
 
 
-def classify(art_dir: Path, repo_root: Path, grace: timedelta, now: datetime) -> Decision:
+def referenced_artifact_ids(repo_root: Path) -> dict[str, str]:
+    """T-7799: ticket id -> first repo-relative file whose line mentions both "screenshots" and that id.
+    Walks code/config files outside REFERENCE_SCAN_SKIP_DIRS; unreadable files are skipped."""
+    found: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).relative_to(repo_root)
+        dirnames[:] = [d for d in dirnames if not (rel_dir == Path(".") and d in REFERENCE_SCAN_SKIP_DIRS)
+                       and d not in {".git", "node_modules", "__pycache__"}
+                       and rel_dir / d not in REFERENCE_SCAN_SKIP_PATHS]
+        for name in filenames:
+            if Path(name).suffix not in REFERENCE_SCAN_SUFFIXES:
+                continue
+            path = Path(dirpath) / name
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "screenshots" not in text:
+                continue
+            for line in text.splitlines():
+                if "screenshots" in line:
+                    for tid in _TICKET_ID_RE.findall(line):
+                        found.setdefault(tid, str(path.relative_to(repo_root)))
+    return found
+
+
+def classify(
+    art_dir: Path,
+    repo_root: Path,
+    grace: timedelta,
+    now: datetime,
+    referenced: dict[str, str] | None = None,
+) -> Decision:
     """Decide remove-vs-keep for one artifact dir. Conservative: only 'remove'
-    a dir whose ticket is DONE and closed longer ago than `grace`."""
+    a dir whose ticket is DONE and closed longer ago than `grace`, and that no
+    code/config file references (T-7799; `referenced` from referenced_artifact_ids)."""
     ticket_id = art_dir.name
+    if referenced and ticket_id in referenced:
+        return Decision(art_dir, ticket_id, "keep", f"referenced by {referenced[ticket_id]} — kept")
     is_stale, reason = _ticket_stale_reason(ticket_id, repo_root, grace, now)
     return Decision(art_dir, ticket_id, "remove" if is_stale else "keep", reason)
 
@@ -537,7 +584,9 @@ def sweep(
 ) -> SweepResult:
     """Classify every artifact dir; remove the stale ones (unless dry_run) and
     commit the removals scoped to the artifact roots."""
-    decisions = [classify(d, repo_root, grace, now) for d in find_artifact_dirs(repo_root)]
+    dirs = find_artifact_dirs(repo_root)
+    referenced = referenced_artifact_ids(repo_root) if dirs else {}
+    decisions = [classify(d, repo_root, grace, now, referenced) for d in dirs]
     removed = [d for d in decisions if d.action == "remove"]
 
     if dry_run or not removed:

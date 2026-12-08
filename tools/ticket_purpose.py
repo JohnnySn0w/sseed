@@ -140,6 +140,49 @@ def normalize_appetite(raw: object) -> int | None:
     return value
 
 
+# T-7705 / ORG-089 §Appetite scale: optional sub-scores + provenance marker.
+APPETITE_SUBSCORE_FIELDS = ("appetite_value", "appetite_alignment", "appetite_reversibility")
+APPETITE_SOURCES = ("scored", "default")
+
+
+def appetite_mean(value: int, alignment: int, reversibility: int) -> int:
+    """Rounded mean of the three sub-scores (ORG-089: nearest whole number).
+
+    Integer arithmetic: round(sum/3) = (2*sum+3)//6. sum/3 has fraction .00,
+    .33 or .67 -- never .5 -- so half-up and banker's rounding agree."""
+    return (2 * (value + alignment + reversibility) + 3) // 6
+
+
+def resolve_appetite_scores(
+    raw_appetite: object, raw_value: object, raw_alignment: object,
+    raw_reversibility: object,
+) -> "tuple[int | None, dict[str, int]]":
+    """Normalize appetite + the optional sub-scores into (appetite, subscores).
+
+    - none of the sub-scores: returns (normalize_appetite(raw_appetite), {}).
+    - all three: appetite is derived when absent; a supplied appetite must equal
+      the rounded mean, else AppetiteError names the expected value.
+    - one or two: AppetiteError (all-or-nothing). Pure; no I/O."""
+    appetite = normalize_appetite(raw_appetite)
+    raws = dict(zip(APPETITE_SUBSCORE_FIELDS, (raw_value, raw_alignment, raw_reversibility)))
+    subs = {k: normalize_appetite(v) for k, v in raws.items() if v is not None}
+    if not subs:
+        return appetite, {}
+    if len(subs) != len(APPETITE_SUBSCORE_FIELDS):
+        raise AppetiteError(
+            "appetite sub-scores are all-or-nothing: give all three of "
+            "value / alignment / reversibility, or none"
+        )
+    ordered = [subs[k] for k in APPETITE_SUBSCORE_FIELDS]
+    expected = appetite_mean(*ordered)
+    if appetite is not None and appetite != expected:
+        raise AppetiteError(
+            f"appetite {appetite} disagrees with its sub-scores: expected "
+            f"{expected} (rounded mean of {', '.join(map(str, ordered))})"
+        )
+    return expected, subs
+
+
 def validate_appetite_fields(fields: Mapping[str, object]) -> None:
     """Shape-check the ORG-089 appetite/substate frontmatter block.
 
@@ -152,6 +195,21 @@ def validate_appetite_fields(fields: Mapping[str, object]) -> None:
     Raises AppetiteError on any violation. Pure; no I/O.
     """
     normalize_appetite(fields.get("appetite"))
+
+    # T-7705: sub-scores + source are checked only when present (old tickets pass).
+    present = [k for k in APPETITE_SUBSCORE_FIELDS if fields.get(k) is not None]
+    if present:
+        resolve_appetite_scores(
+            fields.get("appetite"), *(fields.get(k) for k in APPETITE_SUBSCORE_FIELDS)
+        )
+    source = fields.get("appetite_source")
+    if source is not None:
+        if source not in APPETITE_SOURCES:
+            raise AppetiteError(
+                f"appetite_source must be one of {list(APPETITE_SOURCES)} or absent, got {source!r}"
+            )
+        if source == "default" and present:
+            raise AppetiteError("appetite_source: default contradicts recorded sub-scores")
 
     substate = fields.get("substate")
     if substate is not None:

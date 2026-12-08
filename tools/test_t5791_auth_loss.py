@@ -72,6 +72,130 @@ class ClassifierTests(unittest.TestCase):
         self.assertIsNone(classify_claude_authentication_loss(scrolled))
 
 
+# T-7455: fresh-boot no-credential pane (live Mason capture, 2026-12-01).
+TIMEOUT_BANNER = "● Login reached its time limit · Please run /login"
+STATUS_LINE = "           Not logged in · Run /login · ✔ Update installed · Restart to update"
+FRAME = "─" * 60
+COMPOSER = f"{FRAME}\n❯ \n{FRAME}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+HEADER = (
+    " ▐▛███▜▌   Claude Code v2.1.200\n"
+    "▝▜█████▛▘  Opus 5 · Claude Max\n"
+    "  ▘▘ ▝▝    /home/agent_sub1\n\n"
+)
+NORMAL_FOOTER = f"{FRAME}\n❯ \n{FRAME}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+
+
+SPINNER = "✻ Brewed for 0s · done 20:21"
+LIVE_FIXTURE = (Path(__file__).resolve().parent / "fixtures" / "claude_panes"
+                / "claude_no_credential_mason_live_2026-12-02.txt")
+
+
+def _mason_pane(transcript: str = "", status: str = STATUS_LINE, above: str = SPINNER) -> str:
+    body = HEADER + "> wake: you have mail\n" + transcript
+    if status:
+        body += (above + "\n" if above else "") + status + "\n"
+    return body + COMPOSER
+
+
+class FreshBootNoCredentialTests(unittest.TestCase):
+    def test_live_mason_capture_classifies(self) -> None:
+        # T-7455: raw `tmux capture-pane -p` of Mason (empty credential), 2026-12-02;
+        # origin/main returns None for it.
+        pane = LIVE_FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(classify_claude_authentication_loss(pane), ("login-required", 2))
+
+    def test_live_fixture_status_line_alone_classifies(self) -> None:
+        pane = LIVE_FIXTURE.read_text(encoding="utf-8").replace(
+            "\u25cf Login reached its time limit \u00b7 Please run /login", "")
+        self.assertEqual(classify_claude_authentication_loss(pane), ("not-logged-in-statusline", 1))
+
+    def test_live_mason_pane_classifies(self) -> None:
+        got = classify_claude_authentication_loss(_mason_pane(TIMEOUT_BANNER + "\n\n"))
+        self.assertEqual(got, ("login-required", 2))  # banner + status line
+
+    def test_login_timeout_banner_alone(self) -> None:
+        got = classify_claude_authentication_loss(_mason_pane(TIMEOUT_BANNER + "\n", status=""))
+        self.assertEqual(got, ("login-required", 1))
+
+    def test_status_line_alone_in_live_layout(self) -> None:
+        self.assertEqual(classify_claude_authentication_loss(_mason_pane()), ("not-logged-in-statusline", 1))
+
+    def test_static_status_line_count_does_not_grow(self) -> None:
+        a = classify_claude_authentication_loss(_mason_pane())
+        b = classify_claude_authentication_loss(_mason_pane())
+        self.assertEqual(a[1], b[1])
+
+    def test_enumerated_banner_does_not_widen_to_free_prefix(self) -> None:
+        for line in (
+            "\u25cf Note \u00b7 Please run /login",
+            "\u25cf I checked the mason pane and it is not logged in \u00b7 Please run /login",
+            "\u25cf 1. Login reached its time limit \u00b7 Please run /login",
+            "  \u23bf  " + TIMEOUT_BANNER,
+            "  \u23bf  +" + TIMEOUT_BANNER,
+            "  \u23bf  TIMEOUT_BANNER = " + TIMEOUT_BANNER,
+            "  \u23bf  \u25cf Not logged in \u00b7 Please run /login",
+            "\u25cf Please see: Login reached its time limit \u00b7 Please run /login",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(classify_claude_authentication_loss(HEADER + line + "\n" + NORMAL_FOOTER))
+
+    def test_prose_quotes_never_match(self) -> None:
+        for text in ("\u25cf The pane said Not logged in \u00b7 Run /login so I checked the credential",):
+            with self.subTest(text=text):
+                self.assertIsNone(classify_claude_authentication_loss(HEADER + text + "\n" + NORMAL_FOOTER))
+        self.assertIsNone(classify_claude_authentication_loss(HEADER + "  Not logged in \u00b7 Run /login\n"))
+
+    def test_banner_forms_with_non_glyph_prefix_never_match(self) -> None:
+        for line in (TIMEOUT_BANNER[2:], "> " + TIMEOUT_BANNER, "\u2502 " + TIMEOUT_BANNER, "> " + STATUS_LINE.strip(),
+                     "\u2502 " + STATUS_LINE.strip(), STATUS_LINE.strip()):
+            with self.subTest(line=line):
+                pane = HEADER + f"\u25cf Bash(cat notes.txt)\n{line}\n{line}\n" + NORMAL_FOOTER
+                self.assertIsNone(classify_claude_authentication_loss(pane))
+
+    def test_status_text_mid_scrollback_with_normal_footer_below(self) -> None:
+        pane = (
+            HEADER + "\u25cf Bash(cat log)\n" + STATUS_LINE + "\n" + "".join(f"\u25cf work {i}\n" for i in range(3))
+            + NORMAL_FOOTER
+        )
+        self.assertIsNone(classify_claude_authentication_loss(pane))
+        scrolled = (HEADER + SPINNER + "\n" + STATUS_LINE + "\n" + COMPOSER
+                    + "".join(f"\u25cf more {i}\n" for i in range(AUTH_LOSS_ACTIVE_REGION_LINES)) + NORMAL_FOOTER)
+        self.assertIsNone(classify_claude_authentication_loss(scrolled))
+
+    def test_status_line_quotes_directly_above_composer_never_match(self) -> None:
+        q = "Not logged in \u00b7 Run /login"
+        cases = {
+            "four-space code block ending a message": f"\u25cf Run this:\n\n    {q}\n",
+            "verbatim 11-space quote": f"\u25cf Quoting the pane:\n           {q}\n",
+            "nested-bullet continuation": f"\u25cf Notes:\n  - status shows\n    {q}\n",
+            "two-line tool output": f"\u25cf Bash(echo)\n  \u23bf  header line\n     {q}\n",
+            "box prefix": f"\u2502 {q}\n",
+            "gt prefix": f"> {q}\n",
+            "blank above, no spinner": f"\u25cf Done.\n\n           {q}\n",
+        }
+        for label, body in cases.items():
+            with self.subTest(label=label):
+                self.assertIsNone(classify_claude_authentication_loss(HEADER + body + NORMAL_FOOTER))
+
+    def test_status_line_needs_real_footer_and_frame(self) -> None:
+        base = HEADER + SPINNER + "\n" + STATUS_LINE + "\n"
+        self.assertIsNone(classify_claude_authentication_loss(base))  # no frame at all
+        self.assertIsNone(classify_claude_authentication_loss(  # no footer row
+            base + f"{FRAME}\n\u276f \n{FRAME}\n"))
+        self.assertIsNone(classify_claude_authentication_loss(  # something after the footer
+            base + COMPOSER + "\u25cf later\n"))
+        self.assertIsNone(classify_claude_authentication_loss(  # frame is a cat'd capture, real footer absent
+            base + f"     {FRAME}\n     \u276f \n     {FRAME}\n     \u23f5\u23f5 x\n"))
+
+    def test_captured_pane_quoted_in_tool_output_does_not_match(self) -> None:
+        # banner row dropped: a glyph-led banner line is by design a banner wherever it sits;
+        # this pins that the quoted status line + frame alone (tool-output indent) never match.
+        lines = [ln for ln in LIVE_FIXTURE.read_text(encoding="utf-8").splitlines() if "Login reached" not in ln]
+        quoted = "\n".join("     " + ln for ln in lines)
+        pane = HEADER + "\u25cf Bash(cat fixture)\n  \u23bf  " + quoted.lstrip() + "\n" + NORMAL_FOOTER
+        self.assertIsNone(classify_claude_authentication_loss(pane))
+
+
 class _Clock:
     def __init__(self, start: datetime) -> None:
         self.t = start

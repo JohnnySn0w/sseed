@@ -20,6 +20,7 @@ PASSWD = Path("/etc/passwd")
     "root",
     [
         "/var/lib/pantheon/germinate",
+        "/var/lib/pantheon-germinate/standing",
         "/run/pantheon/germinate",
         "/opt/pantheon",
         "/etc/germinate-sim",

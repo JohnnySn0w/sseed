@@ -97,13 +97,13 @@ component:
   steward: orchestrator
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:0d6e7ecdffa92618eedd20bef6eb78bdf73d5d817c7dc9c316ce11bfddf690e6
+  handlers_digest: sha256:c228b1ebfa94d6625eccadd171bbc3634f95d8c4132917641ec891afac6a4f4f
+  planner_digest: sha256:fe1810b8d504583622f8f1b6605b1db4a7c8733a2907a6f340b2a5b52b327f81
   depends_on: []
   scopes: [system]
   invariant_list_id: org.pantheon.germination-engine/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:9ad5bd37dd5265a8c80910cabbafaa802e023ba1462dbf0d73ea884e3d75768f
   privilege:
     bootstrap_root: [engine.component-locks.ensure, engine.gates-tree.ensure, engine.postboot-marker.write, engine.config-record.write]
     seat: [atomic-write]
@@ -117,7 +117,7 @@ component:
     remove: plan_remove
     repair: plan_repair
     verify:
-      invariant_list_ref: org.pantheon.germination-engine/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.germination-engine/v1@sha256:9ad5bd37dd5265a8c80910cabbafaa802e023ba1462dbf0d73ea884e3d75768f
   gates:
     - id: engine-update-cutover
       irreversible: false
@@ -137,7 +137,7 @@ component:
   emitter:
     bus: system
     interface: org.pantheon.Health1
-    invariant_list_ref: org.pantheon.germination-engine/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    invariant_list_ref: org.pantheon.germination-engine/v1@sha256:9ad5bd37dd5265a8c80910cabbafaa802e023ba1462dbf0d73ea884e3d75768f
     endpoints:
       - component_id: germination-engine
         bus_name: org.pantheon.GerminationEngine1

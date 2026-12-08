@@ -98,7 +98,12 @@ class PartitionFunctionTests(unittest.TestCase):
                 routed_kinds.update(op.kind for op in residue if op.operation_id in routed)
         self.assertGreater(count, 0)
         # anti-vacuity: the real plans exercise the T-4861 kinds
-        self.assertEqual(residue_kinds, set(OUT_OF_ENVELOPE_KINDS))
+        # T-7650: the seat bootstrap kinds are default off, so no real plan emits them; the opted-in
+        # partition is proven in tools/test_persona_installer_bootstrap.py.
+        self.assertEqual(
+            residue_kinds | set(_pim._boot.BOOTSTRAP_KINDS) | {_pim.SETTINGS_MERGE_KIND, _pim.HOOK_INSTALL_KIND},  # T-7651: default off too
+            set(OUT_OF_ENVELOPE_KINDS),
+        )
         # and the claude seats exercise every routed in-envelope kind
         self.assertEqual(routed_kinds, (LAUNCH_KINDS | LAUNCH_DEPENDENT_KINDS) & set(EXECUTOR_KIND_CLASSES))
 

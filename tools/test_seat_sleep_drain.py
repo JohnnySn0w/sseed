@@ -675,3 +675,10 @@ def test_a_stale_drain_does_not_wipe_a_fresh_sessions_active_runtime_json(env, h
     assert json.loads(env.active_path.read_text()) == {"runtime": "claude/fresh"}
     assert env.cleared_in_phase == []
     assert _abort_reasons(env) == ["record changed before the runtime state was cleared"]
+
+
+@pytest.mark.parametrize("prompt", [drain.PROMPT_WITH_PATH, drain.PROMPT_NO_PATH])
+def test_sleep_handoff_prompts_carry_rule_preservation_clause_before_ack(prompt):
+    # T-6772: compaction must not turn a prohibition into a permission.
+    assert "never turn a prohibition into a permission" in prompt
+    assert prompt.index("never turn a prohibition") < prompt.index("handoff written")

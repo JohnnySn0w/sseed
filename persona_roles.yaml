@@ -71,7 +71,7 @@
 # guards the load contract.
 
 schema: pantheon-persona-role-membership/v1
-source_revision: 4
+source_revision: 5
 personas:
   orchestrator:
     role_ids: [head_engineering_orchestrator]
@@ -108,4 +108,13 @@ personas:
     role_ids: [system_orchestrator]
     default_role_id: system_orchestrator
     lifecycle: declared
-source_digest: 0000000000000000000000000000000000000000000000000000000000000000
+  # T-7517: the Bridge, a Claude-harness seat on the `agent_herald` account; the seat self-named
+  # Herald (T-7517), so the persona key is `herald`. Role `agent_herald`
+  # (single-member head role, ORG-088 style): "The Bridge: single conversational
+  # front between the operator and Pantheon over both heads; answers directly, delegates depth to
+  # the heads, never builds, merges or deploys." (orchestrator-approved text, T-7517.)
+  herald:
+    role_ids: [agent_herald]
+    default_role_id: agent_herald
+    lifecycle: declared
+source_digest: 7389ff9aca9780080c0ed6d1cc753c19025cec99155530383517630a035332db

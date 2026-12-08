@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import json
 import os
 import re
 import shlex
@@ -713,7 +714,28 @@ def real_state_roots() -> list[str]:
     ]
 
 
-def check_state_write(path, state_roots, roots, what):
+def record_refusal(path: str, what: str, test_id) -> None:
+    """T-6892: append one attribution record (path, pid, test id) to this process's file in the
+    session ledger dir. Uses the saved real os primitives (never the patched ones). Best effort:
+    attribution must never mask the refusal that follows."""
+    try:
+        from tools import _real_state_tripwire as _tw
+
+        directory = _tw.ledger_dir()
+        if not directory:
+            return
+        line = json.dumps({"path": path, "pid": os.getpid(), "test": test_id, "op": what}) + "\n"
+        fd = _REAL_OS["open"](os.path.join(directory, f"ledger-{os.getpid()}.jsonl"),
+                              os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def check_state_write(path, state_roots, roots, what, test_id=None):
     """Refuse a write-ish operation below a real Chronicle/persona/export root.
 
     ``state_roots`` may be a zero-arg callable so tests can use harmless stand-ins and
@@ -731,6 +753,7 @@ def check_state_write(path, state_roots, roots, what):
     for root in state_roots:
         root = os.path.realpath(os.fspath(root))
         if _under(p, [root]) and not _under(root, roots):
+            record_refusal(p, what, test_id)
             raise RealStateAccessError(
                 f"T-6214 real-state guard: refused {what} on {p!r}, inside real "
                 f"Chronicle/persona state root {root!r}, during a test. Point the "
@@ -738,7 +761,8 @@ def check_state_write(path, state_roots, roots, what):
             )
 
 
-def install(monkeypatch, roots, *, git: bool, mailbox: bool, state: bool = True) -> None:
+def install(monkeypatch, roots, *, git: bool, mailbox: bool, state: bool = True,
+            test_id=None) -> None:
     if git:
         monkeypatch.setattr(subprocess, "Popen", make_guarded_popen(roots))
     if not mailbox and not state:
@@ -751,7 +775,7 @@ def install(monkeypatch, roots, *, git: bool, mailbox: bool, state: bool = True)
         if mailbox:
             check_hub_write(path, hubs, roots, what)
         if state:
-            check_state_write(path, states, roots, what)
+            check_state_write(path, states, roots, what, test_id)
 
     def g_open(path, flags, *a, **kw):
         if flags & _WRITE_FLAGS:

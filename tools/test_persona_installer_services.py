@@ -172,7 +172,17 @@ class ResidueKindsTests(LegacyHoResumerCase):
                 op.kind for op in partition_installer_plan(self.plan(persona))[1]
                 if op.kind not in EXECUTOR_KIND_CLASSES
             }
-        self.assertEqual(seen, set(_pim.SEAT_LOCAL_RESIDUE_KINDS))
+        # T-7650: the seat bootstrap kinds are default off (no real plan emits one until a persona
+        # opts in under persona_installer.seat_bootstrap), so they are named by the constant
+        # without being seen here; tools/test_persona_installer_bootstrap.py partitions an
+        # opted-in plan and proves they land in the residue.
+        self.assertTrue(set(_pim._boot.BOOTSTRAP_KINDS) <= set(_pim.SEAT_LOCAL_RESIDUE_KINDS))
+        # T-7651: the settings-merge kind is default off too (persona_installer.claude_config);
+        # tools/test_persona_installer_claude_config.py partitions an opted-in plan.
+        self.assertEqual(
+            seen | set(_pim._boot.BOOTSTRAP_KINDS) | {_pim.SETTINGS_MERGE_KIND, _pim.HOOK_INSTALL_KIND},
+            set(_pim.SEAT_LOCAL_RESIDUE_KINDS),
+        )
 
 
 class ParseAndJudgeTests(unittest.TestCase):
@@ -719,7 +729,9 @@ class ResidueBudgetTests(PeriodicCase):
         # T-5608 admits the residue quarantine (files.seat_root): it leaves the residue (30 of 32)
         # T-5633: orchestrator's binding declares legacy_units: [ho-resumer], so it keeps the decommission (30)
         # T-5480: the codex shell-box hook op is residue on every seat with a codex runtime (orchestrator 31 of 32)
-        self.assertEqual(counts["orchestrator"], 31, counts)
+        # T-7783: the shell-box settings op (and the claude settings profile ops) count in the claude-config
+        # bucket, so orchestrator's general count drops by that one op (30 of 32)
+        self.assertEqual(counts["orchestrator"], 30, counts)
 
 
 if __name__ == "__main__":

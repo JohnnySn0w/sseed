@@ -65,7 +65,7 @@ if __package__ in (None, ""):
 from tools.health_export import (  # noqa: E402
     SudoReader, _bounded_int, _ident, _seat_owner, atomic_write_json, fleet_personas,
 )
-from tools.health_subscriptions import SubscriptionError, derive  # noqa: E402
+from tools.health_subscriptions import SubscriptionError, derive, derive_stable  # noqa: E402
 
 SCHEMA = "pantheon-fleet-health/1"
 SCHEMA_VERSION = 1
@@ -516,7 +516,7 @@ class _OutDirLock:
 def run(personas, *, reader, out: Path, now: float | None = None, dry_run: bool = False,
         mode: str = "poll", lock_wait_s: float = 20.0) -> int:
     try:
-        subscriptions = derive(personas)
+        subscriptions = derive_stable(personas)
     except SubscriptionError as exc:
         print(f"health_collector: subscription set: {exc}", file=sys.stderr)
         return 2

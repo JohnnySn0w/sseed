@@ -47,7 +47,7 @@ Distinct from `## Follow-ups` (new work) and `brief_corrections:` (own-brief def
 ## Common failure modes
 
 - **Surface-don't-file** (the retired anti-pattern): listing follow-ups in prose and leaving filing "to HO". Recurred on the deep-research eval AND T-0735 (Yegge). Fix: file them.
-- **Filing pure no-action captures** (the over-correction): a "someday polish / no action now" musing is NOT a follow-up — it goes to `BACKLOG.md` or the ledger, not an inbox ticket (the inbox-consumer treats fresh inbox tickets as actionable). The boundary: a *genuine, actionable* follow-up files; a vague "someday" does not. See [[feedback_no_action_captures_not_inbox_tickets]].
+- **Filing pure no-action captures** (the over-correction): a "someday polish / no action now" musing is NOT a follow-up — it goes to `BACKLOG.md` or the ledger, not an inbox ticket (the inbox-consumer treats fresh inbox tickets as actionable). The boundary: a *genuine, actionable* follow-up files; a vague "someday" does not.
 - **Targeting the operator**: surfaced follow-ups target the orchestrator for triage, never `target=operator` (that queue is for operator actions/ratifies).
 
 ## Boundary
@@ -66,7 +66,7 @@ Distinct from `## Follow-ups` (new work) and `brief_corrections:` (own-brief def
 - ORG-012 (information-inflow bubble-up — HO authors SOPs)
 - P7 (cost asymmetry: cheap action), P5 (roles don't hop), D1 (preserve the operator's bandwidth)
 - `tools/watch_runner.py` `build_brief` (autonomous brief) + B11 actuation phase
-- Memory pin `feedback_research_dispatch_files_surfaced_followups`
+- The operator msg_2997 (2026-06-02): research seats file what they surface instead of leaving it in report prose (tickets are cheap, P7)
 - T-0740 (this convention's encode); T-0735 (the Yegge dispatch that surfaced the gap)
 - T-3069 (over-fan-out + None no-op — Part-A None-guard 41b123eae9, Part-B this SOP reconcile, Part-C peer-shape retained)
 - T-3172 (per-fire dedup + `_FOLLOWUP_FIRE_CEILING` overflow-summary — the guard against the ~35-46-ticket explosion class)

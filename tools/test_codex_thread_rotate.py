@@ -117,6 +117,9 @@ class Fixture:
         extra = dict(checkpoint_fn=self.checkpoint_fn, archive_fn=self.archive_fn,
                      session_end_fn=self.session_end_fn) if fakes else {}
         extra.setdefault("group_problem", kw.pop("group_problem", lambda g: None))
+        for seam in ("runtime_alive", "operation_lock"):
+            if seam in kw:
+                extra[seam] = kw.pop(seam)
         return rot.rotate(self.cfg(**kw), run_cmd=self.run_cmd, sleep=self.sleep, clock=self.clock,
                           send=self.send, pane_busy=self.pane_busy, **extra)
 
@@ -130,6 +133,26 @@ class Fixture:
 # Hermetic (#1622 CI): the process's own egid group passes the real archive-group preflight on
 # any runner; the CI runner is not in pantheon-shared.
 ARCHIVE_GROUP = os.environ.get("T6115_TEST_ARCHIVE_GROUP") or grp.getgrgid(os.getegid()).gr_name
+
+
+@pytest.fixture(autouse=True)
+def _bespoke_codex_binding(monkeypatch):
+    """T-6621 Commit B: live consultant (persona codex) is control-plane, so the real binding refuses
+    every live rotation. The bespoke-path tests below exercise the bespoke flow, so they run
+    against a synthetic bespoke codex binding; _control_plane() layers its marker on top."""
+    real = rot.agent_role_map.instance_binding
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding",
+                        lambda p: {"account": "codex"} if p == "codex" else real(p))
+
+
+def test_live_codex_binding_is_control_plane_and_refuses_live_rotation():
+    """T-6621 Commit B: with the real manifest, persona codex is controller-owned."""
+    # the real accessor, bypassing the autouse fixture (review r1 finding 3)
+    real = dict(rot.agent_role_map._PERSONA_TO_BINDING["codex"])
+    assert real.get("supervisor") == "control-plane"
+    import unittest.mock as um
+    with um.patch.object(rot.agent_role_map, "instance_binding", lambda p: dict(real) if p == "codex" else {}):
+        assert rot._controller_owned("codex") is True
 
 
 @pytest.fixture
@@ -429,10 +452,20 @@ def test_rollback_refuses_newest_history_when_rollout_was_pruned(fx):
 def test_watchman_live_rotation_is_refused_without_side_effects(tmp_path):
     f = Fixture(tmp_path, persona="watchman")
     out = f.go()
-    assert (out.status, out.exit_code) == ("refused", 4)
-    assert "watchman live rotation pending T-6113" in out.detail
+    assert (out.status, out.exit_code) == ("controller-owned", 0)
+    assert out.detail == "controller-owned: rotation runs at launch (T-7432)"
     assert not f.events and f.thread_id() == OLD_ID
-    assert f.go(rollback=True).exit_code == 4
+    rb = f.go(rollback=True)
+    assert (rb.status, rb.exit_code) == ("rollback-refused", 4) and "nothing changed" in rb.detail and not f.events
+
+
+def test_t7452_specialist_live_rotation_is_controller_owned_refusal(tmp_path):
+    """specialist joins PERSONAS for launch rotation only: this tool's live path still refuses it
+    (specialist is control-plane in instance.yaml), with no side effects."""
+    f = Fixture(tmp_path, persona="specialist")
+    out = f.go()
+    assert (out.status, out.exit_code) == ("controller-owned", 0)
+    assert not f.events and f.thread_id() == OLD_ID
 
 
 def test_watchman_dry_run_gates(tmp_path):
@@ -441,6 +474,112 @@ def test_watchman_dry_run_gates(tmp_path):
     assert (out.status, out.exit_code) == ("dry-run", 0) and not f.events
     f2 = Fixture(tmp_path / "b", persona="watchman", age_days=1)
     assert f2.go(dry_run=True).status == "not-due"
+
+
+# ------------------------------------------------------------------ T-6621: generalised refusal
+def _control_plane(monkeypatch, persona="codex", marker="control-plane"):
+    real = rot.agent_role_map.instance_binding
+
+    def fake(p):
+        if p == persona:
+            return {"account": "codex", "supervisor": marker} if marker else {"account": "codex"}
+        return real(p)
+
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding", fake)
+
+
+def test_t6621_control_plane_codex_live_rotation_is_refused_without_side_effects(tmp_path, monkeypatch):
+    _control_plane(monkeypatch)
+    f = Fixture(tmp_path, persona="codex")
+    out = f.go()
+    assert (out.status, out.exit_code) == ("controller-owned", 0)
+    assert out.detail == "controller-owned: rotation runs at launch (T-7432)"
+    assert not f.events and f.thread_id() == OLD_ID
+    rb = f.go(rollback=True)
+    assert (rb.status, rb.exit_code) == ("rollback-refused", 4) and "nothing changed" in rb.detail and not f.events
+
+
+def test_t6621_control_plane_codex_dry_run_still_gates(tmp_path, monkeypatch):
+    _control_plane(monkeypatch)
+    f = Fixture(tmp_path, persona="codex")
+    out = f.go(dry_run=True)
+    assert (out.status, out.exit_code) == ("dry-run", 0) and not f.events
+
+
+def test_t6621_bespoke_codex_still_rotates(tmp_path, monkeypatch):
+    _control_plane(monkeypatch, marker=None)
+    f = Fixture(tmp_path, persona="codex")
+    out = f.go()
+    assert out.status != "refused" and out.exit_code != 4
+
+
+def _assert_refused_no_effects(f, monkeypatch, **kw):
+    pre = (list(f.history()), (f.state / "thread.json").read_text())
+    out = f.go(**kw)
+    if kw.get("rollback"):
+        assert (out.status, out.exit_code) == ("rollback-refused", 4) and "nothing changed" in out.detail, out
+    else:
+        assert (out.status, out.exit_code) == ("controller-owned", 0), out
+        assert out.detail == "controller-owned: rotation runs at launch (T-7432)"
+    assert not f.events and f.thread_id() == OLD_ID
+    assert (list(f.history()), (f.state / "thread.json").read_text()) == pre
+    assert not f.sent
+
+
+def test_t6621_binding_lookup_raising_refuses_live_rotation_fail_closed(tmp_path, monkeypatch):
+    def boom(p):
+        raise RuntimeError("manifest unreadable")
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding", boom)
+    _assert_refused_no_effects(Fixture(tmp_path, persona="codex"), monkeypatch)
+
+
+def test_t6621_malformed_binding_refuses_live_rotation_fail_closed(tmp_path, monkeypatch):
+    for i, bad in enumerate((None, [], "x", {}, {"account": "codex", "supervisor": 7},
+                             {"account": "codex", "supervisor": "weird"})):
+        monkeypatch.setattr(rot.agent_role_map, "instance_binding", lambda p, bad=bad: bad)
+        _assert_refused_no_effects(Fixture(tmp_path / str(i), persona="codex"), monkeypatch)
+
+
+def test_t6621_unknown_authority_refuses_rollback_too(tmp_path, monkeypatch):
+    f = Fixture(tmp_path, persona="codex")
+    hist = f.state / "thread-history"
+    hist.mkdir()
+    (hist / "h1.json").write_text(json.dumps({"old_thread_id": OLD_ID, "record": f.record}))
+    for bad in (RuntimeError("x"), {}, {"account": "codex", "supervisor": 7}):
+        def lookup(p, bad=bad):
+            if isinstance(bad, Exception):
+                raise bad
+            return bad
+        monkeypatch.setattr(rot.agent_role_map, "instance_binding", lookup)
+        _assert_refused_no_effects(f, monkeypatch, rollback=True)
+
+
+def test_t6621_unknown_authority_dry_run_stays_observational(tmp_path, monkeypatch):
+    """Dry-run only reads and reports (no units, no files), so it is safe under unknown authority."""
+    def boom(p):
+        raise RuntimeError("manifest unreadable")
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding", boom)
+    f = Fixture(tmp_path, persona="codex")
+    out = f.go(dry_run=True)
+    assert (out.status, out.exit_code) == ("dry-run", 0) and not f.events
+
+
+def test_t6621_watchman_refusal_survives_a_lost_binding(tmp_path, monkeypatch):
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding", lambda p: {})
+    f = Fixture(tmp_path, persona="watchman")
+    out = f.go()
+    assert (out.status, out.exit_code) == ("controller-owned", 0)
+
+
+def test_t7432_controller_owned_main_exits_zero_with_the_message(tmp_path, monkeypatch, capsys):
+    """The CLI path an old timer runs: exit 0 and the exact message, no side effects."""
+    _control_plane(monkeypatch)
+    f = Fixture(tmp_path, persona="codex")
+    monkeypatch.setattr(rot.chk, "resolve_persona", lambda explicit: "codex")
+    monkeypatch.setattr(rot.chk, "account_home", lambda: f.home)
+    assert rot.main([]) == 0
+    assert "controller-owned: rotation runs at launch (T-7432)" in capsys.readouterr().out
+    assert f.thread_id() == OLD_ID and not f.history()
 
 
 # ------------------------------------------------------------------ B: real chronicle
@@ -818,3 +957,249 @@ def test_failed_unlink_in_rebind_removes_the_history_entry(fx, monkeypatch):
     assert fx.thread_id() == OLD_ID and not fx.history()
     assert not list((fx.state / "thread-history").glob("*"))
     assert fx.go(rollback=True).exit_code == 1  # nothing for rollback to pick up
+
+
+# ------------------------------------------------------------------ T-7453: controller-owned rollback
+SOCK = "/run/user/1234/pantheon-codex/as.sock"
+
+
+class _Lock:
+    def __init__(self, busy=False):
+        self.busy, self.entered, self.exited = busy, 0, 0
+
+    def __call__(self, persona):
+        lock = self
+
+        class _Ctx:
+            def __enter__(self_inner):
+                if lock.busy:
+                    raise RuntimeError("OperationLockBusy")
+                lock.entered += 1
+                return self_inner
+
+            def __exit__(self_inner, *a):
+                lock.exited += 1
+        return _Ctx()
+
+
+def _cp_seat(tmp_path, monkeypatch, *, route=True, pruned=False, history=True, rollout=True):
+    _control_plane(monkeypatch)
+    f = Fixture(tmp_path, persona="codex")
+    if route:
+        r = f.home / rot.ROUTE_REL
+        r.parent.mkdir(parents=True, exist_ok=True)
+        r.write_text(json.dumps({"socket": SOCK}))
+    # the seat rotated: the current thread is NEW_ID, the history entry holds OLD_ID's record
+    (f.state / "thread.json").write_text(json.dumps({"thread_id": NEW_ID, "materialized": True}))
+    if history:
+        hist = f.state / "thread-history"
+        hist.mkdir()
+        doc = {"old_thread_id": OLD_ID, "record": f.record}
+        if pruned:
+            doc["rollout_pruned_at"] = "2026-11-04T00:00:00+00:00"
+        (hist / "20261103T120000Z-x.json").write_text(json.dumps(doc))
+    if not rollout:
+        f.rollout.unlink()
+    return f
+
+
+def _snapshot(f):
+    return sorted((str(p.relative_to(f.state)), p.read_bytes()) for p in f.state.rglob("*") if p.is_file())
+
+
+def _refused(f, **kw):
+    pre = _snapshot(f)
+    out = f.go(rollback=True, **kw)
+    assert (out.status, out.exit_code) == ("rollback-refused", 4), out
+    assert "nothing changed" in out.detail
+    assert _snapshot(f) == pre and f.events == [] and not f.sent
+    return out
+
+
+def test_t7453_live_socket_refuses(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    seen = []
+    lock = _Lock()
+    out = _refused(f, runtime_alive=lambda s: seen.append(s) or True, operation_lock=lock)
+    assert seen == [Path(SOCK)] and "live" in out.detail
+    assert lock.entered == lock.exited == 1
+
+
+def test_t7453_busy_controller_lock_refuses(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    out = _refused(f, runtime_alive=lambda s: False, operation_lock=_Lock(busy=True))
+    assert "busy" in out.detail
+
+
+def test_t7453_no_route_switch_refuses_without_probing(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch, route=False)
+    out = _refused(f, runtime_alive=lambda s: pytest.fail("probed"), operation_lock=_Lock())
+    assert "cannot prove the seat is down" in out.detail
+
+
+@pytest.mark.parametrize("doc", [{"socket": "relative/as.sock"}, {"socket": "/run/x/other.sock"}, {}, []])
+def test_t7453_bad_route_switch_refuses(tmp_path, monkeypatch, doc):
+    f = _cp_seat(tmp_path, monkeypatch)
+    (f.home / rot.ROUTE_REL).write_text(json.dumps(doc))
+    _refused(f, runtime_alive=lambda s: pytest.fail("probed"), operation_lock=_Lock())
+
+
+def test_t7453_pruned_entry_refuses(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch, pruned=True)
+    out = _refused(f, runtime_alive=lambda s: False, operation_lock=_Lock())
+    assert "rollout_pruned_at" in out.detail
+
+
+def test_t7453_missing_rollout_refuses(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch, rollout=False)
+    out = _refused(f, runtime_alive=lambda s: False, operation_lock=_Lock())
+    assert "no rollout" in out.detail
+
+
+def test_t7453_unknown_authority_with_route_refuses(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    monkeypatch.setattr(rot.agent_role_map, "instance_binding", lambda p: {"account": "codex", "supervisor": "weird"})
+    out = _refused(f, runtime_alive=lambda s: pytest.fail("probed"), operation_lock=_Lock())
+    assert "unknown authority" in out.detail
+
+
+def test_t7453_no_history_is_exit_1(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch, history=False)
+    out = f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock())
+    assert (out.status, out.exit_code) == ("no-history", 1) and f.events == []
+
+
+def test_t7453_success_restores_record_and_keeps_superseded(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    lock = _Lock()
+    out = f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=lock)
+    assert (out.status, out.exit_code) == ("rolled-back", 0), out
+    assert json.loads((f.state / "thread.json").read_text()) == f.record
+    hist = f.state / "thread-history"
+    assert not list(hist.glob("*.json"))
+    assert [p.name for p in hist.glob("*.rolledback")] == ["20261103T120000Z-x.json.rolledback"]
+    sup = list(hist.glob("*.superseded"))
+    assert len(sup) == 1 and NEW_ID in sup[0].name
+    assert json.loads(sup[0].read_text())["thread_id"] == NEW_ID
+    assert f.events == [] and not f.sent and lock.entered == lock.exited == 1
+    # a second rollback finds nothing left to restore
+    assert f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock()).exit_code == 1
+
+
+def test_t7453_after_rollback_the_launch_resumes_the_old_thread(tmp_path, monkeypatch):
+    from tools import codex_launch_rotation as clr
+    f = _cp_seat(tmp_path, monkeypatch)
+    assert f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock()).exit_code == 0
+    exp = clr.launch_expectation(f.state, f.codex_home)
+    assert (exp.mode, exp.thread_id) == ("strict", OLD_ID)
+
+
+def test_t7453_write_failure_restores_and_exits_5(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    pre = _snapshot(f)
+    real_replace = rot.os.replace
+
+    def flaky(src, dst, *a, **kw):
+        if str(dst).endswith(".rolledback"):
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(rot.os, "replace", flaky)
+    out = f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock())
+    assert (out.status, out.exit_code) == ("rollback-failed", 5), out
+    assert _snapshot(f) == pre and f.events == []
+
+
+def test_t7612_unreadable_thread_json_is_exit_5_not_a_traceback(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    pre = _snapshot(f)
+    real_read = Path.read_bytes
+
+    def denied(self, *a, **kw):
+        if self.name == "thread.json":
+            raise PermissionError(13, "Permission denied")
+        return real_read(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    out = f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock())
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    assert (out.status, out.exit_code) == ("rollback-failed", 5), out
+    assert "nothing changed" in out.detail
+    assert _snapshot(f) == pre and f.events == []
+
+
+def test_t7612_write_and_restore_both_fail_is_exit_6(tmp_path, monkeypatch):
+    f = _cp_seat(tmp_path, monkeypatch)
+    real_replace = rot.os.replace
+
+    def flaky(src, dst, *a, **kw):
+        if str(dst).endswith(".rolledback"):
+            raise OSError(28, "No space left on device")
+        if str(src).endswith(".restore-tmp"):
+            raise OSError(5, "Input/output error")
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(rot.os, "replace", flaky)
+    out = f.go(rollback=True, runtime_alive=lambda s: False, operation_lock=_Lock())
+    assert (out.status, out.exit_code) == ("restore-failed", 6), out
+    assert "rollback write failed" in out.detail and "restoring thread.json failed" in out.detail
+    assert "inspect" in out.detail and "by hand" in out.detail
+
+
+# real seams: the controller's own lock file and a real AF_UNIX socket (no injected fakes)
+def _real_seat(tmp_path, monkeypatch, sock_path):
+    f = _cp_seat(tmp_path, monkeypatch)
+    (f.home / rot.ROUTE_REL).write_text(json.dumps({"socket": str(sock_path)}))
+    monkeypatch.delenv("PANTHEON_PERSONA_STATE_DIR", raising=False)
+    monkeypatch.delenv("PANTHEON_STATE_DIR", raising=False)
+    return f
+
+
+@pytest.fixture
+def short_dir():
+    import shutil
+    import tempfile
+    d = Path(tempfile.mkdtemp(prefix="t7453-", dir="/tmp"))   # AF_UNIX paths are capped at 108 bytes
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_t7453_real_lock_held_by_controller_refuses(tmp_path, monkeypatch, short_dir):
+    f = _real_seat(tmp_path, monkeypatch, short_dir / "as.sock")
+    # the lock root follows cfg.home (passwd-derived), NOT a preserved caller $HOME
+    monkeypatch.setenv("HOME", str(tmp_path / "caller-home"))
+    root = f.home / ".local/state/pantheon/personas"
+    # the lease is per-process, so the controller's hold must come from ANOTHER process
+    import subprocess
+    import sys
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time; from pathlib import Path; from tools import runtime_controller as rc\n"
+         "with rc.persona_operation_lock('codex', state_root=Path(sys.argv[1]), blocking=False):\n"
+         "    print('held', flush=True); sys.stdin.read()",
+         str(root)],
+        cwd=str(Path(rot.__file__).resolve().parents[1]), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        out = _refused(f, persona_state_root=None)   # main's shape: the root derives from cfg.home
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=30)
+    assert "busy" in out.detail
+    # released: the same real path now proceeds (no socket file => provably down)
+    out = f.go(rollback=True, persona_state_root=None)
+    assert (out.status, out.exit_code) == ("rolled-back", 0), out
+
+
+def test_t7453_real_listening_socket_refuses(tmp_path, monkeypatch, short_dir):
+    import socket
+    sock_path = short_dir / "as.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        f = _real_seat(tmp_path, monkeypatch, sock_path)
+        out = _refused(f)
+        assert "live" in out.detail
+    finally:
+        srv.close()

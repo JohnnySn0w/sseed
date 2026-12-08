@@ -31,10 +31,15 @@ from tools.host_control.contracts import (
 )
 
 try:
-    import dbus  # noqa: F401
+    import dbus
+    import dbus.bus  # noqa: F401
+    import dbus.exceptions  # noqa: F401
+    import dbus.mainloop.glib  # noqa: F401
+    import dbus.service  # noqa: F401
+    from gi.repository import GLib  # noqa: F401
 
-    _DBUS = True
-except ImportError:
+    _DBUS = dbus_service.DBUS_AVAILABLE
+except (AttributeError, ImportError):
     _DBUS = False
 
 HANDLE = "a" * 64
@@ -337,6 +342,8 @@ class WireContractPinTests(unittest.TestCase):
         self.assertEqual(method._dbus_out_signature, "ss")
         self.assertEqual(method._dbus_async_callbacks, ("reply_cb", "error_cb"))
 
+
+class DBusFreeContractPinTests(unittest.TestCase):
     def test_client_timeout_is_still_ten_seconds(self) -> None:
         self.assertEqual(DEFAULT_CALL_TIMEOUT_SECONDS, 10.0)
         self.assertEqual(DBusConsumerTransport(lambda: None)._timeout, 10.0)

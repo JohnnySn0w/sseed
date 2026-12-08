@@ -27,17 +27,19 @@ routed; every verb refuses BEFORE the core when the kind is not routed, the op-r
 privilege is not ``seat``, the owner is not the hub owner, or the target / desired persona is
 not the bound seat (exact ``maildir:<seat>`` / ``maildir-acl:<seat>``).
 
-Engine privilege split (engine/privilege.py C4/C5): ``bound_account`` is ``None`` and
-``privilege_ceiling`` is ``{"seat"}``. A backend BOUND to an account admits only privilege
-``none`` in the ``system`` scope (C4), which would refuse every op here; and an unbound backend
-is not subject to C5 (the seat-owner check). So the engine check admits any seat-privilege op
-here, and the single-owner restriction (owner == hub owner, persona == bound seat) lives in
-THIS backend's refusal, pinned by tests. privilege.py is deliberately not changed.
+Engine privilege split (engine/privilege.py C4/C7, T-6758): ``bound_account`` is ``None`` and
+``privilege_ceiling`` is ``{"seat"}``. A backend BOUND to an account admits only privilege ``none``
+in the ``system`` scope (C4), which would refuse every op here. Instead this backend declares
+``service_account`` (the hub owner), so the engine itself admits only the system scope (C4) and only
+ops owned by the hub owner (C7), at plan time and at actuation. The backend KEEPS its own owner and
+persona refusal as defense in depth, pinned by tests.
 
-Fail-closed limit: ``plan_configure`` emits ``mailbox.wake-unit-install`` for a seat in the
-manifest's ``wake_timer_personas``. The executor refuses the WHOLE plan when any op's kind is
-unhandled, so a configure for a sole-wake seat is refused (``plan-refused``) by this backend.
-The wake unit is a seat-scope leg this backend does not serve (follow-up).
+Sole-wake seats (T-6743): the wake unit is the seat account's own act, so it is NOT in this
+backend's plans. The ``mailbox`` planner emits only hub kinds in the system scope, and the unit is
+planned by the ``mailbox-wake`` component in scope ``seat-<account>`` and served by the seat's own
+backend (``LiveSeatBackend`` plus ``mailbox_handlers.LiveSeatWakeUnitHandler``). The engine takes one
+backend per run and a backend never changes identity, so the split is by scope. This backend still
+routes no wake kind.
 
 Planner seam: the lifecycle core reports its observation under ``mailbox-live-dark`` and with
 empty ``evidence``, but the planner (components/mailbox.py) reads ``observed["mailbox-organ"]``
@@ -71,6 +73,8 @@ from tools.persona_installer import (
 )
 
 from . import mailbox_handlers as MH
+from .ports import STANDING_ROOT
+from .shared_gates import SharedGates, verify_leaf
 
 HUB_OWNER_PROVISION_ENABLED: Final = False
 
@@ -177,7 +181,9 @@ class _HubOwnerBackendCore:
     """The backend for one named seat. No pin check here: ``LiveHubOwnerBackend`` is the only
     production subclass and its constructor is the dark gate (structural test)."""
 
-    def __init__(self, identity: HubOwnerIdentity, core: Any, *, op_registry: OpRegistry) -> None:
+    def __init__(
+        self, identity: HubOwnerIdentity, core: Any, *, op_registry: OpRegistry, shared_gates: SharedGates | None = None
+    ) -> None:
         for kind in sorted(ROUTED_KINDS):
             entry = op_registry.get(kind)
             if entry is None or entry.privilege != "seat":
@@ -186,18 +192,31 @@ class _HubOwnerBackendCore:
             raise HubOwnerBackendRefused("the lifecycle core must be bound to exactly the one named seat")
         self.identity = identity
         self.core = core
+        #: T-6808 (ORG-080 C1): admission claims live in ONE shared tree, not the hub owner's home.
+        self.shared_gates = shared_gates or SharedGates()
         self.root = Path(identity.state_root) / "germinate"
         self.op_registry = op_registry
         self.loaded_op_registry_digest = op_registry.digest
         self.evidence_scope = EVIDENCE_SCOPE
         self.privilege_ceiling = PRIVILEGE_CEILING
-        self.bound_account: str | None = None  # see the module docstring: C4/C5 split
+        self.bound_account: str | None = None  # see the module docstring: C4/C7 split
+        self.service_account: str | None = identity.hub_owner  # engine C4/C7 (T-6758)
+        #: T-6738: read-only view of the published-standing tree (host-substrate is root's; None = off). The hub-owner
+        #: account for a ``service:hub-owner`` writer is this backend's own ``service_account`` (one resolver).
+        self.standing_root: Path | None = STANDING_ROOT
+        self.standing_hub_owner: Callable[[], str] = lambda: identity.hub_owner
 
     # --- roots (the hub owner's own state tree) --------------------------------
 
+    #: T-6808: the engine must not lazily bootstrap this backend's gate leaves (it verifies them pre-laid).
+    gates_root_is_shared = True
+
     @property
     def gates_root(self) -> Path:
-        return self.root / "gates"
+        return self.shared_gates.root
+
+    def verify_gates_leaf(self, instance: str, component: str) -> None:
+        verify_leaf(self.shared_gates, instance, component)
 
     @property
     def postboot_marker_path(self) -> Path:

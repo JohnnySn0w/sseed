@@ -515,6 +515,10 @@ _INSTALL_MUTATING_KINDS = frozenset({
     "codex-telegram-source-check", "daemon-reload", "direct-fire", "mailbox-probe",
     "mailbox-writable-root-check", "seat-claude-settings-env", "seat-claude-workspace-trust",
     "seat-codex-hook-config",
+    "seat-claude-settings-merge",  # T-7651
+    "seat-claude-hook-install",  # T-7651 S2
+    # T-7650: seat bootstrap ops
+    "seat-claude-onboarding", "seat-git-identity", "seat-manifest-pin-bootstrap", "seat-npm-global-install", "seat-pip-user-install", "seat-profile-line", "seat-user-unit-mask", "seat-venv",
     "seat-periodic-daemon-reload", "seat-periodic-timer-enable", "seat-periodic-timer-observe",
     "seat-periodic-unit-install", "seat-runtime-residue-quarantine", "seat-service-decommission",
     "seat-service-enable-observe", "stale-unit-failure-reset", "timer-enable", "timer-observe",
@@ -1315,11 +1319,18 @@ class HarnessRunStateSim:
 
         if not self._halted_pause(op, seat):
             raise OperationFailed(reason)
+        from tools import seat_state
+
         record = seat["seat_state"]
-        owner = RS.owner_recipient(record.get("owner"))
+        # T-6818: the page text carries the PLAN's pause_id (``_halted_pause`` proved it non-empty and equal to
+        # the record's), never a seat-state field; an unvalidated record is never a recipient source either.
+        pause_id = op.provenance["pause_id"]
+        problems = seat_state.validate_record(record)
+        note = f"; seat-state record failed validation ({len(problems)} problem(s))" if problems else ""
+        owner = None if problems else RS.owner_recipient(record.get("owner"))
         raise EscalatingHalt(
-            f"{reason}; pause {record['pause_id']} HALTED at {op.operation_id} with wake paths disabled: the seat-state "
-            "record becomes halted (a restore refuses); roll the run back to re-enable them",
+            f"{reason}; pause {pause_id} HALTED at {op.operation_id} with wake paths disabled: the seat-state "
+            f"record becomes halted (a restore refuses); roll the run back to re-enable them{note}",
             recipient=RS.ESCALATION_RECIPIENT, subject=op.owner, recipients=(owner,) if owner else (),
         )
 
@@ -1328,15 +1339,20 @@ class HarnessRunStateSim:
         (the L1 writer's own validation gates it: an invalid record is refused and raises, so the engine
         pages that the halt was not recorded). Only a halted pause's own record is touched."""
 
+        from tools import seat_state
+
         seat = self._seat(op.owner)
         current = seat.get("seat_state")
         if isinstance(current, dict) and current.get("state") == RS.STATE_HALTED:
             if current.get("run_id") == run_id and current.get("op_id") == op.operation_id:
+                # T-6818: a matching but malformed record is not "already recorded"; refuse so the engine pages.
+                problems = seat_state.validate_record(current)
+                if problems:
+                    raise OperationFailed("refusing to accept an invalid halted seat-state record: " + "; ".join(problems))
                 return
             raise OperationFailed("refusing to replace a halted seat-state record owned by another run")
         if not self._halted_pause(op, seat):
             return
-        from tools import seat_state
         from tools.germinate.engine.run_state import now_iso
 
         try:  # T-6707: halted_rollback_cmd raises on a non-ULID run_id; surface it as the same refusal

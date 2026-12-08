@@ -5,24 +5,41 @@ T-2819 GO on phase 1 (knowledge/episodic/2026-10-22-ace-handoff-poc/ §§6.1, 7,
 8 item 1) with the HO-ratified C3 expiry: N = 7. ORG-074 element E2, built on
 tools/ace_curate.py (T-5348).
 
-Each HANDOFF cycle (one run of ``run``) compares the previous HANDOFF (the
-latest Chronicle snapshot, or --prev-file) with the new one:
+Each HANDOFF cycle (one run of ``run``) compares the previous HANDOFF text(s) with
+the new one. "Previous" is the BASELINE (the exact new text the carry last
+processed, kept in carry-state.json with baseline_ts) plus every Chronicle HANDOFF
+snapshot of the seat archived strictly after baseline_ts, so ids dropped by other
+writers (runtime swaps, codex fallback, controller session-end records) between two
+runs are seen too. The 113-byte backfill stub is skipped; with no baseline yet the
+newest non-stub snapshot stands in; --prev-file overrides all of it. A snapshot that
+is missing, pruned or unreadable is skipped, recorded as a ``sweep_gaps`` entry in
+the state and one stderr line, and never blocks the run. A new text byte-identical
+to the baseline is a no-op: the cycle does not advance, nothing ages, no companion
+is written (so a forced restart after an ack-path run changes nothing). The carry
+unit is the TICKET ID (T-6950, after the blind C4
+measurement T-5351 failed gate 2 on bullet-level carry):
 
-  * carry:      a bullet of the previous text that the new text dropped and
-                that names an OPEN ticket (tickets/inbox ∪ tickets/active,
-                minus tickets/done) the new text no longer mentions is added
-                to the carry, stamped with the cycle it was first carried.
-  * re-confirm: a carried item whose ticket id is back in the seat's own new
-                text leaves the carry silently.
-  * retire:     a carried item whose ticket is now done leaves the carry with
-                the reason "ticket done" (or "ticket no longer open" when its
-                file is gone from inbox/active without reaching done).
-  * expire:     an item still carried after N = 7 cycles (C3) is listed in
+  * carry:      every id of the previous text(s), headings included, that is not
+                done (tickets/done) and that the new text no longer mentions is
+                carried, stamped with the cycle it was first carried. An id in
+                no tickets dir at all still counts (only a done id is exempt);
+                a stray id is bounded by the expiry below.
+  * re-confirm: a carried id that is back in the seat's own new text leaves the
+                carry silently.
+  * retire:     a carried id whose ticket is now done leaves the carry with the
+                reason "ticket done".
+  * expire:     an id still carried after N = 7 cycles (C3) is listed in
                 expired-carry.md, surfaced ONCE to the HO by a mailbox send to
-                orchestrator, and dropped from the carry. An item is never surfaced
-                twice and an expired item is never carried again. A failed
+                orchestrator, and dropped from the carry. An id is never surfaced
+                twice and an expired id is never carried again. A failed
                 send stays pending and is retried on the next run; the send is
                 suppressed under a test harness (live_send_suppressed()).
+
+carry-forward.md is one row per carried id, ``- T-NNNN [age/7] <title>`` (the
+ticket H1, about 60 characters, terminal ids removed), never the dropped bullet's
+prose. Budget CARRY_BYTE_BUDGET (5,500 bytes): past it the OLDEST rows lose their
+titles and collapse into one ``- also carried:`` line; no id is ever omitted.
+carry-state.json is version 2 (version 1 bullet items migrate per id).
 
 Retire list (T-5357, HO ruling b on T-5350): each cycle also lists the bullets
 of the NEW HANDOFF (ace_curate blocks, never headings) whose ticket ids are ALL
@@ -115,7 +132,16 @@ except ImportError:  # imported top-level as `ace_carry` (tests)
     import chronicle  # type: ignore
 
 EXPIRY_CYCLES = 7  # C3, ratified 2026-10-22 (T-2819 HO rulings)
-STATE_VERSION = 1
+STATE_VERSION = 2
+CARRY_BYTE_BUDGET = 5500  # whole carry-forward.md; ORG-074 gate 2 P2a allows ~6 KB
+TITLE_MAX = 60  # rendered ticket title, characters
+FROM_MAX = 120  # state-only excerpt of the dropped block (never rendered)
+SWEEP_GAP_KEEP = 50  # bounded history of snapshots the sweep could not read
+SWEEP_SCAN_KEEP = 200  # most snapshots walked back when looking for a non-stub fallback
+# session_chronicle.BACKFILL_HANDOFF_TEXT, copied (not imported: session_chronicle is a large module
+# with heavy imports and this tool must stay cheap and never-block). test_ace_carry asserts equality.
+BACKFILL_STUB_TEXT = ("# (HANDOFF unavailable: this session was archived after it ended; "
+                      "the seat's current HANDOFF is its successor's)\n")
 SECTION_HEADING = "## Carried forward (advisory)"
 OUT_NAMES = ("carry-forward.md", "expired-carry.md", "retire-list.md", "carry-state.json")
 SENDER_NAME = "ace_carry"
@@ -142,15 +168,38 @@ def _fail(msg: str) -> int:
 
 
 # ------------------------------------------------------------------- opt-in
-def opted_in(agent: str | None, instance_yaml: str | Path | None = None) -> bool:
-    """True when ``agent``'s role binding in instance.yaml carries
-    ``ace_carry_forward: true``. PANTHEON_ACE_CARRY=off|on overrides. Any read
-    or parse problem reads as off (default off)."""
+def env_override() -> "bool | None":
+    """PANTHEON_ACE_CARRY: False for off, True for on, None when unset or unrecognised."""
     env = os.environ.get("PANTHEON_ACE_CARRY", "").strip().lower()
     if env in ("0", "off", "false", "no"):
         return False
     if env in ("1", "on", "true", "yes"):
         return True
+    return None
+
+
+def opted_in_from_doc(doc: object, agent: str | None) -> bool:
+    """True when ``agent``'s role binding in the already-parsed instance.yaml ``doc`` carries
+    ``ace_carry_forward: true``. No file access and no env: callers that hold a parsed document
+    (tools/chronicle_prune.py, T-6948) decide from that one read."""
+    if not agent:
+        return False
+    roles = doc.get("roles") if isinstance(doc, dict) else None
+    if not isinstance(roles, dict):
+        return False
+    for binding in roles.values():
+        if isinstance(binding, dict) and binding.get("persona") == agent:
+            return binding.get("ace_carry_forward") is True
+    return False
+
+
+def opted_in(agent: str | None, instance_yaml: str | Path | None = None) -> bool:
+    """True when ``agent``'s role binding in instance.yaml carries
+    ``ace_carry_forward: true``. PANTHEON_ACE_CARRY=off|on overrides. Any read
+    or parse problem reads as off (default off)."""
+    forced = env_override()
+    if forced is not None:
+        return forced
     if not agent:
         return False
     try:
@@ -159,13 +208,9 @@ def opted_in(agent: str | None, instance_yaml: str | Path | None = None) -> bool
         except ImportError:
             import agent_role_map as arm  # type: ignore
         doc = arm.load_instance_document(Path(instance_yaml or DEFAULT_INSTANCE_YAML))
-        roles = doc.get("roles") if isinstance(doc, dict) else None
-        for binding in (roles or {}).values():
-            if isinstance(binding, dict) and binding.get("persona") == agent:
-                return binding.get("ace_carry_forward") is True
+        return opted_in_from_doc(doc, agent)
     except Exception:  # noqa: BLE001 - unreadable manifest == off
         return False
-    return False
 
 
 # ------------------------------------------------------------------ tickets
@@ -199,23 +244,73 @@ def ids_in(text: str) -> set[str]:
 # -------------------------------------------------------------------- state
 def new_state() -> dict:
     return {"state_version": STATE_VERSION, "expiry": EXPIRY_CYCLES, "cycle": 0, "items": [],
-            "pending_surface": [], "surfaced": {}, "last_input": None, "updated": None}
+            "pending_surface": [], "surfaced": {}, "baseline": None, "baseline_ts": None,
+            "sweep_gaps": [], "updated": None}
+
+
+def _valid_rows(rows: object, v: int) -> bool:
+    if not isinstance(rows, list):
+        return False
+    for r in rows:
+        if not (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("ids"), list)
+                and isinstance(r.get("first_cycle"), int)):
+            return False
+        if v == 1 and not isinstance(r.get("text"), str):
+            return False
+    return True
 
 
 def _valid_state(st: object) -> bool:
-    if not isinstance(st, dict) or st.get("state_version") != STATE_VERSION:
+    """True for a v2 state or a v1 state (load_state migrates the latter)."""
+    if not isinstance(st, dict) or st.get("state_version") not in (1, STATE_VERSION):
         return False
     if not isinstance(st.get("cycle"), int) or not isinstance(st.get("surfaced"), dict):
         return False
-    for name in ("items", "pending_surface"):
-        rows = st.get(name)
-        if not isinstance(rows, list):
+    v = st["state_version"]
+    if v == STATE_VERSION:
+        if not all(st.get(k) is None or isinstance(st.get(k), str) for k in ("baseline", "baseline_ts")):
             return False
-        for r in rows:
-            if not (isinstance(r, dict) and isinstance(r.get("key"), str) and isinstance(r.get("text"), str)
-                    and isinstance(r.get("ids"), list) and isinstance(r.get("first_cycle"), int)):
-                return False
-    return True
+        if not isinstance(st.get("sweep_gaps", []), list):
+            return False
+    return all(_valid_rows(st.get(name), v) for name in ("items", "pending_surface"))
+
+
+def _short_from(text: str) -> str:
+    return _short(text, FROM_MAX)
+
+
+def _id_key(tid: str) -> str:
+    return f"id:{tid}"
+
+
+def migrate_v1(st: dict) -> dict:
+    """v1 (bullet items) -> v2 (one item per ticket id). Each id keeps the MINIMUM first_cycle seen
+    for it, so expiry ages survive; every id a v1 surfaced record lists stays blocked."""
+    out = new_state()
+    for name in ("cycle", "expiry", "updated", "retire"):
+        if name in st:
+            out[name] = st[name]
+    for name, dest in (("items", {}), ("pending_surface", {})):
+        for r in st.get(name, []):
+            for tid in r["ids"]:
+                row = {k: v for k, v in r.items() if k not in ("text", "key", "ids")}
+                row.update(key=_id_key(tid), ids=[tid], **{"from": _short_from(r.get("text", ""))})
+                old = dest.get(tid)
+                if old is not None:
+                    n = max(row.get("attempts", 0), old.get("attempts", 0))
+                    if row["first_cycle"] >= old["first_cycle"]:
+                        row = old
+                    if n:
+                        row["attempts"] = n
+                dest[tid] = row
+        out[name] = [dest[t] for t in sorted(dest, key=lambda t: (dest[t]["first_cycle"], t))]
+    for rec in st.get("surfaced", {}).values():
+        for tid in rec.get("ids", []) if isinstance(rec, dict) else []:
+            out["surfaced"][_id_key(tid)] = dict(rec, ids=[tid])
+    # an id that was surfaced or is pending must not also stay carried (once-only semantics)
+    gone = set(out["surfaced"]) | {r["key"] for r in out["pending_surface"]}
+    out["items"] = [it for it in out["items"] if it["key"] not in gone]
+    return out
 
 
 def load_state(paths: list[Path]) -> tuple[dict, str | None]:
@@ -234,6 +329,8 @@ def load_state(paths: list[Path]) -> tuple[dict, str | None]:
             bad = bad or f"{p.name}: {type(exc).__name__}"
             continue
         if _valid_state(st):
+            if st["state_version"] == 1:
+                st = migrate_v1(st)
             return st, (f"skipped unreadable newer state ({bad}); using {p.name}" if bad else None)
         bad = bad or f"{p.name}: malformed state"
     return new_state(), (f"state unreadable ({bad}); starting fresh" if bad else None)
@@ -244,74 +341,81 @@ def age(state: dict, item: dict) -> int:
     return state["cycle"] - item["first_cycle"] + 1
 
 
-def _key(text: str) -> str:
-    return hashlib.sha1(" ".join(text.split()).encode("utf-8")).hexdigest()[:16]
-
-
-def _digest(*texts: str) -> str:
-    h = hashlib.sha1()
-    for t in texts:
-        h.update((t or "").encode("utf-8"))
-        h.update(b"\0")
-    return h.hexdigest()[:16]
-
-
 # ------------------------------------------------------------ state machine
-def step(state: dict, prev_text: str | None, new_text: str, open_ids: set[str], done_ids: set[str],
+def _as_texts(prev) -> list[str]:
+    if prev is None:
+        return []
+    return [prev] if isinstance(prev, str) else [t for t in prev if t]
+
+
+def _block_map(prev_texts: list[str], wanted: set[str]) -> dict[str, str]:
+    """id -> text of the first block naming it. Each previous text is parsed ONCE (T-6950 review r1)."""
+    found: dict[str, str] = {}
+    for t in prev_texts:
+        if len(found) == len(wanted):
+            break
+        for it in ac.parse(t)["items"]:
+            for tid in (set(it["tickets"]) | ids_in(it["text"])) & wanted:
+                found.setdefault(tid, it["text"])
+    return found
+
+
+def step(state: dict, prev_text, new_text: str, open_ids: set[str], done_ids: set[str],
          *, expiry: int = EXPIRY_CYCLES) -> tuple[dict, dict]:
     """Advance the carry by one HANDOFF cycle. Pure: returns (new_state,
     report); report lists carried_new / kept / reconfirmed / retired /
-    expired (each a list of item dicts) and noop (same input as the last
-    processed cycle: nothing changes and the cycle does not advance)."""
+    expired (each a list of item dicts) and noop (``new_text`` is byte-identical
+    to the stored baseline, the text the last cycle processed: nothing changes
+    and the cycle does not advance). The new baseline is stored here; the caller
+    stamps baseline_ts.
+
+    The carry unit is the ticket id (T-6950). ``prev_text`` is one previous
+    HANDOFF text or a list of them. Dropped ids are computed over the WHOLE
+    text, headings included: (ids(prev) - done) - ids(new). An id that is in no
+    tickets dir at all is still eligible (only a done id is not); a stray id is
+    bounded by the expiry. ``open_ids`` is accepted for call compatibility and
+    no longer decides eligibility."""
     st = copy.deepcopy(state)
     report = {"noop": False, "carried_new": [], "kept": [], "reconfirmed": [], "retired": [], "expired": []}
-    sig = _digest(prev_text or "", new_text)
-    if st.get("last_input") == sig:
+    prevs = _as_texts(prev_text)
+    if st.get("baseline") == new_text:  # byte-identical to what the last cycle processed
         report["noop"] = True
         return st, report
     st["cycle"] += 1
     cyc = st["cycle"]
-    open_ids = set(open_ids) - set(done_ids)
+    done_ids = set(done_ids)
     new_ids = ids_in(new_text)
 
     kept: list[dict] = []
     for it in st["items"]:
-        ids = set(it["ids"])
-        reappeared = ids & new_ids
-        missing = ids - new_ids
-        still = missing & open_ids
-        if not still:
-            if reappeared:
-                report["reconfirmed"].append(it)
-            else:
-                reason = "ticket done" if missing & done_ids else "ticket no longer open"
-                report["retired"].append(dict(it, reason=reason, retired_cycle=cyc))
-            continue
-        it["ids"] = sorted(still)
-        if cyc - it["first_cycle"] >= expiry:
+        tid = it["ids"][0]
+        if tid in new_ids:
+            report["reconfirmed"].append(it)
+        elif tid in done_ids:
+            report["retired"].append(dict(it, reason="ticket done", retired_cycle=cyc))
+        elif cyc - it["first_cycle"] >= expiry:
             rec = dict(it, expired_cycle=cyc, expired_at=_now(), carried_cycles=cyc - it["first_cycle"])
             report["expired"].append(rec)
             st["pending_surface"].append(rec)
-            continue
-        kept.append(it)
-        report["kept"].append(it)
+        else:
+            kept.append(it)
+            report["kept"].append(it)
 
     blocked = {it["key"] for it in kept} | set(st["surfaced"]) | {r["key"] for r in st["pending_surface"]}
-    if prev_text:
-        for it in ac.parse(prev_text)["items"]:
-            if it["kind"] == "heading" or it["text"] in new_text:
-                continue
-            missing_open = (set(it["tickets"]) & open_ids) - new_ids
-            k = _key(it["text"])
-            if not missing_open or k in blocked:
-                continue
-            row = {"key": k, "ids": sorted(missing_open), "text": it["text"], "first_cycle": cyc,
-                   "first_carried_at": _now()}
-            kept.append(row)
-            blocked.add(k)
-            report["carried_new"].append(row)
+    prev_ids: set[str] = set()
+    for t in prevs:
+        prev_ids |= ids_in(t)
+    cand = [t for t in sorted((prev_ids - done_ids) - new_ids) if _id_key(t) not in blocked]
+    blocks = _block_map(prevs, set(cand))
+    for tid in cand:
+        k = _id_key(tid)
+        row = {"key": k, "ids": [tid], "first_cycle": cyc, "first_carried_at": _now(),
+               "from": _short_from(blocks.get(tid, ""))}
+        kept.append(row)
+        blocked.add(k)
+        report["carried_new"].append(row)
     st["items"] = kept
-    st["last_input"] = sig
+    st["baseline"] = new_text
     st["updated"] = _now()
     st["expiry"] = expiry
     return st, report
@@ -404,12 +508,13 @@ def plan_surface(state: dict, closed: list | None = None) -> tuple[str | None, l
 
 
 def _mail_text(state: dict, agent: str, rows: list[dict]) -> str:
-    lines = [f"[ace-carry] {agent}: {len(rows)} carried HANDOFF item(s) expired after "
+    lines = [f"[ace-carry] {agent}: {len(rows)} carried HANDOFF ticket(s) expired after "
              f"{state.get('expiry', EXPIRY_CYCLES)} cycles without being re-confirmed or retired "
              "(T-2819 C3; advisory pilot T-5349). Each is dropped from the carry and surfaced once. "
              "Please re-home or close them:"]
     for r in rows[:MAIL_ITEM_CAP]:
-        lines.append(f"- {', '.join(r['ids'])}: {_short(r['text'])} (carried since cycle {r['first_cycle']})")
+        title = f": {r['title']}" if r.get("title") else ""
+        lines.append(f"- {', '.join(r['ids'])}{title} (carried since cycle {r['first_cycle']})")
     if len(rows) > MAIL_ITEM_CAP:
         lines.append(f"- ... and {len(rows) - MAIL_ITEM_CAP} more, see expired-carry.md")
     return "\n".join(lines)
@@ -494,37 +599,108 @@ def _bullet(text: str, prefix: str) -> str:
     return "\n".join([f"- {prefix} {first}"] + rest)
 
 
-def render_carry_forward(state: dict) -> str:
+_TID_ANY_RE = re.compile(r"\bT-\d+\b")
+_EDGE_PUNCT = " \t:;,.-\u2013\u2014/(["
+
+
+def clean_title(raw: str, done_ids: set[str]) -> str:
+    """A ticket H1 for the carry: every terminal id removed, whitespace collapsed, dangling edge
+    punctuation trimmed, truncated to TITLE_MAX characters."""
+    t = _TID_ANY_RE.sub(lambda m: "" if m.group(0) in done_ids else m.group(0), raw or "")
+    t = re.sub(r"\(\s*\)|\[\s*\]", "", t)
+    t = " ".join(t.split()).strip(_EDGE_PUNCT)
+    return t if len(t) <= TITLE_MAX else t[: TITLE_MAX - 1].rstrip(_EDGE_PUNCT + ")]") + "\u2026"
+
+
+def ticket_title(tickets_root: str | Path, tid: str, done_ids: set[str]) -> str:
+    """The cleaned H1 of tickets/{inbox,active}/<tid>.md; "" when there is no such file or no H1."""
+    for sub in ("active", "inbox"):
+        p = Path(tickets_root) / sub / f"{tid}.md"
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        body = lines
+        if lines and lines[0].strip() == "---":  # skip the frontmatter block
+            end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), 0)
+            body = lines[end + 1:]
+        for ln in body:
+            if ln.startswith("# "):
+                return clean_title(ln[2:], done_ids)
+    return ""
+
+
+def stamp_titles(state: dict, tickets_root: str | Path, done_ids: set[str]) -> None:
+    """Set ``title`` on every carried and pending row (read at render and mail time). Mutates."""
+    cache: dict[str, str] = {}
+    for name in ("items", "pending_surface"):
+        for r in state[name]:
+            tid = r["ids"][0] if r.get("ids") else ""
+            if tid and tid not in cache:
+                cache[tid] = ticket_title(tickets_root, tid, done_ids)
+            r["title"] = cache.get(tid, "")
+
+
+def _row(state: dict, it: dict, n: int) -> str:
+    title = it.get("title") or ""
+    return f"- {it['ids'][0]} [{age(state, it)}/{n}]" + (f" {title}" if title else "")
+
+
+def _compact(state: dict, items: list[dict], n: int) -> str:
+    return "- also carried: " + ", ".join(f"{it['ids'][0]} [{age(state, it)}/{n}]" for it in items)
+
+
+def render_carry_forward(state: dict, budget: int = CARRY_BYTE_BUDGET) -> str:
+    """One row per carried id, ``- T-NNNN [age/N] <title>``. If the whole file would exceed
+    ``budget`` bytes, the OLDEST rows lose their titles and collapse into one trailing
+    ``- also carried:`` line. No id is ever omitted, even if that line passes the budget."""
     n = state.get("expiry", EXPIRY_CYCLES)
-    out = [SECTION_HEADING, "",
-           f"_Advisory (ace_carry, T-5349): open-ticket items a HANDOFF rewrite dropped. Mention the "
-           f"ticket again to re-confirm; an item not re-confirmed or retired within {n} cycles is "
-           f"surfaced once to the HO and dropped. Cycle {state['cycle']}._", ""]
-    if not state["items"]:
-        out.append("_Nothing carried this cycle._")
-    for it in state["items"]:
-        out.append(_bullet(it["text"], f"[carried {age(state, it)}/{n} · {', '.join(it['ids'])}]"))
-    return "\n".join(out) + "\n"
+    head = [SECTION_HEADING, "",
+            f"_Advisory (ace_carry): open tickets a HANDOFF rewrite dropped from the text. Name a ticket "
+            f"again to re-confirm it; one not re-confirmed or finished within {n} cycles is surfaced "
+            f"once to the HO and dropped. Cycle {state['cycle']}._", ""]
+    items = sorted(state["items"], key=lambda it: (-age(state, it), it["ids"][0]))
+    if not items:
+        return "\n".join(head + ["_Nothing carried this cycle._"]) + "\n"
+
+    def build(k: int) -> str:  # the k oldest rows collapse
+        out = head + [_row(state, it, n) for it in items[k:]]
+        if k:
+            out.append(_compact(state, items[:k], n))
+        return "\n".join(out) + "\n"
+
+    lo, hi = 0, len(items)  # smallest k that fits; size only falls as k grows, so bisect
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(build(mid).encode("utf-8")) <= budget:
+            hi = mid
+        else:
+            lo = mid + 1
+    return build(lo)
+
+
+def _expired_line(r: dict, tag: str) -> str:
+    return f"- [{tag}]" + (f" {r['title']}" if r.get("title") else "")
 
 
 def render_expired(state: dict, expired_now: list[dict], closed_now: list[dict] = ()) -> str:
     out = ["## Expired carry (surfaced to the HO)", ""]
     for r in expired_now:
         status = "surfaced" if r["key"] in state["surfaced"] else "pending surface"
-        out.append(_bullet(r["text"], f"[cycle {r['expired_cycle']}, carried {r['carried_cycles']} cycles · "
-                                      f"{', '.join(r['ids'])} · {status}]"))
+        out.append(_expired_line(r, f"cycle {r['expired_cycle']}, carried {r['carried_cycles']} cycles · "
+                                    f"{', '.join(r['ids'])} · {status}"))
     for r in state["pending_surface"]:
         if r not in expired_now:
-            out.append(_bullet(r["text"], f"[expired cycle {r.get('expired_cycle')} · {', '.join(r['ids'])} · "
-                                          "pending surface]"))
+            out.append(_expired_line(r, f"expired cycle {r.get('expired_cycle')} · {', '.join(r['ids'])} · "
+                                        "pending surface"))
     if closed_now:
         out += ["", "## Closed without a confirmed send", "",
                 f"_These items reached {MAX_SEND_ATTEMPTS} send attempts whose delivery was never confirmed "
                 "(the mail may or may not have reached orchestrator). They are not sent again; check the HO "
                 "mailbox by batch id._", ""]
         for r in closed_now:
-            out.append(_bullet(r["text"], f"[batch {r.get('batch')} · {r.get('attempts')} attempts · "
-                                          f"{', '.join(r['ids'])} · surfaced-unconfirmed]"))
+            out.append(_expired_line(r, f"batch {r.get('batch')} · {r.get('attempts')} attempts · "
+                                        f"{', '.join(r['ids'])} · surfaced-unconfirmed"))
     return "\n".join(out) + "\n"
 
 
@@ -825,13 +1001,87 @@ def _write_plain(dest: Path, text: str) -> None:
     os.replace(tmp, dest)
 
 
+# -------------------------------------------------------------------- sweep
+def _read_snapshot(agent_dir: str, entry: dict, root: Path, gaps: list[dict]) -> "str | None":
+    """The snapshot's text, or None. A stub is skipped silently; a missing, undecodable or
+    unreadable file is recorded in ``gaps`` (never raised)."""
+    p = chronicle.snapshot_path(agent_dir, entry, root)
+    name = p.name if p is not None else f"{entry.get('ts')}-{entry.get('uuid')}"
+    gap = {"ts": entry.get("ts", ""), "name": name}
+    if p is None:
+        gaps.append(dict(gap, reason="no path"))
+        return None
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        gaps.append(dict(gap, reason="missing"))
+        return None
+    except UnicodeDecodeError:
+        gaps.append(dict(gap, reason="undecodable"))
+        return None
+    except OSError as exc:
+        gaps.append(dict(gap, reason=f"unreadable: {type(exc).__name__}"))
+        return None
+    return None if text == BACKFILL_STUB_TEXT else text
+
+
+def _parse_ts(ts: object) -> "datetime | None":
+    """A UTC datetime from an ISO-8601 ts with or without fractional seconds; None if unparseable."""
+    try:
+        d = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def previous_texts(agent_dir: str, baseline: "str | None", baseline_ts: "str | None", upto: str,
+                   root: Path) -> tuple[list[str], list[dict]]:
+    """(texts, gaps): the HANDOFF texts the new one is compared with. With a baseline: the baseline
+    plus every snapshot archived strictly after ``baseline_ts`` and up to ``upto``. Without one: the
+    newest non-stub snapshot (walking back past stubs and unreadable files). Stubs are skipped."""
+    gaps: list[dict] = []
+    entries = chronicle.entries(agent_dir, root)
+    if baseline is not None:
+        texts = [baseline]
+        lo, hi = _parse_ts(baseline_ts), _parse_ts(upto)
+        if baseline_ts and (lo is None or hi is None):
+            gaps.append({"ts": str(baseline_ts), "name": "(baseline_ts)", "reason": "bad timestamp"})
+        elif baseline_ts:
+            for e in sorted(entries, key=lambda r: _parse_ts(r["ts"]) or datetime.min.replace(tzinfo=timezone.utc)):
+                d = _parse_ts(e["ts"])
+                if d is None:
+                    gaps.append({"ts": str(e["ts"]), "name": f"{e.get('ts')}-{e.get('uuid')}", "reason": "bad timestamp"})
+                elif lo < d <= hi:  # strictly after baseline_ts, microseconds honoured
+                    t = _read_snapshot(agent_dir, e, root, gaps)
+                    if t is not None:
+                        texts.append(t)
+        return texts, gaps
+    rows = sorted(entries, key=lambda r: _parse_ts(r["ts"]) or datetime.min.replace(tzinfo=timezone.utc))
+    for e in reversed(rows[-SWEEP_SCAN_KEEP:]):
+        t = _read_snapshot(agent_dir, e, root, gaps)
+        if t is not None:
+            return [t], gaps
+    return [], gaps
+
+
+def record_gaps(state: dict, gaps: list[dict], cycle: int) -> None:
+    """Append ``gaps`` to the bounded sweep_gaps history (a gap already listed is not repeated)."""
+    hist = state.setdefault("sweep_gaps", [])
+    seen = {(g.get("ts"), g.get("name"), g.get("reason")) for g in hist}
+    for g in gaps:
+        if (g["ts"], g["name"], g["reason"]) not in seen:
+            hist.append(dict(g, cycle=cycle))
+            seen.add((g["ts"], g["name"], g["reason"]))
+    del hist[:-SWEEP_GAP_KEEP]
+
+
 # ---------------------------------------------------------------------- CLI
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="advance the carry by one HANDOFF cycle (non-fatal, always exit 0)")
     r.add_argument("--handoff-file", required=True, help="the NEW HANDOFF (read only)")
-    r.add_argument("--prev-file", help="the previous HANDOFF (default: the latest Chronicle snapshot)")
+    r.add_argument("--prev-file", help="the previous HANDOFF (overrides the stored baseline + Chronicle sweep)")
     r.add_argument("--agent", help="persona (default: PANTHEON_ACE_CARRY_AGENT, else from the handoff path)")
     r.add_argument("--tickets-root", default=str(DEFAULT_TICKETS_ROOT))
     r.add_argument("--out-dir", help="write outputs here instead of as Chronicle companions")
@@ -869,14 +1119,6 @@ def _run(args: argparse.Namespace, sender) -> int:
         open_ids, done_ids = open_ticket_set(args.tickets_root), done_ticket_set(args.tickets_root)
     except OSError as exc:
         return _fail(str(exc))
-    if args.prev_file:
-        try:
-            prev_text = Path(args.prev_file).read_text(encoding="utf-8")
-        except OSError as exc:
-            return _fail(f"cannot read previous handoff {args.prev_file}: {exc}")
-    else:
-        prev_text = chronicle.latest_handoff_text(chronicle.agent_dir_name(agent), root=chronicle.chronicle_root())
-
     ts = args.ts or _now()
     if args.out_dir:
         out = Path(args.out_dir)
@@ -897,17 +1139,41 @@ def _run(args: argparse.Namespace, sender) -> int:
     state, note = load_state(state_paths)
     if note:
         print(f"ace_carry: {note}", file=sys.stderr)
-    state, rep = step(state, prev_text, new_text, open_ids, done_ids)
-    if rep["noop"]:
-        print(f"ace_carry: {agent}: same HANDOFF pair as the last processed cycle; nothing to do")
+    if state.get("baseline") == new_text:  # before any sweep: an unchanged HANDOFF is a pure no-op
+        print(f"ace_carry: {agent}: same HANDOFF as the last processed cycle; nothing to do")
         return 0
+    gaps: list[dict] = []
+    if args.prev_file:  # an explicit previous text overrides the baseline and the sweep, as before
+        try:
+            prev_texts = [Path(args.prev_file).read_text(encoding="utf-8")]
+        except OSError as exc:
+            return _fail(f"cannot read previous handoff {args.prev_file}: {exc}")
+        retire_prev = prev_texts[0]
+    else:
+        prev_texts, gaps = previous_texts(chronicle.agent_dir_name(agent), state.get("baseline"),
+                                          state.get("baseline_ts"), ts, chronicle.chronicle_root())
+        retire_prev = (state.get("baseline") if state.get("baseline") is not None
+                       else (prev_texts[0] if prev_texts else None))
+    for g in gaps:
+        print(f"ace_carry: sweep gap: {g['name']}: {g['reason']} (skipped; the rest still carried)", file=sys.stderr)
+    state, rep = step(state, prev_texts, new_text, open_ids, done_ids)
+    if rep["noop"]:
+        print(f"ace_carry: {agent}: same HANDOFF as the last processed cycle; nothing to do")
+        return 0
+    state["baseline_ts"] = ts
+    record_gaps(state, gaps, state["cycle"])
     retire_rep, retire_md = None, None
     try:  # T-5357: advisory retire list; step AND render here, so a failure never reaches persist()
-        r_state, r_rep = retire_step(state, prev_text, new_text, done_ids)
+        r_state, r_rep = retire_step(state, retire_prev, new_text, done_ids)
         r_md = render_retire_list(r_state, r_rep)
         state, retire_rep, retire_md = r_state, r_rep, r_md
     except Exception as exc:  # noqa: BLE001 - this cycle has no retire companion; carry and its state intact
         print(f"ace_carry: retire list skipped (non-fatal): {type(exc).__name__}: {exc}"[:400].replace("\n", " "),
+              file=sys.stderr)
+    try:
+        stamp_titles(state, args.tickets_root, done_ids)
+    except Exception as exc:  # noqa: BLE001 - titles are cosmetic; the carry runs without them
+        print(f"ace_carry: titles skipped (non-fatal): {type(exc).__name__}: {exc}"[:400].replace("\n", " "),
               file=sys.stderr)
     bid, rows, closed = None, [], []
     if state["pending_surface"]:

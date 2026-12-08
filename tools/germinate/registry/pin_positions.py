@@ -234,6 +234,12 @@ def _node_spans(masked_text: str, where: str, allowed: set[tuple], nodes: list[t
         if path not in allowed or not ok or node.value.count(PG.SENTINEL) != 1:
             raise Refusal(f"{where}: pin-like value at disallowed position {render_key(path)}")
         lo, hi = node.start_mark.index, node.end_mark.index
+        # `node.style is not None` is redundant with the span test (T-6921: mutant "style check forced False" is
+        # EQUIVALENT, so no test can kill it; kept as a cheap explicit guard and for the clearer reason text). A styled
+        # scalar's span always holds its indicator characters (quote pair, or `|`/`>` header plus indentation) on top
+        # of the body, and the decoded value is never longer than the body (an escape or `''` only shortens it, line
+        # folding never lengthens it), so len(span) > len(value) and the second disjunct is already true. Checked by
+        # brute force over ~139k quoted/block/folded scalars carrying the sentinel: none had span == value.
         if node.style is not None or masked_text[lo:hi] != node.value:
             raise Refusal(f"{where}: pin position {render_key(path)} is not a plain single-line scalar (quoted, block or folded)")
         seen.add(path)

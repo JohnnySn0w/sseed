@@ -668,7 +668,7 @@ class TestCommitAndPushScopeFilter(unittest.TestCase):
         # T-3600: push_with_retry runs a read-only symbolic-ref/log probe before
         # pushing (branch-safety warn); exclude it from the lifecycle sequence.
         kinds = [a[1] for a in argvs
-                 if a[0] == "git" and a[1] not in ("symbolic-ref", "log")]
+                 if a[0] == "git" and a[1] not in ("symbolic-ref", "log", "rev-parse")]  # T-7936 pin probe
         self.assertEqual(kinds, ["add", "diff", "commit", "push"])
 
     def test_pull_non_ff_refuses(self) -> None:
@@ -5083,6 +5083,83 @@ class TestSpotCheckTally(unittest.TestCase):
             t = watch_runner.spot_check_tally(Path(td), date(2026, 11, 3))
         for k in ("samples", "supported", "refinement", "over_broad", "unsupported", "weeks"):
             self.assertIn(k, t)
+
+
+class TestInvokeTicketFileLockContentionT7188(unittest.TestCase):
+    """T-7188: opt-in soft handling of a held git mutation lock. Default
+    behaviour (no flag) is unchanged for soak_filer / s3star / watch callers."""
+
+    LOCK_ERR = ("Traceback (most recent call last):\n  ...\n"
+                "tools._git_utils.GitMutationLockTimeout: git_mutation_lock: could not acquire\n")
+
+    def _run(self, results, **kw):
+        with patch("tools.watch_runner.subprocess.run", side_effect=results) as run, \
+             patch("tools.watch_runner.time.sleep") as sleep, \
+             patch("tools.watch_runner._append_runner_log"):
+            out = watch_runner._invoke_ticket_file(["ticket.py", "file"], "t", {}, **kw)
+        return out, run, sleep
+
+    @staticmethod
+    def _r(rc, err="", out=""):
+        return MagicMock(returncode=rc, stdout=out, stderr=err)
+
+    def test_flag_on_persistent_lock_returns_lock_held_after_bounded_retries(self):
+        (outcome, tid, detail), run, sleep = self._run(
+            [self._r(1, self.LOCK_ERR)] * 3, soft_on_lock_contention=True)
+        self.assertEqual(outcome, "lock_held")
+        self.assertIsNone(tid)
+        self.assertEqual(run.call_count, 3)  # initial + 2 retries
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 15])
+
+    def test_flag_on_lock_then_success_is_filed(self):
+        (outcome, tid, _), run, _ = self._run(
+            [self._r(1, self.LOCK_ERR), self._r(0, out="filed T-9100\n")],
+            soft_on_lock_contention=True)
+        self.assertEqual((outcome, tid), ("filed", "T-9100"))
+        self.assertEqual(run.call_count, 2)
+
+    def test_flag_on_marker_is_exact_contention_text(self):
+        (outcome, _, _), _, _ = self._run(
+            [self._r(1, "tools._git_utils.GitMutationLockTimeout: "
+                        "git_mutation_lock: could not acquire /x within 30s")] * 3,
+            soft_on_lock_contention=True)
+        self.assertEqual(outcome, "lock_held")
+
+    def test_control_replaced_lockfile_warning_plus_failure_is_errored(self):
+        """T-2140 REPLACED/DELETED warning lines mention git_mutation_lock but are
+        integrity alarms: with a non-lock failure the outcome stays errored."""
+        err = ("WARNING: git_mutation_lock: the lockfile /x was REPLACED during 'file' "
+               "— mutual exclusion was NOT in force.\nerror: something else failed\n")
+        (outcome, _, _), run, sleep = self._run(
+            [self._r(1, err)], soft_on_lock_contention=True)
+        self.assertEqual(outcome, "errored")
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(sleep.called)
+
+    def test_control_flag_on_non_lock_failure_stays_errored(self):
+        (outcome, _, _), run, _ = self._run(
+            [self._r(3, "HERMES guard refused")], soft_on_lock_contention=True)
+        self.assertEqual(outcome, "errored")
+        self.assertEqual(run.call_count, 1)
+
+    def test_control_default_flag_off_lock_failure_stays_errored(self):
+        """soak_filer / s3star / watch callers pass no flag: behaviour unchanged
+        (single attempt, errored, no extra sleeps)."""
+        (outcome, _, _), run, sleep = self._run([self._r(1, self.LOCK_ERR)])
+        self.assertEqual(outcome, "errored")
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(sleep.called)
+
+    def test_control_other_callers_do_not_opt_in(self):
+        """soak_filer, s3star_audit_runner and the in-module watch callers must
+        not pass the flag: only knowledge_sweep opts in (T-7188)."""
+        root = pathlib.Path(watch_runner.__file__).resolve().parent
+        users = sorted(
+            f.name for f in root.glob("*.py")
+            if not f.name.startswith("test_")
+            and "soft_on_lock_contention=" in f.read_text(encoding="utf-8")
+        )
+        self.assertEqual(users, ["knowledge_sweep.py"])
 
 
 if __name__ == "__main__":

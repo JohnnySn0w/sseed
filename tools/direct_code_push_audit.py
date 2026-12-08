@@ -55,10 +55,11 @@ from typing import Callable
 
 # One definition of "code path" shared with the client-side hook: tools/test_direct_code_push_audit.py
 # asserts these two strings appear verbatim in .githooks/pre-push, so they cannot drift apart.
-CODE_RE = r"^(tools/|\.github/|\.githooks/|harness/)"
-# The ONE exemption: the tools spine README, whose generated sentinel region Recovery's
-# spine-index-groom timer pushes to main. Exact path; see the hook for WHY and what retires it.
-EXEMPT_RE = r"^tools/README\.md$"
+CODE_RE = r"^(tools/|\.github/|\.githooks/|harness/|sop/)"
+# The exemptions: the three spine READMEs whose generated sentinel regions the
+# spine-index-groom timer pushes to main (T-6771 added the two sop/ ones). Exact paths;
+# see the hook for WHY and what retires each.
+EXEMPT_RE = r"^(tools/README\.md|sop/standard/README\.md|sop/remediation/README\.md)$"
 
 EXIT_CLEAN = 0
 EXIT_UNREVIEWED = 1

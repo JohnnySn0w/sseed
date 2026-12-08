@@ -70,8 +70,9 @@ except ImportError:  # pragma: no cover - bare run with cwd=tools/
 
 # Seats whose panes could carry the modal. Recovery is EXCLUDED as a reap target (self-inject
 # is forbidden, T-0559; and a modal-wedged Recovery can't run this loop anyway) but is still
-# read in the dry-run for visibility.
-FLEET_PERSONAS: tuple[str, ...] = ("orchestrator", "specialist", "recovery", "archivist", "mason", "artisan")
+# read in the dry-run for visibility. T-7635: herald (Claude seat, account agent_herald) added; the
+# codex-harness seats (codex, watchman) stay out, since the modal classifier reads Claude chrome.
+FLEET_PERSONAS: tuple[str, ...] = ("orchestrator", "specialist", "recovery", "archivist", "mason", "artisan", "herald")
 SELF_EXCLUDED: frozenset[str] = frozenset({"recovery"})
 
 # Per-seat persona state root (uniform across the fleet). mid-session-cap.json is a sibling

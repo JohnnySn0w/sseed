@@ -221,8 +221,9 @@ def _author_of(clone: str, commit: str) -> tuple[bytes, bytes] | None:
 
 def _check_commit_bytes(run: Inputs) -> list[str]:
     """M's own object: headers exactly tree, parent A, parent B, author, committer (no encoding / mergetag /
-    gpgsig / unknown header, no continuation line) and the canonical message byte-for-byte. Author and committer
-    identity and timestamps are the author seat's own and time-varying: only their well-formedness is required."""
+    gpgsig / unknown header, no continuation line) and the canonical message byte-for-byte. The author's name and
+    email must equal the approved head A's (A2; the author date is free). The committer line's identity and both
+    timestamps are the author seat's own and time-varying: only the committer's well-formedness is required."""
 
     raw = G.commit_object(run.clone, run.commits["M"])
     head, sep, msg = raw.partition(b"\n\n")
@@ -337,6 +338,27 @@ def canonical_message(run: Inputs) -> str:
     return f"T-6837: merge main into the branch (pin-only)\n\napproved: {a}\nmain: {b}\nmasked pins:\n" + "\n".join(masked) + "\n"
 
 
+def _stored_ident(name: bytes, email: bytes) -> tuple[bytes, bytes] | None:
+    """What ``git commit-tree`` would store as the author for these bytes, or None when git refuses them.
+
+    git strips leading/trailing "crud" from the name and email (ident.c ``strip_crud``: space and control
+    characters, quotes, and some of ``,:;<>\\`` that vary by git version) and refuses an empty name. The set
+    varies by version, so ask the installed git itself in a scratch repo (no ref, nothing written in the clone)."""
+
+    drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_AUTHOR_DATE")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.update(GIT_AUTHOR_NAME=os.fsdecode(name), GIT_AUTHOR_EMAIL=os.fsdecode(email), GIT_COMMITTER_NAME="probe",
+               GIT_COMMITTER_EMAIL="probe@probe", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    with G.scratch() as tmp:
+        G.run(tmp, "init", "-q", env=env)
+        tree = G.run(tmp, "hash-object", "-t", "tree", "-w", "--stdin", env=env, input=b"").stdout.decode().strip()
+        try:
+            commit = G.run(tmp, "-c", "commit.gpgSign=false", "commit-tree", "--no-gpg-sign", tree, "-m", "probe", env=env).stdout.decode().strip()
+        except G.GitError:
+            return None
+        return _author_of(tmp, commit)
+
+
 def create_merge_commit(clone: str | Path, a: str, b: str) -> str:
     """The merge child M of (A, B): a commit object only; no ref moves. Raises ``Refusal`` when not pin-only."""
 
@@ -349,6 +371,11 @@ def create_merge_commit(clone: str | Path, a: str, b: str) -> str:
     ident = _author_of(clone, a)
     if ident is None:
         raise Refusal("the approved head's author line is malformed; no merge child can carry it")
+    stored = _stored_ident(*ident)  # early refusal: git must store A's exact name and email, or V refuses the child
+    if stored != ident:
+        field = "name" if stored is None or stored[0] != ident[0] else "email"
+        raise Refusal(f"the approved head's author {field} is not one git can store unchanged (it strips leading/trailing "
+                      "space, quotes and ,:;<> and refuses an empty name); no merge child can carry it")
     env = {k: v for k, v in os.environ.items() if k != "GIT_AUTHOR_DATE"}
     env.update(GIT_AUTHOR_NAME=os.fsdecode(ident[0]), GIT_AUTHOR_EMAIL=os.fsdecode(ident[1]))
     out = G.run(clone, "-c", "commit.gpgSign=false", "-c", "i18n.commitEncoding=UTF-8", "commit-tree", "--no-gpg-sign",

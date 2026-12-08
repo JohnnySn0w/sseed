@@ -36,6 +36,7 @@ from typing import Any
 
 import yaml
 
+from tools.deepseek_runtime_contract import RUNTIME_PROVENANCE
 from tools.harness_adapter.render_target import ArtifactKind, SkillEntry
 from tools.harness_adapter.types import HarnessLaunchConfig
 
@@ -375,14 +376,16 @@ def check_env_file_controls(path: Path) -> list[str]:
 
 
 def hermes_install_root(executable: Path) -> Path:
-    """Resolve the pinned editable install's source root from its venv metadata.
+    """Resolve the pinned editable install's source root from bound metadata.
 
     v0.22.2's ``hermes`` console script imports ``hermes_cli.main``. That module
     defines its project root as the parent of the installed ``hermes_cli``
     package and loads ``PROJECT_ROOT/.env``. The H0 install used ``uv sync
     --frozen``, which records that editable source root in
-    ``hermes_agent-*.dist-info/direct_url.json``. Follow that recorded package
-    placement instead of guessing an executable parent.
+    ``hermes_agent-*.dist-info/direct_url.json``. T-7313's standalone runtime
+    binds its Python minor through the exact ``PROVENANCE.json`` instead of a
+    non-relocatable ``pyvenv.cfg``. Follow either bound package placement
+    instead of guessing an executable parent.
     """
     try:
         exe = executable.resolve(strict=True)
@@ -392,15 +395,36 @@ def hermes_install_root(executable: Path) -> Path:
         raise HermesRenderError("install-root-unresolved", "executable-layout")
     venv = exe.parent.parent
     cfg_raw, cfg_status = _read_bounded_regular(venv / "pyvenv.cfg", 16 * 1024)
-    if cfg_status != "ok" or cfg_raw is None:
-        raise HermesRenderError("install-root-unresolved", f"pyvenv-{cfg_status}")
-    try:
-        cfg = cfg_raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HermesRenderError("install-root-unresolved", "pyvenv-undecodable") from None
-    version = re.search(r"^version_info\s*=\s*(\d+)\.(\d+)(?:\.\d+)?\s*$", cfg, re.MULTILINE)
-    if version is None:
-        raise HermesRenderError("install-root-unresolved", "pyvenv-version")
+    provenance_raw, provenance_status = _read_bounded_regular(
+        venv / "PROVENANCE.json", 32 * 1024,
+    )
+    if provenance_status == "ok" and provenance_raw is not None:
+        if cfg_status != "absent":
+            raise HermesRenderError("install-root-unresolved", "runtime-layout-ambiguous")
+        try:
+            provenance = json.loads(provenance_raw.decode("ascii"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HermesRenderError("install-root-unresolved", "runtime-provenance-invalid") from None
+        if provenance != RUNTIME_PROVENANCE:
+            raise HermesRenderError("install-root-unresolved", "runtime-provenance-drift")
+        version_text = provenance["python_runtime"]["version"]
+        version = re.fullmatch(r"(\d+)\.(\d+)\.\d+", version_text)
+        if version is None:
+            raise HermesRenderError("install-root-unresolved", "runtime-python-version")
+    elif provenance_status != "absent":
+        raise HermesRenderError(
+            "install-root-unresolved", f"runtime-provenance-{provenance_status}",
+        )
+    else:
+        if cfg_status != "ok" or cfg_raw is None:
+            raise HermesRenderError("install-root-unresolved", f"pyvenv-{cfg_status}")
+        try:
+            cfg = cfg_raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HermesRenderError("install-root-unresolved", "pyvenv-undecodable") from None
+        version = re.search(r"^version_info\s*=\s*(\d+)\.(\d+)(?:\.\d+)?\s*$", cfg, re.MULTILINE)
+        if version is None:
+            raise HermesRenderError("install-root-unresolved", "pyvenv-version")
     site = venv / "lib" / f"python{version.group(1)}.{version.group(2)}" / "site-packages"
     metadata: list[Path] = []
     try:

@@ -115,13 +115,13 @@ class RenderAndMain(unittest.TestCase):
     def test_registry_covers_all_current_seats(self):
         self.assertEqual({agent for agent, _user, _path in rs.REPOS}, {
             "recovery", "orchestrator", "specialist", "codex",
-            "archivist", "mason", "artisan", "watchman",
+            "archivist", "mason", "artisan", "watchman", "herald",
         })
 
-    def test_continuity_registry_has_exact_all_eight_parity(self):
+    def test_continuity_registry_has_exact_all_nine_parity(self):
         expected = {
             "recovery", "orchestrator", "specialist", "codex",
-            "archivist", "mason", "artisan", "watchman",
+            "archivist", "mason", "artisan", "watchman", "herald",
         }
         agents = [agent for agent, _user, _pane in rs.CONTINUITY]
         self.assertEqual(set(agents), expected)

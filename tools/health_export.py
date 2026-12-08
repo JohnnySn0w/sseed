@@ -560,9 +560,36 @@ def classify_pane(text: str | None) -> str:
 # is judged, so quoted/old scrollback cannot fake a state.
 _CODEX_BOTTOM_LINES = 6
 _CODEX_BUSY_RE = re.compile(r"\bWorking\b.*esc to interrupt|esc to interrupt", re.IGNORECASE)
-# Model footer: "<model>[ <effort|default>] \u00b7 <cwd>" (effort suffix optional).
-_CODEX_FOOTER_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+\S")
+# Model footer: "<model>[ <effort|default>] \u00b7 <cwd>" (effort suffix optional). T-7467: the cwd must be
+# path-shaped (~ or /), so a dialog key row ("enter continue \u00b7 esc skip") is never taken for it.
+_CODEX_FOOTER_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+[~/]")
+# T-7460: codex 0.172 draws one key-hint row BELOW the status footer (optionally with a warnings badge);
+# same text as submit_verify._CODEX_HINT_ROW_RE (a test pins the copies equal).
+_CODEX_HINT_ROW_RE = re.compile(r"^\s*(?:(?:\u2190 for agents \u00b7 )?\? for shortcuts(?:\s+\u26a0 \d+ warnings? \u00b7 f2 to view)?|\u26a0 \d+ warnings? \u00b7 f2 to view)\s*$")
 _CODEX_COMPOSER_RE = re.compile(r"^\s*\u203a(?:\s|$)")
+# T-7467: a codex 0.172 status footer may carry a thread title that wraps onto up to _FOOTER_MAX_CONT
+# indented continuation rows. Structural anchor: path-shaped first row, indented continuation rows,
+# and the mode tag (searched on the space-joined block rows, so it may itself wrap) ends the LAST row "\u00b7 Main [default]". The pattern text is identical in
+# health_export, submit_verify, codex_composer and appserver_supervise (test_codex172_dialogs pins the regex + constant; it pins the helper body only across the three tools/ copies).
+_FOOTER_MODE_TAG_RE = re.compile(r"(?:^|\s)(?:\u00b7\s+)?[\w.\-]+\s+\[[^\]\s]+\]\s*$")
+_FOOTER_MAX_CONT = 3
+
+
+def _codex_footer_start(rows: list[str]) -> int | None:
+    """Index of the first row of the codex status footer that ENDS the plain rows, else None.
+
+    One row: _CODEX_FOOTER_RE. Wrapped title: a path-shaped first row plus 1..3 indented continuation
+    rows (never composer- or footer-shaped) whose last row ends in the mode tag. The longest
+    block wins, so the composer must sit above its first row."""
+    n = len(rows)
+    for k in range(min(_FOOTER_MAX_CONT, n - 1), 0, -1):
+        first, cont = rows[n - 1 - k], rows[n - k:]
+        if (_CODEX_FOOTER_RE.match(first)
+                and all(c[:1].isspace() and not c.lstrip().startswith("\u203a")
+                        and not _CODEX_FOOTER_RE.match(c) for c in cont)
+                and _FOOTER_MODE_TAG_RE.search(" ".join(r.strip() for r in rows[n - 1 - k:]))):
+            return n - 1 - k
+    return n - 1 if n and _CODEX_FOOTER_RE.match(rows[-1]) else None
 
 
 def _classify_codex_pane(text: str) -> str:
@@ -586,11 +613,14 @@ def _classify_codex_pane(text: str) -> str:
     except Exception:  # noqa: BLE001
         return "unknown"
     lines = [ln for ln in plain.splitlines() if ln.strip()]
-    bottom = lines[-_CODEX_BOTTOM_LINES:]
+    if len(lines) >= 2 and _CODEX_HINT_ROW_RE.match(lines[-1]) and _codex_footer_start(lines[:-1]) is not None:
+        lines = lines[:-1]  # T-7460: the 0.172 hint row under the footer
+    footer = _codex_footer_start(lines)
+    # T-7467: the footer is 1..4 rows; the judged region keeps the old six-row reach above it.
+    bottom = lines[-_CODEX_BOTTOM_LINES:] if footer is None else lines[max(0, footer - (_CODEX_BOTTOM_LINES - 1)):]
     if any(_CODEX_BUSY_RE.search(ln) for ln in bottom):
         return "busy"
-    if (bottom and _CODEX_FOOTER_RE.match(bottom[-1])
-            and any(_CODEX_COMPOSER_RE.match(ln) for ln in bottom[:-1])):
+    if footer is not None and any(_CODEX_COMPOSER_RE.match(ln) for ln in lines[max(0, footer - (_CODEX_BOTTOM_LINES - 1)):footer]):
         return "idle"
     return "unknown"
 

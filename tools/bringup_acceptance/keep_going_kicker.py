@@ -261,6 +261,11 @@ FLEET_FIRING_RAW: tuple[RawFiringObservation, ...] = (
         agent="watchman", timer_active_state="inactive", timer_unit_file_state="disabled",
         timer_last_trigger=None, state_file_present=False, state_file=None,
     ),
+    # T-7517: herald (the Bridge seat) joined AGENT_PANE before its control-plane units exist.
+    RawFiringObservation(
+        agent="herald", timer_active_state="inactive", timer_unit_file_state="disabled",
+        timer_last_trigger=None, state_file_present=False, state_file=None,
+    ),
 )
 
 FLEET_FIRING_FRAMING: Mapping[str, str] = {
@@ -293,6 +298,10 @@ FLEET_FIRING_FRAMING: Mapping[str, str] = {
     "watchman": (
         "not-firing-observed -- T-5748 adds this Codex-primary seat to the "
         "installer-owned continuation cadence."
+    ),
+    "herald": (
+        "not-firing-observed, EXPECTED -- T-7517 brings up the Bridge seat (persona herald); "
+        "its control-plane units are installed after the manifest merge. Not asserted broken."
     ),
 }
 

@@ -1,0 +1,26 @@
+[Unit]
+Description=Pantheon standalone-clone self-sweeper — per-seat removal of this account's own merged /tmp clones (T-6798; report-only until --clean is flipped)
+Documentation=file:///home/%u/pantheon-config/tools/systemd/README.md
+
+# Silent-failure guard (T-1868): on failure, wake Recovery via the ORG-026 mailbox.
+OnFailure=pantheon-unit-failure-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pantheon-config
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Per-seat USER unit (T-6798, D15 option c): scans /tmp for standalone git clones
+# owned by THIS account only. No sudo, no root. Removal needs every guard: clean tree,
+# every local head and the stash preserved on the LIVE remote (ls-remote, not cached
+# refs), agent/T-N branches only when the ticket is done and the content is in live
+# main, no same-uid process referencing it, only regenerable caches ignored. Removal
+# is rename-into-trash then rm. Owner mismatch is report-only.
+# ACCEPTED LOSSES: custom hooks + local .git/config, reflog-only commits, ignored content
+# inside the cache allowlist (other than .git/.env*), `git clone --shared` borrowers of a
+# removed clone, and foreign-uid / non-dumpable processes (invisible; worst case ENOENT).
+# ROLLOUT: ships WITHOUT --clean. Recovery flips it (append --clean to ExecStart) after
+# one report-only cycle per seat, once the keep/remove lists have been compared.
+ExecStart=/usr/bin/python3 %h/pantheon-config/tools/stale_worktree_sweeper.py --standalone-self
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=10min

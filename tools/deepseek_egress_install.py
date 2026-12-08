@@ -25,8 +25,19 @@ from typing import Callable, Mapping
 
 from tools.deepseek_egress_firewall import BEGIN, END, render_firewall
 from tools.deepseek_egress_proxy import ProxyPolicy, load_policy
-RECEIPT_SCHEMA = "pantheon-deepseek-egress-install/v1"
+from tools.deepseek_runtime_contract import PYTHON_RUNTIME
+RECEIPT_SCHEMA = "pantheon-deepseek-egress-install/v2"
+RUNTIME_RECEIPT_SCHEMA = "pantheon-deepseek-runtime-install/v2"
 _CAP = 8 * 1024 * 1024
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_SOURCE_UNIT_FILES = (
+    "tools/deepseek_egress_proxy.py",
+    "tools/deepseek_egress_firewall_verify.py",
+    "tools/deepseek_seat_watcher.py",
+    "instance.yaml",
+    "harness/hermes/config.defaults.yaml",
+)
 
 
 class InstallError(RuntimeError):
@@ -41,10 +52,12 @@ class InstallReceipt:
 
 @dataclasses.dataclass(frozen=True)
 class _Snapshot:
-    data: bytes
+    kind: str
     mode: int
     uid: int
     gid: int
+    data: bytes = b""
+    target: str = ""
 
 
 def _canonical_json(value: object) -> bytes:
@@ -147,7 +160,7 @@ def _service_unit() -> bytes:
         "LoadCredential=provider-key:/etc/pantheon/deepseek-egress/provider-key\n"
         "LoadCredential=proxy-cert:/etc/pantheon/deepseek-egress/proxy-cert.pem\n"
         "LoadCredential=proxy-key:/etc/pantheon/deepseek-egress/proxy-key.pem\n"
-        "ExecStart=/usr/bin/python3 /opt/pantheon/tools/deepseek_egress_proxy.py serve "
+        "ExecStart=/usr/bin/python3 /opt/pantheon/deepseek-seat/source/current/tools/deepseek_egress_proxy.py serve "
         "--policy /etc/pantheon/deepseek-egress/policy.json "
         "--credential ${CREDENTIALS_DIRECTORY}/provider-key "
         "--cert ${CREDENTIALS_DIRECTORY}/proxy-cert "
@@ -163,7 +176,7 @@ def _service_unit() -> bytes:
 def _runtime_dropin(policy: ProxyPolicy) -> bytes:
     return (
         "[Service]\n"
-        "ExecStartPre=/usr/bin/python3 /opt/pantheon/tools/deepseek_egress_proxy.py gate "
+        "ExecStartPre=/usr/bin/python3 /opt/pantheon/deepseek-seat/source/current/tools/deepseek_egress_proxy.py gate "
         "--policy /etc/pantheon/deepseek-egress/policy.json "
         "--ca /etc/pantheon/deepseek-egress/ca.pem "
         "--manifest /etc/pantheon/deepseek-egress/launch-gate.json\n"
@@ -178,7 +191,7 @@ def _verify_unit() -> bytes:
     return (
         "[Unit]\nDescription=Verify active DeepSeek egress firewall boundary\nAfter=ufw.service\n"
         "[Service]\nType=oneshot\nUser=root\nGroup=root\nUMask=0027\n"
-        "ExecStart=/usr/bin/python3 /opt/pantheon/tools/deepseek_egress_firewall_verify.py --verify "
+        "ExecStart=/usr/bin/python3 /opt/pantheon/deepseek-seat/source/current/tools/deepseek_egress_firewall_verify.py --verify "
         "--manifest /etc/pantheon/deepseek-egress/launch-gate.json "
         "--source-v4 /etc/ufw/before.rules --source-v6 /etc/ufw/before6.rules "
         "--output /run/pantheon-deepseek-egress/firewall.json\n"
@@ -193,6 +206,40 @@ def _verify_timer() -> bytes:
         "[Timer]\nOnBootSec=15s\nOnUnitActiveSec=5s\nAccuracySec=1s\nUnit=pantheon-deepseek-egress-firewall-verify.service\n"
         "[Install]\nWantedBy=timers.target\n"
     ).encode()
+
+
+def _watcher_service_unit() -> bytes:
+    return (
+        "[Unit]\nDescription=Pantheon DeepSeek seat watcher for account %i\n"
+        "After=network-online.target pantheon-deepseek-egress-proxy.service pantheon-deepseek-egress-firewall-verify.service\n"
+        "Requires=pantheon-deepseek-egress-proxy.service pantheon-deepseek-egress-firewall-verify.service\n\n"
+        "[Service]\nType=oneshot\nUser=%i\nGroup=%i\nUMask=0027\n"
+        "ExecStart=/usr/bin/python3 /opt/pantheon/deepseek-seat/source/current/tools/deepseek_seat_watcher.py "
+        "--dry-run --account %i --manifest /opt/pantheon/deepseek-seat/source/current/instance.yaml "
+        "--repo-root /opt/pantheon/deepseek-seat/source/current "
+        "--defaults /opt/pantheon/deepseek-seat/source/current/harness/hermes/config.defaults.yaml "
+        "--seat-home /home/%i --out-dir /run/deepseek-fallback-health "
+        "--state-file /home/%i/.local/state/pantheon/deepseek_seat_watcher.json "
+        "--egress-policy /etc/pantheon/deepseek-egress/policy.json "
+        "--egress-ca /etc/pantheon/deepseek-egress/ca.pem "
+        "--egress-manifest /etc/pantheon/deepseek-egress/watcher-gate.json\n"
+        "NoNewPrivileges=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectSystem=strict\n"
+        "ProtectHome=read-only\nReadWritePaths=/run/deepseek-fallback-health /home/%i/.local/state/pantheon\n"
+        "ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\n"
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\n"
+    ).encode()
+
+
+def _watcher_timer_unit() -> bytes:
+    return (
+        "[Unit]\nDescription=Run the Pantheon DeepSeek seat watcher for account %i\n\n"
+        "[Timer]\nOnBootSec=2min\nOnUnitInactiveSec=5min\nRandomizedDelaySec=30s\n"
+        "AccuracySec=30s\nPersistent=true\nUnit=pantheon-deepseek-seat-watcher@%i.service\n\n"
+        "[Install]\nWantedBy=timers.target\n"
+    ).encode()
+
+
+_TMPFILES = b"d /run/deepseek-fallback-health 2750 deepseek-fallback pantheon-health -\n"
 
 
 def _strip_owned_block(raw: bytes, label: str) -> bytes:
@@ -236,6 +283,8 @@ def _insert_ufw(raw: bytes, fragment: bytes, *, family: str, receipted: bool) ->
 
 class Installer:
     _RECEIPT = "var/lib/pantheon-deepseek-egress/install-receipt.json"
+    _RUNTIME_RECEIPT = "var/lib/pantheon-deepseek-runtime/install-receipt.json"
+    _CURRENT = "opt/pantheon/deepseek-seat/source/current"
     _BLOCK_TARGETS = {"etc/hosts", "etc/ufw/before.rules", "etc/ufw/before6.rules"}
     _MODES = {
         "etc/pantheon/deepseek-egress/policy.json": 0o444,
@@ -245,6 +294,9 @@ class Installer:
         "etc/systemd/system/pantheon-deepseek-egress-proxy.service": 0o444,
         "etc/systemd/system/pantheon-deepseek-egress-firewall-verify.service": 0o444,
         "etc/systemd/system/pantheon-deepseek-egress-firewall-verify.timer": 0o444,
+        "etc/systemd/system/pantheon-deepseek-seat-watcher@.service": 0o444,
+        "etc/systemd/system/pantheon-deepseek-seat-watcher@.timer": 0o444,
+        "etc/tmpfiles.d/pantheon-deepseek-seat.conf": 0o444,
         "home/deepseek-fallback/.config/systemd/user/pantheon-runtime-controller@.service.d/egress.conf": 0o444,
         "etc/pantheon/deepseek-egress/launch-gate.json": 0o444,
         "etc/pantheon/deepseek-egress/watcher-gate.json": 0o444,
@@ -259,6 +311,7 @@ class Installer:
         root: Path,
         policy: ProxyPolicy,
         *,
+        source_commit: str,
         uid_lookup: Callable[[str], int],
         certificate_factory: Callable[[], Mapping[str, bytes]],
         allow_live_root: bool = False,
@@ -268,6 +321,9 @@ class Installer:
             raise InstallError("live root requires the separate explicit flag")
         if self.root == Path("/") and allow_live_root and os.geteuid() != 0:
             raise InstallError("live root mode requires euid 0")
+        if not isinstance(source_commit, str) or not _HEX40.fullmatch(source_commit):
+            raise InstallError("source commit must be exact lowercase 40-hex")
+        self.source_commit = source_commit
         self.policy = policy
         self.uid_lookup = uid_lookup
         self.certificate_factory = certificate_factory
@@ -366,14 +422,31 @@ class Installer:
             return None
         try:
             try:
-                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=parent)
+                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 return None
             except OSError as exc:
                 raise InstallError(f"owned target unavailable: /{relative}:{type(exc).__name__}") from None
+            if info.st_uid != self.owner_uid:
+                raise InstallError(f"owned target owner/type mismatch: /{relative}")
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    target = os.readlink(leaf, dir_fd=parent)
+                except OSError as exc:
+                    raise InstallError(f"owned link unavailable: /{relative}:{type(exc).__name__}") from None
+                return _Snapshot("symlink", mode, info.st_uid, info.st_gid, target=target)
+            if stat.S_ISDIR(info.st_mode):
+                return _Snapshot("directory", mode, info.st_uid, info.st_gid)
+            if not stat.S_ISREG(info.st_mode):
+                raise InstallError(f"owned target owner/type mismatch: /{relative}")
+            try:
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=parent)
+            except OSError as exc:
+                raise InstallError(f"owned target unavailable: /{relative}:{type(exc).__name__}") from None
             try:
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != self.owner_uid:
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != self.owner_uid or (st.st_dev, st.st_ino) != (info.st_dev, info.st_ino):
                     raise InstallError(f"owned target owner/type mismatch: /{relative}")
                 chunks: list[bytes] = []
                 total = 0
@@ -385,11 +458,17 @@ class Installer:
                     total += len(chunk)
                 if total > _CAP:
                     raise InstallError(f"owned target oversize: /{relative}")
-                return _Snapshot(b"".join(chunks), stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid)
+                return _Snapshot("regular", stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, data=b"".join(chunks))
             finally:
                 os.close(fd)
         finally:
             os.close(parent)
+
+    def _regular_or_none(self, relative: str) -> _Snapshot | None:
+        value = self._snapshot(relative)
+        if value is not None and value.kind != "regular":
+            raise InstallError(f"managed target type mismatch: /{relative}")
+        return value
 
     def _atomic_write(self, relative: str, data: bytes, mode: int, *, uid: int | None = None, gid: int | None = None, created: list[str] | None = None) -> None:
         parent, leaf = self._parent_fd(relative, create=True, created=created)
@@ -419,6 +498,28 @@ class Installer:
                 pass
             os.close(parent)
 
+    def _atomic_symlink(self, relative: str, target: str, *, uid: int | None = None,
+                        gid: int | None = None, created: list[str] | None = None) -> None:
+        parent, leaf = self._parent_fd(relative, create=True, created=created)
+        tmp = f".{leaf}.{secrets.token_hex(8)}.tmp"
+        try:
+            os.symlink(target, tmp, dir_fd=parent)
+            os.chown(
+                tmp,
+                self.owner_uid if uid is None else uid,
+                self.owner_gid if gid is None else gid,
+                dir_fd=parent,
+                follow_symlinks=False,
+            )
+            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            os.close(parent)
+
     def _unlink(self, relative: str) -> None:
         parent, leaf = self._parent_fd(relative, create=False)
         try:
@@ -427,8 +528,195 @@ class Installer:
         finally:
             os.close(parent)
 
-    def _parse_receipt(self, *, expected_policy: bool) -> dict[str, object] | None:
-        snap = self._snapshot(self._RECEIPT)
+    def _restore(self, relative: str, prior: _Snapshot | None, *, created: list[str] | None = None) -> None:
+        current = self._snapshot(relative)
+        if prior is None:
+            if current is not None:
+                self._unlink(relative)
+            return
+        if prior.kind == "regular":
+            self._atomic_write(relative, prior.data, prior.mode, uid=prior.uid, gid=prior.gid, created=created)
+            return
+        if prior.kind == "symlink":
+            self._atomic_symlink(relative, prior.target, uid=prior.uid, gid=prior.gid, created=created)
+            return
+        raise InstallError(f"cannot restore managed directory: /{relative}")
+
+    @property
+    def _owner_label(self) -> str:
+        return "root" if self.root == Path("/") else "target-root-owner"
+
+    @staticmethod
+    def _read_open_file(fd: int, label: str) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _CAP:
+            chunk = os.read(fd, min(65536, _CAP + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _CAP:
+            raise InstallError(f"source file oversize: {label}")
+        return b"".join(chunks)
+
+    def _source_references(self) -> tuple[dict[str, dict[str, object]], str]:
+        receipt = self._regular_or_none(self._RUNTIME_RECEIPT)
+        if receipt is None or receipt.mode != 0o400:
+            raise InstallError("G1 runtime receipt missing or drifted")
+        try:
+            document = json.loads(receipt.data.decode("ascii"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise InstallError("G1 runtime receipt malformed") from None
+        keys = {"schema", "manifest_sha256", "source_commit", "skills_digest",
+                "python_runtime", "files", "directories"}
+        if (
+            not isinstance(document, dict)
+            or set(document) != keys
+            or document.get("schema") != RUNTIME_RECEIPT_SCHEMA
+            or document.get("source_commit") != self.source_commit
+            or not isinstance(document.get("manifest_sha256"), str)
+            or not _HEX64.fullmatch(document["manifest_sha256"])
+            or not isinstance(document.get("skills_digest"), str)
+            or not _HEX64.fullmatch(document["skills_digest"])
+            or document.get("python_runtime") != PYTHON_RUNTIME
+            or not isinstance(document.get("files"), list)
+            or not isinstance(document.get("directories"), list)
+        ):
+            raise InstallError("G1 runtime receipt shape mismatch")
+        entries: dict[str, dict[str, str]] = {}
+        for value in document["files"]:
+            if not isinstance(value, dict) or set(value) != {"target", "sha256", "mode"}:
+                raise InstallError("G1 runtime receipt file malformed")
+            target, digest, mode = value["target"], value["sha256"], value["mode"]
+            if (
+                not isinstance(target, str)
+                or not isinstance(digest, str)
+                or not isinstance(mode, str)
+                or not _HEX64.fullmatch(digest)
+                or mode not in {"0444", "0555"}
+                or target in entries
+            ):
+                raise InstallError("G1 runtime receipt file malformed")
+            entries[target] = value
+
+        source_relative = f"opt/pantheon/deepseek-seat/source/{self.source_commit}"
+        prefix = "/" + source_relative + "/"
+        receipted_source = {target: value for target, value in entries.items() if target.startswith(prefix)}
+        if not receipted_source:
+            raise InstallError("G1 source inventory missing")
+        source_fd = os.dup(self._root_fd)
+        try:
+            for part in self._parts(source_relative):
+                info = os.fstat(source_fd)
+                if info.st_uid != self.owner_uid or stat.S_IMODE(info.st_mode) & 0o022:
+                    raise InstallError("G1 source ancestor owner/mode mismatch")
+                child = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=source_fd,
+                )
+                os.close(source_fd)
+                source_fd = child
+                info = os.fstat(source_fd)
+                if info.st_uid != self.owner_uid or stat.S_IMODE(info.st_mode) & 0o022:
+                    raise InstallError("G1 source ancestor owner/mode mismatch")
+        except InstallError:
+            os.close(source_fd)
+            raise
+        except (FileNotFoundError, OSError):
+            os.close(source_fd)
+            raise InstallError("G1 source directory unavailable") from None
+
+        discovered: dict[str, tuple[str, int]] = {}
+
+        def walk(directory_fd: int, suffix: str) -> None:
+            info = os.fstat(directory_fd)
+            if info.st_uid != self.owner_uid or stat.S_IMODE(info.st_mode) & 0o022:
+                raise InstallError("G1 source directory owner/mode mismatch")
+            try:
+                names = sorted(os.listdir(directory_fd))
+            except OSError:
+                raise InstallError("G1 source directory unreadable") from None
+            for name in names:
+                if name in {"", ".", ".."} or "/" in name:
+                    raise InstallError("G1 source inventory name invalid")
+                relative = f"{suffix}/{name}" if suffix else name
+                try:
+                    item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError:
+                    raise InstallError("G1 source inventory unreadable") from None
+                if item.st_uid != self.owner_uid:
+                    raise InstallError("G1 source inventory owner mismatch")
+                if stat.S_ISDIR(item.st_mode):
+                    if stat.S_IMODE(item.st_mode) & 0o022:
+                        raise InstallError("G1 source directory owner/mode mismatch")
+                    child = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        walk(child, relative)
+                    finally:
+                        os.close(child)
+                    continue
+                if not stat.S_ISREG(item.st_mode):
+                    raise InstallError("G1 source inventory type mismatch")
+                mode = stat.S_IMODE(item.st_mode)
+                if mode not in {0o444, 0o555}:
+                    raise InstallError("G1 source file mode mismatch")
+                fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=directory_fd,
+                )
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != (item.st_dev, item.st_ino):
+                        raise InstallError("G1 source inventory changed")
+                    data = self._read_open_file(fd, relative)
+                finally:
+                    os.close(fd)
+                discovered[prefix + relative] = (hashlib.sha256(data).hexdigest(), mode)
+
+        try:
+            source_info = os.fstat(source_fd)
+            walk(source_fd, "")
+        finally:
+            os.close(source_fd)
+        if set(discovered) != set(receipted_source):
+            raise InstallError("G1 source inventory is not closed")
+        for target, (digest, mode) in discovered.items():
+            entry = receipted_source[target]
+            if entry["sha256"] != digest or entry["mode"] != format(mode, "04o"):
+                raise InstallError(f"G1 source file drift: {target}")
+        for relative in _SOURCE_UNIT_FILES:
+            if prefix + relative not in receipted_source:
+                raise InstallError(f"unit source is not G1-receipted: {relative}")
+
+        runtime_digest = hashlib.sha256(receipt.data).hexdigest()
+        references: dict[str, dict[str, object]] = {
+            "/" + self._RUNTIME_RECEIPT: {
+                "action": "reference", "type": "regular", "sha256": runtime_digest,
+                "mode": format(receipt.mode, "04o"), "owner": self._owner_label,
+            },
+            "/" + source_relative: {
+                "action": "reference", "type": "directory", "mode": format(stat.S_IMODE(source_info.st_mode), "04o"),
+                "owner": self._owner_label,
+            },
+        }
+        for relative in _SOURCE_UNIT_FILES:
+            entry = receipted_source[prefix + relative]
+            references[prefix + relative] = {
+                "action": "reference", "type": "regular", "sha256": entry["sha256"],
+                "mode": entry["mode"], "owner": self._owner_label,
+            }
+        return references, runtime_digest
+
+    def _parse_receipt(self, *, expected_policy: bool,
+                       references: dict[str, dict[str, object]], runtime_digest: str) -> dict[str, object] | None:
+        snap = self._regular_or_none(self._RECEIPT)
         if snap is None:
             return None
         if snap.mode != self._MODES[self._RECEIPT]:
@@ -437,29 +725,44 @@ class Installer:
             value = json.loads(snap.data.decode("ascii"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise InstallError("install receipt malformed") from None
-        if not isinstance(value, dict) or set(value) != {"schema", "policy_digest", "files"} or value.get("schema") != RECEIPT_SCHEMA or not isinstance(value.get("files"), dict):
+        keys = {"schema", "policy_digest", "source_commit", "runtime_receipt_sha256", "objects"}
+        if not isinstance(value, dict) or set(value) != keys or value.get("schema") != RECEIPT_SCHEMA or not isinstance(value.get("objects"), dict):
             raise InstallError("install receipt shape mismatch")
         if expected_policy and value["policy_digest"] != self.policy.digest:
             raise InstallError("install receipt policy mismatch")
-        for absolute, metadata in value["files"].items():
+        if value["source_commit"] != self.source_commit or value["runtime_receipt_sha256"] != runtime_digest:
+            raise InstallError("install receipt source mismatch")
+        objects = value["objects"]
+        managed = set(self._MODES) - {self._RECEIPT}
+        expected_paths = {f"/{relative}" for relative in managed} | {"/" + self._CURRENT} | set(references)
+        if set(objects) != expected_paths:
+            raise InstallError("install receipt inventory mismatch")
+        for absolute, metadata in objects.items():
             if not isinstance(absolute, str) or not absolute.startswith("/") or not isinstance(metadata, dict):
                 raise InstallError("install receipt entry malformed")
-            snap_file = self._snapshot(absolute[1:])
-            if snap_file is None:
-                raise InstallError(f"managed file drift: {absolute}")
+            if absolute in references:
+                if metadata != references[absolute]:
+                    raise InstallError(f"source reference drift: {absolute}")
+                continue
             relative = absolute[1:]
-            material = _owned_block(snap_file.data, relative) if metadata.get("action") == "block" else snap_file.data
-            expected_owner = "root" if self.root == Path("/") else "target-root-owner"
-            if (
-                metadata.get("sha256") != hashlib.sha256(material).hexdigest()
-                or metadata.get("mode") != format(snap_file.mode, "04o")
-                or metadata.get("owner") != expected_owner
-            ):
+            current = self._snapshot(relative)
+            if current is None:
+                raise InstallError(f"managed object drift: {absolute}")
+            action = metadata.get("action")
+            if action == "symlink":
+                if set(metadata) != {"action", "type", "target", "owner"} or metadata.get("type") != "symlink" or current.kind != "symlink" or metadata.get("target") != current.target or metadata.get("owner") != self._owner_label:
+                    raise InstallError(f"managed link drift: {absolute}")
+                continue
+            expected_action = "block" if relative in self._BLOCK_TARGETS else "file"
+            if current.kind != "regular" or action != expected_action or set(metadata) != {"action", "type", "sha256", "mode", "owner"} or metadata.get("type") != "regular":
+                raise InstallError(f"managed file drift: {absolute}")
+            material = _owned_block(current.data, relative) if action == "block" else current.data
+            if metadata.get("sha256") != hashlib.sha256(material).hexdigest() or metadata.get("mode") != format(current.mode, "04o") or metadata.get("owner") != self._owner_label:
                 raise InstallError(f"managed file drift: {absolute}")
         return value
 
     def _host_bytes(self, *, receipted: bool) -> bytes:
-        snap = self._snapshot("etc/hosts")
+        snap = self._regular_or_none("etc/hosts")
         raw = b"" if snap is None else snap.data
         if BEGIN.encode() in raw or END.encode() in raw:
             if not receipted:
@@ -469,16 +772,17 @@ class Installer:
             raw += b"\n"
         return raw + f"{BEGIN}\n127.0.0.1 {self.policy.local_hostname}\n{END}\n".encode()
 
-    def _desired(self) -> tuple[dict[str, bytes], bool]:
+    def _desired(self) -> tuple[dict[str, bytes], bool, dict[str, dict[str, object]], str]:
         seat_uid, proxy_uid = self._uids()
-        receipt = self._parse_receipt(expected_policy=False)
+        references, runtime_digest = self._source_references()
+        receipt = self._parse_receipt(expected_policy=False, references=references, runtime_digest=runtime_digest)
         receipted = receipt is not None
         cert_paths = {
             "ca.pem": "etc/pantheon/deepseek-egress/ca.pem",
             "proxy-cert.pem": "etc/pantheon/deepseek-egress/proxy-cert.pem",
             "proxy-key.pem": "etc/pantheon/deepseek-egress/proxy-key.pem",
         }
-        existing = {name: self._snapshot(rel) for name, rel in cert_paths.items()}
+        existing = {name: self._regular_or_none(rel) for name, rel in cert_paths.items()}
         if all(value is None for value in existing.values()):
             certs = dict(self.certificate_factory())
             if set(certs) != set(cert_paths) or any(not isinstance(v, bytes) or not v for v in certs.values()):
@@ -489,8 +793,8 @@ class Installer:
             certs = {name: value.data for name, value in existing.items() if value is not None}
         _validate_certificate_bundle(certs, self.policy.local_hostname)
         firewall = render_firewall(self.policy, seat_uid=seat_uid, proxy_uid=proxy_uid)
-        ufw4 = self._snapshot("etc/ufw/before.rules")
-        ufw6 = self._snapshot("etc/ufw/before6.rules")
+        ufw4 = self._regular_or_none("etc/ufw/before.rules")
+        ufw6 = self._regular_or_none("etc/ufw/before6.rules")
         if ufw4 is None or ufw6 is None:
             raise InstallError("target UFW files are required")
         v4_fragment = firewall["v4"].encode()
@@ -510,6 +814,9 @@ class Installer:
             "etc/systemd/system/pantheon-deepseek-egress-proxy.service": _service_unit(),
             "etc/systemd/system/pantheon-deepseek-egress-firewall-verify.service": _verify_unit(),
             "etc/systemd/system/pantheon-deepseek-egress-firewall-verify.timer": _verify_timer(),
+            "etc/systemd/system/pantheon-deepseek-seat-watcher@.service": _watcher_service_unit(),
+            "etc/systemd/system/pantheon-deepseek-seat-watcher@.timer": _watcher_timer_unit(),
+            "etc/tmpfiles.d/pantheon-deepseek-seat.conf": _TMPFILES,
             "home/deepseek-fallback/.config/systemd/user/pantheon-runtime-controller@.service.d/egress.conf": _runtime_dropin(self.policy),
             "etc/pantheon/deepseek-egress/launch-gate.json": gate,
             "etc/pantheon/deepseek-egress/watcher-gate.json": gate,
@@ -521,11 +828,13 @@ class Installer:
             for relative in desired:
                 if relative not in self._BLOCK_TARGETS and self._snapshot(relative) is not None:
                     raise InstallError(f"unreceipted managed target: /{relative}")
-        return desired, receipted
+            if self._snapshot(self._CURRENT) is not None:
+                raise InstallError(f"unreceipted managed target: /{self._CURRENT}")
+        return desired, receipted, references, runtime_digest
 
     def install(self, *, fail_after_write: int | None = None) -> InstallReceipt:
-        desired, _ = self._desired()
-        tracked = [*desired, self._RECEIPT]
+        desired, _, references, runtime_digest = self._desired()
+        tracked = [*desired, self._CURRENT, self._RECEIPT]
         snapshots = {relative: self._snapshot(relative) for relative in tracked}
         created_dirs: list[str] = []
         writes = 0
@@ -533,41 +842,58 @@ class Installer:
             for relative, data in desired.items():
                 prior = snapshots[relative]
                 mode = self._MODES[relative]
-                if prior is not None and prior.data == data and prior.mode == mode:
+                if prior is not None and prior.kind == "regular" and prior.data == data and prior.mode == mode:
                     continue
+                if prior is not None and prior.kind != "regular":
+                    raise InstallError(f"managed target type mismatch: /{relative}")
                 writes += 1
                 if fail_after_write == writes:
                     raise OSError("injected write fault")
                 self._atomic_write(relative, data, mode, created=created_dirs)
-            files: dict[str, dict[str, object]] = {}
+            current_link = snapshots[self._CURRENT]
+            if current_link is None or current_link.kind != "symlink" or current_link.target != self.source_commit:
+                if current_link is not None and current_link.kind != "symlink":
+                    raise InstallError(f"managed target type mismatch: /{self._CURRENT}")
+                writes += 1
+                if fail_after_write == writes:
+                    raise OSError("injected write fault")
+                self._atomic_symlink(self._CURRENT, self.source_commit, created=created_dirs)
+            objects: dict[str, dict[str, object]] = {}
             for relative in desired:
-                current = self._snapshot(relative)
+                current = self._regular_or_none(relative)
                 assert current is not None
                 material = _owned_block(current.data, relative) if relative in self._BLOCK_TARGETS else current.data
-                files[f"/{relative}"] = {
+                objects[f"/{relative}"] = {
+                    "action": "block" if relative in self._BLOCK_TARGETS else "file",
+                    "type": "regular",
                     "sha256": hashlib.sha256(material).hexdigest(),
                     "mode": format(current.mode, "04o"),
-                    "owner": "root" if self.root == Path("/") else "target-root-owner",
-                    "action": "block" if relative in self._BLOCK_TARGETS else "file",
+                    "owner": self._owner_label,
                 }
-            receipt_bytes = _canonical_json({"schema": RECEIPT_SCHEMA, "policy_digest": self.policy.digest, "files": files})
+            objects["/" + self._CURRENT] = {
+                "action": "symlink", "type": "symlink", "target": self.source_commit,
+                "owner": self._owner_label,
+            }
+            objects.update(references)
+            receipt_bytes = _canonical_json({
+                "schema": RECEIPT_SCHEMA,
+                "policy_digest": self.policy.digest,
+                "source_commit": self.source_commit,
+                "runtime_receipt_sha256": runtime_digest,
+                "objects": objects,
+            })
             if snapshots[self._RECEIPT] is None or snapshots[self._RECEIPT].data != receipt_bytes:
                 writes += 1
                 if fail_after_write == writes:
                     raise OSError("injected write fault")
                 self._atomic_write(self._RECEIPT, receipt_bytes, self._MODES[self._RECEIPT], created=created_dirs)
-            return InstallReceipt(self.policy.digest, files)
+            return InstallReceipt(self.policy.digest, objects)
         except Exception as original:
             failures: list[str] = []
             for relative in reversed(tracked):
                 prior = snapshots[relative]
                 try:
-                    current = self._snapshot(relative)
-                    if prior is None:
-                        if current is not None:
-                            self._unlink(relative)
-                    else:
-                        self._atomic_write(relative, prior.data, prior.mode, uid=prior.uid, gid=prior.gid)
+                    self._restore(relative, prior)
                 except Exception as exc:  # rollback failures are surfaced, never swallowed
                     failures.append(f"/{relative}:{type(exc).__name__}")
             for relative in reversed(created_dirs):
@@ -586,16 +912,18 @@ class Installer:
             raise InstallError(f"install transaction rolled back:{type(original).__name__}") from None
 
     def remove(self, *, fail_after_write: int | None = None) -> bool:
-        receipt = self._parse_receipt(expected_policy=True)
+        references, runtime_digest = self._source_references()
+        receipt = self._parse_receipt(expected_policy=True, references=references, runtime_digest=runtime_digest)
         if receipt is None:
             return False
-        files = receipt["files"]
-        assert isinstance(files, dict)
-        tracked = [absolute[1:] for absolute in files] + [self._RECEIPT]
+        objects = receipt["objects"]
+        assert isinstance(objects, dict)
+        managed = {absolute: metadata for absolute, metadata in objects.items() if isinstance(metadata, dict) and metadata.get("action") in {"file", "block", "symlink"}}
+        tracked = [absolute[1:] for absolute in managed] + [self._RECEIPT]
         snapshots = {relative: self._snapshot(relative) for relative in tracked}
         writes = 0
         try:
-            for absolute, metadata in sorted(files.items(), reverse=True):
+            for absolute, metadata in sorted(managed.items(), reverse=True):
                 relative = absolute[1:]
                 snap = snapshots[relative]
                 assert snap is not None
@@ -603,6 +931,7 @@ class Installer:
                 if fail_after_write == writes:
                     raise OSError("injected remove fault")
                 if isinstance(metadata, dict) and metadata.get("action") == "block":
+                    assert snap.kind == "regular"
                     cleaned = _strip_owned_block(snap.data, relative)
                     self._atomic_write(relative, cleaned, snap.mode, uid=snap.uid, gid=snap.gid)
                 else:
@@ -616,10 +945,8 @@ class Installer:
             failures: list[str] = []
             for relative in reversed(tracked):
                 snap = snapshots[relative]
-                if snap is None:
-                    continue
                 try:
-                    self._atomic_write(relative, snap.data, snap.mode, uid=snap.uid, gid=snap.gid)
+                    self._restore(relative, snap)
                 except Exception as exc:
                     failures.append(f"/{relative}:{type(exc).__name__}")
             if failures:
@@ -663,15 +990,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-root", type=Path)
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--cert-source", type=Path)
+    parser.add_argument("--source-commit")
     parser.add_argument("--allow-live-root", action="store_true")
     args = parser.parse_args(argv)
-    if args.mode is None or args.target_root is None or args.policy is None or (args.mode == "install" and args.cert_source is None):
+    if args.mode is None or args.target_root is None or args.policy is None or args.source_commit is None or (args.mode == "install" and args.cert_source is None):
         return 64
     try:
         policy = load_policy(args.policy, expected_owner=os.geteuid())
         installer = Installer(
             args.target_root,
             policy,
+            source_commit=args.source_commit,
             uid_lookup=lambda name: pwd.getpwnam(name).pw_uid,
             certificate_factory=_cert_source(args.cert_source or Path(".")),
             allow_live_root=args.allow_live_root,

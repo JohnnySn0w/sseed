@@ -9,6 +9,12 @@ from typing import Any, Literal, Mapping
 
 
 MAX_ARTIFACT_BYTES = 65536
+#: T-7751: the WAL INTENT artifact's own cap (write and read side); every other artifact keeps
+#: MAX_ARTIFACT_BYTES. A harness.decommission-commit intent carries its desired three times
+#: (preimage, inverse, postcondition_check); the measured worst seat (orchestrator, ~80 KB on T-7696's
+#: branch) was over the 64 KiB generic cap. 256 KiB is 3.2x that headroom, and it is one large
+#: artifact per decommission.
+MAX_INTENT_ARTIFACT_BYTES = 262144
 MANIFEST_SCHEMA = "pantheon-wal-poc/v1"
 INTENT_SCHEMA = "pantheon-wal-intent-poc/v1"
 RECEIPT_SCHEMA = "pantheon-wal-receipt-poc/v1"
@@ -79,12 +85,13 @@ class IntentRecord:
                 "preimage": self.preimage.to_json_obj(),
                 "run_key": self.run_key,
                 "schema": self.schema,
-            }
+            },
+            max_bytes=MAX_INTENT_ARTIFACT_BYTES,
         )
 
     @classmethod
     def from_json_bytes(cls, data: bytes) -> "IntentRecord":
-        obj = load_canonical_json(data)
+        obj = load_canonical_json(data, max_bytes=MAX_INTENT_ARTIFACT_BYTES)
         _require_keys(
             obj,
             {

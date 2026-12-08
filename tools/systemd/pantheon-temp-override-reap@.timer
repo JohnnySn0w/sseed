@@ -1,0 +1,11 @@
+[Unit]
+Description=Pantheon temporary-override reaper, hourly, for seat %i
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=120
+Unit=pantheon-temp-override-reap@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -10,6 +10,8 @@ Run: python3 -m unittest tools.test_ticket_registry_gate -v
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -214,6 +216,148 @@ class TestRegistryCloseGate(unittest.TestCase):
         with patch.object(gate.render, "render_matrix", side_effect=RuntimeError("boom")):
             with self.assertRaises(ticket.TicketRefusal):
                 self._resolve("T-9001", successor="T-9004")
+
+    # --- T-6804: guard against literal pins + flag prose naming the old id ------------------
+
+    def _put_test(self, rel: str, src: str) -> None:
+        f = self.root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(src, encoding="utf-8")
+
+    def test_successor_refused_when_a_test_pins_the_old_id(self) -> None:
+        self._put_test("tools/test_pin.py", 'x = 1\nassert cell["ticket"] == "T-9001"\n')
+        self._put_test("tools/pkg/tests/check.py",
+                       'assert (r["status"], r["ticket"]) == ("partial", "T-9001")\n')
+        with self.assertRaises(ticket.TicketRefusal) as ctx:
+            self._resolve("T-9001", successor="T-9004")
+        msg = str(ctx.exception)
+        self.assertIn("tools/test_pin.py:2", msg)
+        self.assertIn("tools/pkg/tests/check.py:1", msg)
+        self.assertIn("convert them to the open-ticket property (T-6804)", msg)
+        self.assertIn('--allow-pinned-tests "<reason>"', msg)
+        self.assertEqual(self.reg.read_text(encoding="utf-8"), REGISTRY)
+        self.assertTrue((self.root / "tickets/active/T-9001.md").exists())
+        self.assertEqual(self.committed, [])
+
+    def test_comment_docstring_and_longer_id_do_not_trip_the_scan(self) -> None:
+        self._put_test("tools/test_ok.py",
+                       '"""Mentions T-9001."""\n# T-9001 in a comment\nx = "T-90011"\ny = "see T-9001"\n')
+        self._put_test("tools/helper.py", 'PIN = "T-9001"\n')  # not a test source
+        self.assertEqual(self._resolve("T-9001", successor="T-9004"), 0)
+
+    def test_unparseable_test_file_is_a_warning_not_a_crash(self) -> None:
+        self._put_test("tools/test_broken.py", 'def (:  # T-9001\n')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self._resolve("T-9001", successor="T-9004"), 0)
+        self.assertIn("tools/test_broken.py", err.getvalue())
+
+    def test_plain_resolve_never_scans_tests(self) -> None:
+        self._put_test("tools/test_pin.py", 'assert x == "T-9002"\n')
+        self.assertEqual(self._resolve("T-9006"), 0)  # uncited ticket, plain resolve
+
+    def test_prose_naming_old_id_is_flagged_not_rewritten(self) -> None:
+        reg = REGISTRY.replace("gap: half here", "gap: the residual T-9001 and T-90011 stay")
+        self.reg.write_text(reg, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self._resolve("T-9001", successor="T-9004"), 0)
+        text = self.reg.read_text(encoding="utf-8")
+        self.assertIn("the residual T-9001 and T-90011 stay", text)  # untouched
+        self.assertIn("FLAG", out.getvalue())
+        self.assertIn("comp-a.legacy_coverage.remove.gap", out.getvalue())
+        log = (self.root / "tickets/done/T-9001.md").read_text(encoding="utf-8")
+        self.assertIn("FLAG registry prose still names T-9001: comp-a.legacy_coverage.remove.gap", log)
+
+    def test_prose_mentions_ignores_longer_ids(self) -> None:
+        from tools import ticket_registry_gate as g
+        text = REGISTRY.replace("gap: nothing here", "gap: only T-90011 here")
+        self.assertEqual(g.prose_mentions(text, "T-9001"), [])
+        flagged = g.prose_mentions(text.replace("T-90011", "T-9001"), "T-9001")
+        self.assertEqual(len(flagged), 1)
+        self.assertTrue(flagged[0].startswith("comp-a.legacy_coverage.install.gap: "))
+
+    def test_non_cell_literals_only_warn(self) -> None:
+        self._put_test("tools/test_runbook.py",
+                       'assert "| T-9001 | enable |" in text\n'
+                       'row = ("a", "T-9001")\nassert "T-9001" in gap\n'
+                       'raise ValueError("T-9001")\n'
+                       'assert "T-9001" in row["legs"]["x"]["gap"]\n'
+                       'assert ("partial", "T-9001") == (st, other["status"])\n')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self._resolve("T-9001", successor="T-9004"), 0)
+        for line in (2, 3, 4, 5, 6):
+            self.assertIn(f"tools/test_runbook.py:{line}", err.getvalue())
+
+    def test_blocking_shapes(self) -> None:
+        from tools import ticket_registry_gate as g
+        self._put_test("tools/test_shapes.py",
+                       'assert row["legs"]["install"]["ticket"] == "T-9001"\n'          # 1 subscript
+                       'assert (a["status"], a["ticket"]) == ("partial", "T-9001")\n'   # 2 positional
+                       'assert {c["ticket"] for c in cs} == {"T-9001"}\n'              # 3 set containment
+                       'assert obj.ticket == "T-9001"\n'                               # 4 attribute
+                       'assert cell == {"status": "x", "ticket": "T-9001"}\n'          # 5 dict pair
+                       'assert (a["ticket"], b["status"]) == ("T-9002", "T-9001")\n'   # 6 positional miss
+                       'assert cell.get("ticket") == "T-9001"\n')                      # 7 .get
+        blocking, other, _ = g.scan_pinned_tests(self.root, "T-9001")
+        self.assertEqual(blocking, [f"tools/test_shapes.py:{i}" for i in (1, 2, 3, 4, 5, 7)])
+        self.assertEqual(other, ["tools/test_shapes.py:6"])
+
+    def test_assert_call_and_named_constant_shapes(self) -> None:
+        from tools import ticket_registry_gate as g
+        self._put_test("tools/test_calls.py", "\n".join([
+            'self.assertEqual(cell["ticket"], "T-9001")',                       # 1 block
+            'self.assertIn("T-9001", [c["ticket"] for c in cells])',            # 2 block
+            'self.assertEqual((a["status"], a["ticket"]), ("partial", "T-9001"))',  # 3 positional block
+            'self.assertEqual((a["ticket"], a["status"]), ("T-9002", "T-9001"))',   # 4 positional miss
+            'self.assertEqual(msg, "T-9001")',                                  # 5 control: no cell
+            'self.assertIn("T-9001", text)',                                    # 6 control
+            'self.assertTrue(cell["ticket"], "T-9001")',                        # 7 not a compare call
+            "",
+        ]))
+        self._put_test("tools/test_named.py", "\n".join([
+            'OPEN_GAP_OWNER = "T-9001"',                                        # 1 assignment (blocks)
+            'def test_a(row):',                                                 # 2
+            '    assert row["legs"]["health"]["ticket"] == OPEN_GAP_OWNER',     # 3 use (blocks)
+            "",
+        ]))
+        self._put_test("tools/test_named_ctl.py", "\n".join([
+            'OWNER = "T-9001"',                                                 # 1 control: no cell
+            'def test_a(msg):',
+            '    assert msg == OWNER',                                          # 3
+            'LOCAL = "T-9001"',                                                 # 4 reassigned elsewhere
+            'LOCAL = compute()',                                                # 5
+            'def test_b(row):',
+            '    assert row["x"]["ticket"] == LOCAL',                           # 7 warn-only
+            "",
+        ]))
+        blocking, other, _ = g.scan_pinned_tests(self.root, "T-9001")
+        self.assertEqual(blocking, [
+            "tools/test_calls.py:1", "tools/test_calls.py:2", "tools/test_calls.py:3",
+            "tools/test_named.py:1", "tools/test_named.py:3",
+        ])
+        self.assertEqual(other, [
+            "tools/test_calls.py:4", "tools/test_calls.py:5", "tools/test_calls.py:6",
+            "tools/test_calls.py:7", "tools/test_named_ctl.py:1", "tools/test_named_ctl.py:4",
+        ])
+
+    def test_override_passes_and_records_reason_and_hits(self) -> None:
+        self._put_test("tools/test_pin.py", 'assert cell["ticket"] == "T-9001"\n')
+        rc = ticket.cmd_resolve(argparse.Namespace(
+            ticket="T-9001", with_summary=None, no_push=True, receipt=None,
+            successor="T-9004", allow_pinned_tests="not a registry pin"))
+        self.assertEqual(rc, 0)
+        log = (self.root / "tickets/done/T-9001.md").read_text(encoding="utf-8")
+        self.assertIn("--allow-pinned-tests): not a registry pin", log)
+        self.assertIn("tools/test_pin.py:1", log)
+
+    def test_empty_override_reason_refused(self) -> None:
+        with self.assertRaises(ticket.TicketRefusal):
+            ticket.cmd_resolve(argparse.Namespace(
+                ticket="T-9001", with_summary=None, no_push=True, receipt=None,
+                successor="T-9004", allow_pinned_tests="  "))
+
 
     def test_cli_accepts_successor(self) -> None:
         parser = ticket._build_parser()

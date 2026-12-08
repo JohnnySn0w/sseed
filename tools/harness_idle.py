@@ -316,6 +316,14 @@ class LocalReader:
         walk(root, 0)
         return sorted(rows, reverse=True)[:max(0, int(n))]
 
+    def list_dir(self, account: str | None, path: str) -> list[str] | None:
+        """Directory names/entries, or None when the directory cannot be listed."""
+        del account
+        try:
+            return os.listdir(path)
+        except OSError:
+            return None
+
     def read_text_tail(self, account: str | None, path: str, max_bytes: int) -> str | None:
         del account
         try:
@@ -490,13 +498,20 @@ def _classify_codex(records: list[dict], now: float, quiet_s: float) -> IdleRead
             last_start = i
         elif ptype in _CODEX_END:
             last_end, end_kind = i, ptype
-    if last_start < 0 and last_end < 0:
-        return _unknown("no task_started/task_complete/turn_aborted in the log window",
-                        harness=CODEX, last_event_ts=newest)
     if newest is None:
         return _unknown("no timestamped records in the log window", harness=CODEX)
     quiet = max(0.0, now - newest)
     base = dict(harness=CODEX, last_event_ts=newest, quiet_s=quiet)
+    if last_start < 0 and last_end < 0:
+        if quiet < quiet_s:
+            return IdleReading(
+                Verdict.WORKING,
+                reason=("recent activity; task boundary is outside log window "
+                        f"(last activity {_fmt_s(quiet)} ago)"),
+                **base,
+            )
+        return _unknown("no task_started/task_complete/turn_aborted in the log window",
+                        harness=CODEX, last_event_ts=newest)
     if last_start > last_end:
         return IdleReading(Verdict.WORKING, last_boundary="task_started",
                            reason=f"turn in progress (last activity {_fmt_s(quiet)} ago)", **base)
@@ -860,7 +875,7 @@ def _read_idle(agent, account, home, cwd, default_harness, reader, now, quiet_s,
 
 class RuntimeResolution(NamedTuple):
     """One resolution of the live runtime (T-6630). `unreadable` means runtime.json could not be
-    POSITIVELY shown absent (sudo failure, timeout, corrupt file, no persona dir): the harness is
+    POSITIVELY shown absent (sudo failure, timeout, corrupt file): the harness is
     then a guess and a freeze detector must treat the seat as UNKNOWN, not as the claude default."""
     harness: str
     started_at: float | None
@@ -886,6 +901,14 @@ def resolve_runtime(agent: str, *, home: str | Path, default: str, account: str 
         rows = reader.newest_files(account, str(pdir), 1, 2, ".json", 1000) if pdir else None
         absent = rows is not None and not any(
             str(path) == str(pdir / "runtime-controller" / "runtime.json") for _m, path in rows)
+        if rows is None and pdir is not None:
+            # A seat without a persona directory predates runtime-controller and legitimately
+            # follows the configured default. Listing the parent distinguishes that absence from
+            # an existing persona directory that could not be read.
+            siblings = reader.list_dir(account, str(pdir.parent))
+            absent = siblings is not None and pdir.name not in siblings
+        # runtime_controller._clear_stale_runtime_state deliberately writes {} after tearing down
+        # the pane. That existing-but-invalid record remains unreadable/UNKNOWN, as intended.
         return RuntimeResolution(harness, started_at, source, not absent)
     except Exception as exc:  # noqa: BLE001 — never raise
         return RuntimeResolution(default, None, f"resolve_runtime error: {type(exc).__name__}: {exc}", True)
@@ -996,3 +1019,42 @@ def pane_inject_verdict(pane_text: str | None, harness: str | None) -> tuple[boo
     except Exception:  # noqa: BLE001
         return False, "not_injectable"
     return False, "not_injectable"
+
+
+def claude_composer_draft(pane_text: str | None) -> bool:
+    """T-7868: a claude pane that is idle EXCEPT that its composer holds text (a draft,
+    or a nudge whose Enter was swallowed). True iff the composer has non-blank text after
+    the glyph (a collapsed composer counts) AND the same pane with the composer swapped for
+    an EMPTY one reads idle. Deliberately separate from pane_inject_verdict: its reasons
+    stay as they were for every other caller; only keep_going's draft recovery uses this."""
+    if not pane_text or not pane_text.strip():
+        return False
+    try:
+        ic, sv = _sibling("inbox_consumer"), _sibling("submit_verify")
+        lines = ic.strip_ghost_text(pane_text).splitlines()
+        glyph = sv.PROFILES[CLAUDE]["composer_glyph"]
+        span = sv._composer_span(lines, glyph)
+        if span is None:
+            return False
+        region = lines[span[0]:span[1]]
+        if sv._COLLAPSED_TOP.match(region[0]):
+            has_text = bool("".join(region[1:]).strip())
+        else:
+            has_text = bool(region[0].lstrip()[len(glyph):].strip() or "".join(region[1:]).strip())
+        if not has_text:
+            return False
+        blank = lines[:span[0]] + ["─" * 80, glyph + " "] + lines[span[1]:]
+        return ic.pane_idle_state("\n".join(blank), background_agents_busy=True) is True
+    except Exception:  # noqa: BLE001 - unreadable: not a draft (fail closed, no recovery)
+        return False
+
+
+def claude_draft_is_ours(pane_text: str | None, prompt: str) -> bool:
+    """T-7868: the composer holds OUR nudge and nothing else: submit_verify's STRICT
+    composer_ends_with_prompt (our tail needle ends the composer, no paste sentinel, only
+    footer rows below the border). submit_pending is NOT used: it reads any paste sentinel
+    as pending, so a foreign paste would count as ours and get an Enter."""
+    try:
+        return bool(_sibling("submit_verify").composer_ends_with_prompt(pane_text or "", prompt))
+    except Exception:  # noqa: BLE001
+        return False

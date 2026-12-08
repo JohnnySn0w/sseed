@@ -547,7 +547,10 @@ def run_codex_ready_bringup(
     # synthetic account) -- see module docstring: a synthetic CODEX_HOME
     # would hit an auth/login wall and prove nothing about the real
     # daemon's bringup readiness.
-    adapter = persona_bringup.build_adapter(binding, harness_home=binding.account_home)
+    adapter = persona_bringup.build_adapter(
+        binding, harness_home=binding.account_home,
+        disposable_stand_in=codex_executable is None,
+    )
     codex_home = binding.account_home / ".codex"
 
     context = _new_disposable_tmux_context(run_id)

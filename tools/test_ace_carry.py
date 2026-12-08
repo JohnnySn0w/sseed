@@ -43,12 +43,13 @@ NEW_DROP = """\
 """
 
 
-def make_tickets(root: Path, inbox=(), active=(), done=()) -> Path:
+def make_tickets(root: Path, inbox=(), active=(), done=(), titles=None) -> Path:
     for sub, ids in (("inbox", inbox), ("active", active), ("done", done)):
         d = root / sub
         d.mkdir(parents=True, exist_ok=True)
         for t in ids:
-            (d / f"{t}.md").write_text(f"---\nid: {t}\n---\n", encoding="utf-8")
+            h1 = f"\n# {titles[t]}\n" if titles and t in titles else ""
+            (d / f"{t}.md").write_text(f"---\nid: {t}\n---\n{h1}", encoding="utf-8")
     return root
 
 
@@ -88,10 +89,9 @@ class StepTests(_Tmp):
         self.assertEqual(len(rep["carried_new"]), 2)
         for it in st["items"]:
             self.assertEqual(it["first_cycle"], 1)
-        # terminal T-300 and the un-ticketed prose bullet are not carried
-        texts = " ".join(it["text"] for it in st["items"])
-        self.assertNotIn("T-300", texts)
-        self.assertNotIn("Plain prose", texts)
+        # terminal T-300 is not carried; the carry unit is the id, so no bullet prose is kept
+        self.assertEqual([it["key"] for it in st["items"]], ["id:T-100", "id:T-200"])
+        self.assertNotIn("Plain prose", json.dumps(st["items"]))
 
     def test_not_carried_when_id_still_in_new_text(self):
         new = NEW_DROP + "- T-100 still pending, reworded.\n"
@@ -111,7 +111,7 @@ class StepTests(_Tmp):
         st, _ = cf.step(cf.new_state(), PREV, NEW_DROP, *self.sets())
         make_tickets(self.tickets, done=["T-100"])
         (self.tickets / "active" / "T-100.md").unlink()
-        st, rep = cf.step(st, NEW_DROP, NEW_DROP, *self.sets())
+        st, rep = cf.step(st, NEW_DROP, NEW_DROP + "<!-- 2 -->\n", *self.sets())  # an identical HANDOFF is a no-op
         self.assertEqual([t for it in st["items"] for t in it["ids"]], ["T-200"])
         self.assertEqual(len(rep["retired"]), 1)
         self.assertEqual(rep["retired"][0]["reason"], "ticket done")
@@ -236,7 +236,7 @@ class CliTests(_Tmp):
         cfm = (self.out / "carry-forward.md").read_text(encoding="utf-8")
         self.assertIn("## Carried forward (advisory)", cfm)
         self.assertIn("T-100", cfm)
-        self.assertIn("1/7", cfm)
+        self.assertIn("[1/7]", cfm)
         st = json.loads((self.out / "carry-state.json").read_text(encoding="utf-8"))
         self.assertEqual(st["cycle"], 1)
 
@@ -973,6 +973,353 @@ class RetireNeverBlockR2Tests(_Tmp):
         st = json.loads((self.out / "carry-state.json").read_text(encoding="utf-8"))
         self.assertEqual(st["cycle"], 1)
         self.assertTrue(cf._valid_retire(st["retire"]))
+
+
+# ------------------------------------------------- per-id carry unit (T-6950 C1)
+V1_STATE = {
+    "state_version": 1, "expiry": 7, "cycle": 5, "last_input": "abc", "updated": "2026-10-30T00:00:00Z",
+    "items": [
+        {"key": "k1", "ids": ["T-100", "T-200"], "text": "- AWAITING MERGE: T-100 PR1 ... T-200", "first_cycle": 3,
+         "first_carried_at": "2026-10-28T00:00:00Z"},
+        {"key": "k2", "ids": ["T-200"], "text": "- T-200 next: wire the probe.", "first_cycle": 2,
+         "first_carried_at": "2026-10-27T00:00:00Z"},
+    ],
+    "pending_surface": [
+        {"key": "k3", "ids": ["T-400"], "text": "- T-400 stuck", "first_cycle": 1, "expired_cycle": 5,
+         "carried_cycles": 5, "attempts": 1, "batch": "b1"},
+    ],
+    "surfaced": {"k4": {"at": "2026-10-20T00:00:00Z", "ids": ["T-500", "T-501"], "msg": "m1", "batch": "b0"}},
+}
+
+
+class PerIdCarryTests(_Tmp):
+    def test_v1_state_migrates_to_per_id_items(self):
+        st = cf.migrate_v1(json.loads(json.dumps(V1_STATE)))
+        self.assertEqual(st["state_version"], 2)
+        self.assertEqual(st["cycle"], 5)
+        self.assertEqual([(i["key"], i["first_cycle"]) for i in st["items"]],
+                         [("id:T-200", 2), ("id:T-100", 3)])  # min first_cycle kept per id
+        self.assertEqual(st["items"][0]["first_carried_at"], "2026-10-27T00:00:00Z")
+        self.assertEqual([r["key"] for r in st["pending_surface"]], ["id:T-400"])
+        self.assertEqual(st["pending_surface"][0]["attempts"], 1)
+        self.assertEqual(sorted(st["surfaced"]), ["id:T-500", "id:T-501"])
+        self.assertEqual(st["surfaced"]["id:T-501"]["msg"], "m1")
+        self.assertTrue(cf._valid_state(st))
+        for it in st["items"]:
+            self.assertNotIn("text", it)
+
+    def test_v1_overlap_surfaced_and_pending_ids_leave_items(self):
+        v1 = json.loads(json.dumps(V1_STATE))
+        v1["items"].append({"key": "k5", "ids": ["T-500", "T-600"], "text": "- T-500 T-600 together",
+                            "first_cycle": 4, "first_carried_at": "x"})
+        v1["pending_surface"].append({"key": "k6", "ids": ["T-600"], "text": "- T-600", "first_cycle": 1,
+                                      "expired_cycle": 5, "carried_cycles": 5})
+        st = cf.migrate_v1(v1)
+        self.assertEqual(sorted(i["key"] for i in st["items"]), ["id:T-100", "id:T-200"])
+        self.assertEqual([r["key"] for r in st["pending_surface"]].count("id:T-600"), 1)
+        make_tickets(self.tickets, active=["T-500", "T-600"])
+        md = cf.render_carry_forward(st)
+        self.assertNotIn("T-500", md)
+        self.assertNotIn("T-600", md)
+
+    def test_each_previous_text_is_parsed_once(self):
+        texts = [f"- T-{3000 + i} work\n" + "".join(f"- T-{4000 + j} x\n" for j in range(40)) for i in range(10)]
+        real, calls = cf.ac.parse, []
+        with mock.patch.object(cf.ac, "parse", lambda t: calls.append(1) or real(t)):
+            st, _ = cf.step(cf.new_state(), texts, "- fresh\n", set(), set())
+        self.assertGreater(len(st["items"]), 40)
+        self.assertEqual(len(calls), len(texts))
+
+    def test_v1_state_loads_and_surfaced_ids_stay_blocked(self):
+        (self.out / "carry-state.json").write_text(json.dumps(V1_STATE), encoding="utf-8")
+        st, note = cf.load_state([self.out / "carry-state.json"])
+        self.assertIsNone(note)
+        self.assertEqual(st["state_version"], 2)
+        make_tickets(self.tickets, active=["T-500", "T-501"])
+        st, rep = cf.step(st, "- T-500 and T-501 once", "- unrelated\n", *self.sets())
+        keys = [it["key"] for it in st["items"]]
+        self.assertNotIn("id:T-500", keys)
+        self.assertNotIn("id:T-501", keys)
+
+    def test_malformed_state_still_restarts(self):
+        for bad in ({"state_version": 3, "cycle": 1, "items": [], "pending_surface": [], "surfaced": {}},
+                    {"state_version": 2, "cycle": 1, "items": [{"key": "x"}], "pending_surface": [], "surfaced": {}},
+                    {"state_version": 1, "cycle": 1, "items": [{"key": "x", "ids": [], "first_cycle": 1}],
+                     "pending_surface": [], "surfaced": {}}):
+            self.assertFalse(cf._valid_state(bad), bad)
+
+    def test_id_level_whole_text_and_heading_only_ids(self):
+        prev = "## Heading about T-100\n- plain\n\n## Other\n- T-200 bullet.\n"
+        new = "## Other\n- unrelated\n"
+        st, rep = cf.step(cf.new_state(), prev, new, *self.sets())
+        self.assertEqual([it["key"] for it in st["items"]], ["id:T-100", "id:T-200"])
+
+    def test_same_bullet_in_new_text_reworded_still_drops_nothing(self):
+        prev = "- T-100 and T-200 together.\n"
+        new = "- T-100 mentioned elsewhere.\n"
+        st, _ = cf.step(cf.new_state(), prev, new, *self.sets())
+        self.assertEqual([it["key"] for it in st["items"]], ["id:T-200"])
+
+    def test_id_in_no_tickets_dir_is_carried_done_is_not(self):
+        prev = "- T-9999 stray id, T-300 done one.\n"
+        st, _ = cf.step(cf.new_state(), prev, "- nothing\n", *self.sets())
+        self.assertEqual([it["key"] for it in st["items"]], ["id:T-9999"])
+
+    def test_unknown_id_is_bounded_by_expiry_and_surfaced_once(self):
+        st, _ = cf.step(cf.new_state(), "- T-9999 stray\n", "- x0\n", *self.sets())
+        for c in range(1, 8):
+            st, rep = cf.step(st, f"- x{c - 1}\n", f"- x{c}\n", *self.sets())
+        self.assertEqual([r["key"] for r in st["pending_surface"]], ["id:T-9999"])
+        self.assertEqual(st["items"], [])
+
+    def test_done_id_retires_with_reason_ticket_done_only(self):
+        st, _ = cf.step(cf.new_state(), "- T-9999 stray\n", "- x\n", *self.sets())
+        make_tickets(self.tickets, done=["T-9999"])
+        st, rep = cf.step(st, "- x\n", "- y\n", *self.sets())
+        self.assertEqual([r["reason"] for r in rep["retired"]], ["ticket done"])
+
+    def test_render_has_no_terminal_id_and_no_bullet_prose(self):
+        prev = "- AWAITING MERGE: T-300 PR1 pushed; T-100 next, QUEUED behind T-300.\n"
+        st, _ = cf.step(cf.new_state(), prev, "- fresh\n", *self.sets())
+        make_tickets(self.tickets, active=["T-100"], titles={"T-100": "Wire the probe (follows T-300)"})
+        st = copy_state_with_titles(st, self.tickets, self.sets()[1])
+        md = cf.render_carry_forward(st)
+        self.assertNotIn("T-300", md)
+        self.assertNotIn("AWAITING", md)
+        self.assertNotIn("QUEUED", md)
+        self.assertIn("- T-100 [1/7] Wire the probe (follows", md.replace("(follows)", "(follows"))
+        self.assertNotIn("(follows)", md)
+        for line in md.splitlines():
+            if line.startswith("- T-"):
+                self.assertRegex(line, r"^- T-\d+ \[\d+/7\]")
+
+    def test_title_cleaning_and_truncation(self):
+        done = {"T-300"}
+        self.assertEqual(cf.clean_title("T-300: Wire the probe", done), "Wire the probe")
+        self.assertEqual(cf.clean_title("Wire the probe (T-300)", done), "Wire the probe")
+        self.assertEqual(cf.clean_title("Needs T-100 first", done), "Needs T-100 first")
+        long = cf.clean_title("x" * 200, done)
+        self.assertLessEqual(len(long), cf.TITLE_MAX)
+        self.assertTrue(long.endswith("\u2026"))
+
+    def test_title_from_ticket_file_and_missing_file(self):
+        make_tickets(self.tickets, active=["T-100"], titles={"T-100": "T-300: The probe wiring"})
+        self.assertEqual(cf.ticket_title(self.tickets, "T-100", {"T-300"}), "The probe wiring")
+        self.assertEqual(cf.ticket_title(self.tickets, "T-200", {"T-300"}), "")  # file without an H1
+        self.assertEqual(cf.ticket_title(self.tickets, "T-7777", {"T-300"}), "")  # no file
+
+    def _many(self, n, titled=True):
+        st = cf.new_state()
+        st["cycle"] = 6
+        st["items"] = [{"key": f"id:T-{2000 + i}", "ids": [f"T-{2000 + i}"], "first_cycle": 1 + i % 6,
+                        "first_carried_at": "x", "title": ("A fairly long ticket title for the row %03d" % i) if titled else ""}
+                       for i in range(n)]
+        return st
+
+    def test_budget_many_ids_all_present(self):
+        st = self._many(120)
+        full = "\n".join(f"- {it['ids'][0]} [x/7] {it['title']}" for it in st["items"])
+        self.assertGreater(len(full.encode()), cf.CARRY_BYTE_BUDGET)
+        md = cf.render_carry_forward(st)
+        self.assertLessEqual(len(md.encode()), cf.CARRY_BYTE_BUDGET)
+        self.assertIn("- also carried:", md)
+        for it in st["items"]:
+            self.assertIn(it["ids"][0], md)
+
+    def test_huge_id_count_every_id_still_appears(self):
+        st = self._many(3000, titled=False)
+        md = cf.render_carry_forward(st)
+        for it in st["items"]:
+            self.assertIn(it["ids"][0], md)
+
+    def test_small_carry_keeps_titles_and_no_compact_line(self):
+        st = self._many(5)
+        md = cf.render_carry_forward(st)
+        self.assertNotIn("also carried", md)
+        self.assertIn("row 004", md)
+
+    def test_oldest_rows_lose_titles_first(self):
+        st = self._many(100)
+        md = cf.render_carry_forward(st)
+        compact = [ln for ln in md.splitlines() if ln.startswith("- also carried:")][0]
+        newest = min(st["items"], key=lambda it: -it["first_cycle"])  # age 1: first_cycle 6
+        self.assertNotIn(newest["ids"][0], compact)
+        self.assertIn("[6/7]", compact)  # oldest age (first_cycle 1 -> 6/7) is collapsed
+
+
+def copy_state_with_titles(st, tickets, done):
+    st = json.loads(json.dumps(st))
+    cf.stamp_titles(st, tickets, done)
+    return st
+
+
+# ------------------------------------- baseline, archived-snapshot sweep (T-6950 C2)
+STUB = "# (HANDOFF unavailable: this session was archived after it ended; the seat's current HANDOFF is its successor's)\n"
+
+
+class SweepTests(_Tmp):
+    """Chronicle mode (no --prev-file): the carry's previous text is the stored baseline plus every
+    HANDOFF snapshot archived since."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "chronicle"
+        self.n = 0
+
+    def run_at(self, ts, new, *extra):
+        self.n += 1
+        hf = self.tmp / "HANDOFF.md"
+        hf.write_text(new, encoding="utf-8")
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            rc = cf.main(["run", "--handoff-file", str(hf), "--agent", "artisan", "--tickets-root", str(self.tickets),
+                          "--force", "--ts", ts, "--uuid", f"u{self.n}", *extra], sender=lambda *a, **k: "m")
+        self.assertEqual(rc, 0, err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def archive(self, ts, text, uuid="s"):
+        return cf.chronicle.archive("artisan", text, jsonl_uuid=uuid, reason="session-end/test", ts=ts, root=self.root)
+
+    def state(self):
+        files = cf._state_companions(self.root / "artisan")
+        return json.loads(files[0].read_text(encoding="utf-8")) if files else None
+
+    def carried(self):
+        return sorted(it["ids"][0] for it in self.state()["items"])
+
+    def test_stub_text_matches_session_chronicle_constant(self):
+        sc = __import__("session_chronicle")
+        self.assertEqual(cf.BACKFILL_STUB_TEXT, sc.BACKFILL_HANDOFF_TEXT)
+
+    def test_baseline_and_ts_stored(self):
+        self.run_at("2026-11-01T00:00:00Z", NEW_DROP)
+        st = self.state()
+        self.assertEqual((st["baseline"], st["baseline_ts"]), (NEW_DROP, "2026-11-01T00:00:00Z"))
+        self.assertEqual(st["state_version"], 2)
+        self.assertNotIn("last_input", st)
+
+    def test_no_baseline_falls_back_to_newest_non_stub_snapshot(self):
+        self.archive("2026-10-30T00:00:00Z", PREV, "a")
+        self.archive("2026-10-31T00:00:00Z", STUB, "b")  # the stub is the LATEST snapshot
+        self.run_at("2026-11-01T00:00:00Z", NEW_DROP)
+        self.assertEqual(self.carried(), ["T-100", "T-200"])
+
+    def test_stub_in_the_window_is_ignored(self):
+        self.run_at("2026-11-01T00:00:00Z", PREV)
+        self.archive("2026-11-02T00:00:00Z", STUB)
+        self.run_at("2026-11-03T00:00:00Z", NEW_DROP)
+        self.assertEqual(self.carried(), ["T-100", "T-200"])  # from the baseline, the stub hid nothing
+
+    def test_intermediate_snapshot_ids_are_carried(self):
+        self.run_at("2026-11-01T00:00:00Z", "- T-400 baseline only.\n")
+        # a runtime swap archives a HANDOFF that names T-100 and T-200; neither baseline nor new has them
+        self.archive("2026-11-02T00:00:00Z", "- T-100 and T-200 mid-swap work.\n")
+        self.run_at("2026-11-03T00:00:00Z", "- fresh text\n")
+        self.assertEqual(self.carried(), ["T-100", "T-200", "T-400"])
+
+    def test_snapshot_before_baseline_is_not_swept(self):
+        self.archive("2026-10-01T00:00:00Z", "- T-100 old.\n")
+        self.run_at("2026-11-01T00:00:00Z", "- T-400 now.\n")  # no baseline: newest snapshot is the prev
+        self.assertEqual(self.carried(), ["T-100"])
+        self.run_at("2026-11-02T00:00:00Z", "- fresh\n")
+        self.assertEqual(self.carried(), ["T-100", "T-400"])  # the October snapshot is not re-read
+
+    def test_heading_only_id_is_carried(self):
+        self.run_at("2026-11-01T00:00:00Z", "## Work on T-100\n- prose only\n")
+        self.run_at("2026-11-02T00:00:00Z", "- unrelated\n")
+        self.assertEqual(self.carried(), ["T-100"])
+
+    def test_missing_and_unreadable_snapshots_are_gaps_not_crashes(self):
+        self.run_at("2026-11-01T00:00:00Z", "- T-400 baseline.\n")
+        good = self.archive("2026-11-02T00:00:00Z", "- T-100 good.\n", "g")
+        gone = self.archive("2026-11-02T01:00:00Z", "- T-200 gone.\n", "m")
+        gone.unlink()  # pruned file, index line remains
+        bad = self.archive("2026-11-02T02:00:00Z", "x", "d")
+        bad.write_bytes(b"\xff\xfe\x00bad")
+        out, err = self.run_at("2026-11-03T00:00:00Z", "- fresh\n")
+        self.assertEqual(self.carried(), ["T-100", "T-400"])
+        gaps = self.state()["sweep_gaps"]
+        self.assertEqual(sorted((g["name"], g["reason"]) for g in gaps),
+                         sorted([(gone.name, "missing"), (bad.name, "undecodable")]))
+        self.assertEqual(sum("sweep gap" in ln for ln in err.splitlines()), 2)
+
+    def test_fractional_second_snapshot_after_baseline_is_swept(self):
+        self.run_at("2026-11-01T00:00:00Z", "- T-400 baseline.\n")
+        self.archive("2026-11-01T00:00:00.500000Z", "- T-100 half a second later.\n")
+        self.run_at("2026-11-01T00:00:05Z", "- fresh\n")
+        self.assertEqual(self.carried(), ["T-100", "T-400"])
+
+    def test_snapshot_at_or_before_baseline_ts_not_swept_and_bad_ts_is_a_gap(self):
+        self.run_at("2026-11-01T00:00:00.500000Z", "- T-400 baseline.\n")
+        self.archive("2026-11-01T00:00:00.500000Z", "- T-100 same instant.\n", "x")
+        idx = self.root / "artisan" / "index.md"
+        with idx.open("a", encoding="utf-8") as fh:
+            fh.write("- not-a-time | session-end/test | zz | s\n")
+        self.run_at("2026-11-02T00:00:00Z", "- fresh\n")
+        self.assertEqual(self.carried(), ["T-400"])
+        self.assertEqual([g["reason"] for g in self.state()["sweep_gaps"]], ["bad timestamp"])
+
+    def test_gap_history_is_bounded_and_deduped(self):
+        st = cf.new_state()
+        for i in range(cf.SWEEP_GAP_KEEP + 10):
+            cf.record_gaps(st, [{"ts": f"2026-11-{i:04d}", "name": f"n{i}", "reason": "missing"}], 1)
+        cf.record_gaps(st, [{"ts": "2026-11-0059", "name": "n59", "reason": "missing"}], 2)
+        self.assertEqual(len(st["sweep_gaps"]), cf.SWEEP_GAP_KEEP)
+
+    def test_identical_handoff_is_a_noop(self):
+        self.run_at("2026-11-01T00:00:00Z", PREV)
+        self.run_at("2026-11-02T00:00:00Z", NEW_DROP)
+        before = sorted(p.name for p in (self.root / "artisan").rglob("*") if p.is_file())
+        st0 = self.state()
+        out, err = self.run_at("2026-11-03T00:00:00Z", NEW_DROP)
+        self.assertIn("nothing to do", out)
+        self.assertEqual(err, "")
+        self.assertEqual(sorted(p.name for p in (self.root / "artisan").rglob("*") if p.is_file()), before)
+        self.assertEqual(self.state()["cycle"], st0["cycle"])
+
+    def test_noop_even_when_a_snapshot_appeared_between_runs(self):
+        self.run_at("2026-11-01T00:00:00Z", PREV)
+        self.run_at("2026-11-02T00:00:00Z", NEW_DROP)
+        cycle = self.state()["cycle"]
+        self.archive("2026-11-02T12:00:00Z", "- T-100 mid.\n- T-200 mid.\n- T-400 mid.\n")
+        out, _ = self.run_at("2026-11-03T00:00:00Z", NEW_DROP)
+        self.assertIn("nothing to do", out)
+        st = self.state()
+        self.assertEqual(st["cycle"], cycle)
+        self.assertEqual({cf.age(st, it) for it in st["items"]}, {1})
+
+    def test_retire_step_uses_the_baseline(self):
+        self.run_at("2026-11-01T00:00:00Z", R1)
+        self.archive("2026-11-02T00:00:00Z", "- T-100 mid.\n")
+        seen = []
+        real = cf.retire_step
+
+        def spy(state, prev_text, new_text, done_ids):
+            seen.append(prev_text)
+            return real(state, prev_text, new_text, done_ids)
+        with mock.patch.object(cf, "retire_step", spy):
+            self.run_at("2026-11-03T00:00:00Z", R2)
+        self.assertEqual(seen, [R1])
+
+    def test_explicit_prev_file_overrides_the_sweep(self):
+        self.run_at("2026-11-01T00:00:00Z", "- T-400 baseline.\n")
+        self.archive("2026-11-02T00:00:00Z", "- T-100 mid.\n")
+        pf = self.tmp / "prev.md"
+        pf.write_text("- T-200 explicit.\n", encoding="utf-8")
+        self.run_at("2026-11-03T00:00:00Z", "- fresh\n", "--prev-file", str(pf))
+        self.assertEqual(self.carried(), ["T-200"])
+
+    def test_v1_state_without_baseline_uses_the_fallback(self):
+        day = self.root / "artisan" / "2026-10-01"
+        day.mkdir(parents=True)
+        (day / "2026-10-01T000000Z-u0.carry-state.json").write_text(json.dumps(V1_STATE), encoding="utf-8")
+        self.archive("2026-10-30T00:00:00Z", "- T-100 prior.\n", "p")
+        self.run_at("2026-11-01T00:00:00Z", "- fresh\n")
+        st = self.state()
+        self.assertEqual(st["state_version"], 2)
+        self.assertIn("T-100", self.carried())
+        self.assertEqual(st["cycle"], V1_STATE["cycle"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

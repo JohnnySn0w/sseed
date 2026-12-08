@@ -94,10 +94,10 @@ class _RegistryEnv(unittest.TestCase):
 
 
 class TestParseRealRegistry(_RegistryEnv):
-    def test_real_org021_parses_with_69_fields(self) -> None:
+    def test_real_org021_parses_with_73_fields(self) -> None:
         reg = fr.load_registry()
         self.assertIsNotNone(reg, "real ORG-021 registry must parse")
-        self.assertEqual(len(reg.fields), 69)  # +tier_rank (T-5715), +authorized_by +continuation (T-6605)
+        self.assertEqual(len(reg.fields), 73)  # +4 appetite sub-scores + source (T-7705), +tier_rank (T-5715), +authorized_by +continuation (T-6605)
         self.assertEqual(reg.get("state").values, frozenset({"inbox", "active", "done"}))
         self.assertEqual(reg.get("blocked_by").status, "legacy")
 

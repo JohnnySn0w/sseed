@@ -75,9 +75,9 @@ component:
   steward: orchestrator
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:fa73f07d477209c78c1d32ad10dbc06846343859a160ae1c43d3d7abe5f20175
+  handlers_digest: sha256:bffb0d0c26f1b852f4dbeb7faf54937247240ccb82404788b44dcb304dd745b5
+  planner_digest: sha256:111ff1cb0df00e03ebc5d32d1b8c65ee0468768b023cbe777f733b3343823154
   depends_on: [host-substrate, mailbox, credential-broker]
   scopes: [system, seat]
   desired_schema:
@@ -93,12 +93,14 @@ component:
     restore_from: {}
     update_trigger: {enum: [operator, scheduled]}
   invariant_list_id: org.pantheon.persona-stack/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:efbb0d8b22d714bf9a94fecf84f6c21ad867c576ebe57252688c40eee2ae291a
   privilege:
     seat: [harness.transition-stage, harness.receiver-handoff, harness.runtime-replace, harness.runtime-relaunch, harness.transition-commit,
            atomic-write, claude-mcp-server-registration, codex-standing-instructions-install, codex-telegram-mcp-check,
            codex-telegram-source-check, daemon-reload, direct-fire, mailbox-probe, mailbox-writable-root-check, mkdir,
-           seat-claude-settings-env, seat-claude-workspace-trust, seat-codex-hook-config, seat-periodic-daemon-reload, seat-periodic-timer-enable,
+           seat-claude-settings-env, seat-claude-settings-merge, seat-claude-hook-install, seat-claude-workspace-trust, seat-codex-hook-config, seat-periodic-daemon-reload, seat-periodic-timer-enable,
+           seat-claude-onboarding, seat-git-identity, seat-manifest-pin-bootstrap, seat-npm-global-install, seat-pip-user-install,
+           seat-profile-line, seat-user-unit-mask, seat-venv,  # T-7783: T-7650 bootstrap kinds + T-7651 settings-merge
            seat-periodic-timer-observe, seat-periodic-unit-install, seat-runtime-residue-quarantine, seat-service-decommission,
            seat-service-enable-observe, stale-unit-failure-reset, timer-enable, timer-observe, unit-fire, user-unit-install,
            harness.supervisor-file, harness.supervisor-unit, harness.companion-unit, harness.control-plane-teardown,
@@ -114,7 +116,7 @@ component:
     update: plan_update
     remove: plan_remove
     verify:
-      invariant_list_ref: org.pantheon.persona-stack/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.persona-stack/v1@sha256:efbb0d8b22d714bf9a94fecf84f6c21ad867c576ebe57252688c40eee2ae291a
   gates:
     - id: authority-transfer
       irreversible: true
@@ -156,7 +158,7 @@ component:
   emitter:
     bus: session
     interface: org.pantheon.PersonaController1
-    invariant_list_ref: org.pantheon.persona-stack/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    invariant_list_ref: org.pantheon.persona-stack/v1@sha256:efbb0d8b22d714bf9a94fecf84f6c21ad867c576ebe57252688c40eee2ae291a
     reports:
       states: [ready, degraded, unhealthy, not_configured, suppressed]
     collector_attachment: required

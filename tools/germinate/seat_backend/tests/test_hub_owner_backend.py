@@ -27,6 +27,8 @@ from tools.germinate.engine.executor import Engine, EngineRefusal
 from tools.germinate.planner_sandbox.postboot import marker as _marker
 from tools.germinate.seat_backend import hub_owner_backend as HO
 from tools.germinate.seat_backend import mailbox_handlers as MH
+from tools.germinate.seat_backend import ports
+from tools.germinate.seat_backend.tests.gates_support import use_tmp_shared_gates
 from tools.germinate.seat_backend.tests.test_mailbox_handlers import _ctx, _op, _store
 from tools.persona_installer import MutationRecord, OperationFailed
 
@@ -386,10 +388,6 @@ def test_provision_touches_only_named_seat_box(tmp_path):
     assert sorted(p.name for p in w.ctx.mailbox_hub.iterdir()) == sorted([w.seat.persona] + [o.persona for o in w.others])
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
 def test_acl_converge_never_widens(tmp_path):
     w = _world(tmp_path)
     op = _acl_op(w)
@@ -420,10 +418,28 @@ def test_acl_converge_never_widens(tmp_path):
     assert w.backend.can_rollback(mutation).ok
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
+def test_t6836_sticky_maildir_rolls_back_like_main(tmp_path):
+    # full drive over real getfacl/setfacl: the shared parser must add no sticky key, or can_rollback's dict
+    # equality against the desired ACL state (which has none) raises "ACL path moved outside this op" on a sticky box
+    w = _world(tmp_path)
+    prov = _plan_ops(w)
+    assert w.backend.execute(prov[0])[1].ok
+    base = w.ctx.mailbox_hub / w.seat.persona
+    for sub in ("", "new", "tmp", "cur"):
+        os.chmod(base / sub if sub else base, 0o3770)  # setgid + sticky
+    ops = _plan_ops(w)
+    assert [o.kind for o in ops] == [ACL]  # real ACL drift (the new box has no named members yet)
+    mutation, evidence = w.backend.execute(ops[0])
+    assert evidence.ok
+    raw, _ = w.core._acl_snapshot(w.seat.persona)
+    assert "# flags: --t" in raw or "# flags: -st" in raw  # setfacl --set did not clear sticky
+    assert w.backend.can_rollback(mutation).ok
+    spec = MH._desired_acl_state(tuple(map(str, w.core._maildir_paths(w.seat.persona))),
+                                 json.loads(ops[0].desired["members"]), OWNER)
+    parsed = MO.parse_getfacl(raw)
+    assert all("sticky" not in parsed[p] for p in spec)
+
+
 def test_acl_plan_covers_only_named_seat_when_other_boxes_drift(tmp_path):
     w = _world(tmp_path)
     runner = SubprocessCommandRunner()
@@ -442,22 +458,78 @@ def test_acl_plan_covers_only_named_seat_when_other_boxes_drift(tmp_path):
     assert _snapshot([w.ctx.mailbox_hub / o.persona for o in w.others]) == drifted
 
 
-def test_wake_persona_configure_refuses_whole_plan_fail_closed(tmp_path, monkeypatch):
+def test_wake_persona_system_plan_no_longer_carries_the_seat_leg(tmp_path, monkeypatch):
+    """T-6743: the sole-wake unit moved to the mailbox-wake component (seat scope, the seat's own backend). The hub
+    plan for a sole-wake seat now holds ONLY hub kinds, so this backend serves it whole instead of the executor
+    refusing the plan; this backend still serves (and refuses) no wake kind."""
+
     w = _world(tmp_path, wake=True)
     plan = P.plan_configure({"observed": w.backend.observe("mailbox", "system", frozenset(HO.ROUTED_KINDS))})
     kinds = {d["kind"] for d in plan}
-    assert "mailbox.wake-unit-install" in kinds  # the planner emits it for a sole-wake seat
-    assert not w.backend.handles("mailbox.wake-unit-install")  # so the executor's handles() sweep refuses the plan
-    wake = next(SimpleNamespace(**{**d, "privilege": "unprivileged"}) for d in plan if d["kind"] == "mailbox.wake-unit-install")
+    assert kinds == {PROVISION}  # the planner no longer emits mailbox.wake-unit-install in the system scope
+    assert not w.backend.handles("mailbox.wake-unit-install")  # and this backend would still not serve it
+    wake = SimpleNamespace(**{**vars(_op("mailbox.wake-unit-install", w.seat.persona, w.seat.account)), "privilege": "unprivileged"})
     _assert_refused_at_every_verb(w.backend, wake)
-    eng = _engine(w, tmp_path, monkeypatch)  # the engine refuses the WHOLE plan, nothing is provisioned
-    with pytest.raises(EngineRefusal) as caught:
-        eng.plan("configure", "system", "mailbox")
-    assert caught.value.code == "plan-refused" and "wake-unit-install" in caught.value.message
-    assert not (w.ctx.mailbox_hub / w.seat.persona).exists()
+    eng = _engine(w, tmp_path, monkeypatch)  # the engine accepts the whole plan now
+    hub_plan = eng.plan("configure", "system", "mailbox")
+    assert [(o.kind, o.target) for o in hub_plan.node("mailbox").operations] == [(PROVISION, f"maildir:{w.seat.persona}")]
+    assert not any(c[:3] == ("systemctl", "--user", "enable") for c in w.runner.calls)  # nothing wake-side ran
 
 
 # --- 14: planner -> backend seam, through the real Engine ---------------------------------------------------
+
+
+class _ShiftedOS:
+    """standing_fs sees every fd owned by this uid as owned by uid+1: an unprivileged stand-in for 'written by root'."""
+
+    def __init__(self, real, uid):
+        self._real, self._uid = real, uid
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def fstat(self, fd):
+        st = self._real.fstat(fd)
+        uid = st.st_uid + 1 if st.st_uid == self._uid else st.st_uid
+        return SimpleNamespace(st_mode=st.st_mode, st_nlink=st.st_nlink, st_uid=uid)
+
+
+def _publish_root_host_substrate_standing(eng, tmp_path, monkeypatch):
+    from tools.germinate.engine import standing as ST
+    from tools.germinate.engine import standing_fs as SFS
+    from tools.germinate.planner_sandbox.wal import canonical_json_bytes
+
+    me, other = os.getuid(), os.getuid() + 1
+    base = tmp_path / "var-lib"
+    base.mkdir()
+    os.chmod(base, 0o755)
+    cfg = ST.StandingConfig(
+        root=base / "standing",
+        resolve=lambda comp, scope: ST.Writer(other, "root") if comp == "host-substrate" else None,
+        walk_from=base, anchor_uid=other,
+    )
+    SFS.ensure_leaf(S_CFG(cfg, me), eng.instance, "system", "host-substrate", me)
+    rows = eng._component_rows(eng._registry()[0])
+    digest = eng._load_row_contract(rows["host-substrate"]).digest
+    body = {
+        "schema": ST.SCHEMA, "instance": eng.instance, "component": "host-substrate", "scope": "system", "standing": "ok",
+        "detail": "", "install_run_id": "01HZZZZZZZZZZZZZZZZZZZZZZZ", "contract_digest": digest, "plan_sha256": "b" * 64,
+        "record_state": "SATISFIED", "writer_uid": other, "writer_account": "root", "bound": {}, "published_at": "2026-12-01T00:00:00Z",
+    }
+    path = cfg.root / eng.instance / "system" / "host-substrate" / "standing.json"
+    path.write_bytes(canonical_json_bytes(body))
+    os.chmod(path, 0o644)
+    monkeypatch.setattr(SFS, "os", _ShiftedOS(os, me))
+    monkeypatch.setattr(ST, "STANDING_READ_ENABLED", True)
+    eng.standing_config = cfg
+
+
+def S_CFG(cfg, me):
+    """The same tree as the writer lays it (anchor = this uid), for ensure_leaf only."""
+
+    from tools.germinate.engine import standing as ST
+
+    return ST.StandingConfig(root=cfg.root, resolve=cfg.resolve, walk_from=cfg.walk_from, anchor_uid=me)
 
 
 def _engine(w, tmp_path, monkeypatch):
@@ -475,21 +547,30 @@ def _engine(w, tmp_path, monkeypatch):
     monkeypatch.setattr(HO, "resolve_hub_owner_identity", lambda persona, **k: w.identity)
     factory = HO.live_hub_owner_factory(w.seat.persona, w.runner, host_identity=w.host, store=w.store,
                                         manifest_path=REPO_ROOT / "instance.yaml", repo_root=REPO_ROOT)
-    # The ONLY stubbed engine seam: mailbox depends_on host-substrate, whose SATISFIED install is a
-    # root-level run-state record only the real substrate leg writes. Everything else (planner,
-    # privilege check, executor, run-state, receipts, this backend) is the real code.
-    real_standing = Engine._dependency_standing
-    monkeypatch.setattr(
-        Engine, "_dependency_standing",
-        lambda self, comp, scope, digest: ("ok", "") if comp == "host-substrate" else real_standing(self, comp, scope, digest),
-    )
-    return Engine.from_checkout(None, repo_root=REPO_ROOT, backend_factory=factory)
+    # T-6738 (F5): NO stubbed engine seam. mailbox depends_on host-substrate, whose SATISFIED install is a root-written
+    # record this leg cannot read; it reads root's PUBLISHED standing projection instead (a real tmp standing tree).
+    eng = Engine.from_checkout(None, repo_root=REPO_ROOT, backend_factory=factory)
+    _publish_root_host_substrate_standing(eng, tmp_path, monkeypatch)
+    # T-6808: the shared gate tree, laid by the test. The standing helper shifts every SFS fstat uid by one (a stand-in for
+    # root), and the gate chain check runs through SFS, so the stand-in anchor is this uid + 1 too.
+    use_tmp_shared_gates(eng, tmp_path, anchor_uid=os.getuid() + 1)
+    return eng
 
 
-@pytest.mark.skipif(
-    not os.path.exists("/usr/bin/setfacl"),
-    reason="/usr/bin/setfacl absent (acl package not installed on CI runners)",
-)
+def test_hub_owner_without_the_published_standing_refuses_host_substrate_not_installed(tmp_path, monkeypatch):
+    """T-6738: with no root-published projection the real engine refuses (what the stub used to hide)."""
+
+    w = _world(tmp_path)
+    eng = _engine(w, tmp_path, monkeypatch)
+    from tools.germinate.engine import standing as ST
+
+    (eng.standing_config.root / eng.instance / "system" / "host-substrate" / "standing.json").unlink()
+    with pytest.raises(EngineRefusal) as info:
+        eng.plan("configure", "system", "mailbox")
+    assert info.value.code == "dependency-not-installed" and "host-substrate" in info.value.message
+    assert ST.STANDING_READ_ENABLED is True  # (monkeypatched for this test only)
+
+
 def test_planner_to_backend_seam_new_seat_provision_then_acl(tmp_path, monkeypatch):
     w = _world(tmp_path)
     eng = _engine(w, tmp_path, monkeypatch)
@@ -510,27 +591,43 @@ def test_planner_to_backend_seam_new_seat_provision_then_acl(tmp_path, monkeypat
     assert (w.state / "germinate" / "run-state").is_dir()
 
 
-# --- 15: the engine privilege check vs the backend's own restriction ----------------------------------------
+# --- 15: the engine privilege check (central, T-6758) vs the backend's own restriction ----------------------------------------
 
 
-def test_engine_privilege_check_admits_hub_owner_seat_op_and_backend_refuses_others(tmp_path):
+def test_engine_privilege_check_admits_hub_owner_op_and_centrally_refuses_others(tmp_path):
+    """T-6758: the owner restriction is the ENGINE's (C4/C7 via service_account), not only the backend's."""
+
     w = _world(tmp_path)
     b = w.backend
-    assert b.bound_account is None and b.privilege_ceiling == frozenset({"seat"})
+    assert b.bound_account is None and b.service_account == OWNER and b.privilege_ceiling == frozenset({"seat"})
     ctx = InvocationContext()
     mine = SimpleNamespace(operation_id="m", privilege="seat", owner=OWNER)
     seat_owned = SimpleNamespace(operation_id="s", privilege="seat", owner=w.seat.account)
     none_op = SimpleNamespace(operation_id="n", privilege="none", owner=OWNER)
     root_op = SimpleNamespace(operation_id="r", privilege="root", owner=OWNER)
     assert privilege.refusal(b, ctx, "system", mine, "mailbox") is None
-    # C5 does not apply to an UNBOUND backend, so the engine check admits a seat-owned op too:
-    # the owner restriction is the backend's own refusal (and C4 would refuse everything if bound).
-    assert privilege.refusal(b, ctx, "system", seat_owned, "mailbox") is None
+    assert "service account" in privilege.refusal(b, ctx, "system", seat_owned, "mailbox")
+    assert "service account" in privilege.refusal(b, ctx, f"seat-{w.seat.account}", mine, "mailbox")
     assert "ceiling" in privilege.refusal(b, ctx, "system", none_op, "mailbox")
     assert "ceiling" in privilege.refusal(b, ctx, "system", root_op, "mailbox")
     assert "bound" in privilege.refusal(SimpleNamespace(privilege_ceiling=b.privilege_ceiling, bound_account=OWNER),
                                         ctx, "system", mine, "mailbox")
-    _assert_refused_at_every_verb(b, _op(PROVISION, w.seat.persona, w.seat.account))
+
+
+def test_central_owner_refusal_holds_with_the_backend_local_check_disabled(tmp_path, monkeypatch):
+    w = _world(tmp_path)
+    monkeypatch.setattr(type(w.backend), "_refusal", lambda self, *a, **k: None)  # local owner check off
+    seat_owned = SimpleNamespace(operation_id="s", privilege="seat", owner=w.seat.account)
+    assert w.backend._refusal("x", w.seat.account, "t", None) is None  # the local check really is off
+    why = privilege.refusal(w.backend, InvocationContext(), "system", seat_owned, "mailbox")
+    assert why is not None and "service account" in why
+
+
+def test_backend_local_owner_check_still_refuses_what_the_engine_would_admit(tmp_path):
+    """Defense in depth: the backend's own refusal stands alone (engine check not involved)."""
+
+    w = _world(tmp_path)
+    _assert_refused_at_every_verb(w.backend, _op(PROVISION, w.seat.persona, w.seat.account))
 
 
 # --- 16: the run-state root -----------------------------------------------------------------------------------
@@ -575,7 +672,7 @@ def test_misc_surface(tmp_path):
     w = _world(tmp_path)
     b = w.backend
     assert b.checkpoint("after-intent", "op") is None
-    assert b.gates_root == w.state / "germinate" / "gates"
+    assert b.gates_root == ports.GATES_ROOT  # T-6808: the shared tree, not the hub owner home
     assert b.postboot_marker_path == _marker.MARKER_PATH and b.boot_id_path == _marker.BOOT_ID_PATH
     assert b.evidence_scope == "live-hub-owner" and b.loaded_op_registry_digest == w.registry.digest
     other_core = SimpleNamespace(bindings={"a": 1, "b": 2})

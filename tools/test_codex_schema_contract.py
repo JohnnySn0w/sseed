@@ -149,7 +149,9 @@ class ContractCatchesDriftTests(unittest.TestCase):
 
     def test_unauthorized_error_info_removed(self):
         def m(d):
-            for br in d["definitions"]["v2"]["CodexErrorInfo"]["oneOf"]:
+            node = d["definitions"]["v2"]["CodexErrorInfo"]
+            # 0.147 wraps the union in oneOf, 0.172 in anyOf; mutate whichever the snapshot has.
+            for br in node.get("oneOf") or node.get("anyOf"):
                 if "enum" in br and "unauthorized" in br["enum"]:
                     br["enum"].remove("unauthorized")
         self.assertFlags(m, "'unauthorized' missing")

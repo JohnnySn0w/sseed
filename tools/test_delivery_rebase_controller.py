@@ -279,6 +279,35 @@ class CoreRecoveryTests(_RepoFixture):
         res = drc._recover_locked("EP-3b", repo=self.repo, state_dir=self._sd())
         self.assertEqual(res.outcome, drc.RebaseOutcome.PUSHED, res.detail)
 
+    def test_t7655_3b_patch_identical_rewrite_resumes_instead_of_paging(self):
+        """T-7655 (episode ...688b538f, 12-03): after REBASE_COMPLETED recorded new_sha, the store's
+        push_with_retry pull-rebased the unpushed episode commit onto a moved origin (same patch, new sha).
+        3b must adopt the patch-identical rewrite and push, not page MISMATCH."""
+        prev, new = self._rebase_onto_advanced_origin("EP-7655")
+        drc.save_state("EP-7655", drc.PHASE_COMPLETED, prev, new_sha=new, state_dir=self._sd())
+        self._advance_origin("T-8", None)                      # origin moves again
+        _git("fetch", "origin", "main", cwd=self.repo)
+        _git("rebase", "origin/main", cwd=self.repo)            # the second, untracked rebase
+        rewritten = _git("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+        self.assertNotEqual(rewritten, new)
+        pages = _Pages()
+        res = drc._recover_locked("EP-7655", repo=self.repo, state_dir=self._sd(), send_page=pages)
+        self.assertEqual(res.outcome, drc.RebaseOutcome.PUSHED, (res.detail, pages.calls))
+        self.assertFalse([s for s, _b in pages.calls if "MISMATCH" in s], pages.calls)
+
+    def test_t7655_3b_content_change_still_pages_mismatch(self):
+        """Control: a discovered commit whose CONTENT differs from new_sha still pages (no silent adoption)."""
+        prev, new = self._rebase_onto_advanced_origin("EP-7655b")
+        drc.save_state("EP-7655b", drc.PHASE_COMPLETED, prev, new_sha=new, state_dir=self._sd())
+        tickets = sorted((self.repo / "tickets").rglob("*.md"))
+        target = [t for t in tickets if "EP-7655b" in t.read_text()][0]
+        target.write_text(target.read_text() + "\nedited after the rebase\n")
+        _git("commit", "-a", "--amend", "--no-edit", cwd=self.repo)
+        pages = _Pages()
+        res = drc._recover_locked("EP-7655b", repo=self.repo, state_dir=self._sd(), send_page=pages)
+        self.assertEqual(res.outcome, drc.RebaseOutcome.PAGED, res.detail)
+        self.assertTrue([s for s, _b in pages.calls if "MISMATCH" in s], pages.calls)
+
     def test_new2_self_push_not_mislabelled_as_adoption(self):
         prev, new = self._rebase_onto_advanced_origin("EP-self")
         _git("push", "origin", "HEAD:main", cwd=self.repo)   # our push landed
@@ -368,7 +397,11 @@ class MoreKillMatrixTests(_RepoFixture):
             ok, detail, is_non_ff = drc._push_head_main(self.repo)
         self.assertTrue(ok, detail)
         self.assertIn("mirror pushed", detail)
-        m.assert_called_once_with(self.repo, "HEAD:main")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
+        # T-7936: pinned sha. Attached to a branch, git's refs/heads/ inference is kept
+        # in the dst; a detached HEAD leaves it short.
+        attached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.repo, capture_output=True).returncode == 0
+        m.assert_called_once_with(self.repo, f"{head}:{'refs/heads/main' if attached else 'main'}")
 
     def test_refused_push_never_touches_the_mirror(self):
         (self.repo / ".git" / "rebase-merge").mkdir()
@@ -585,6 +618,97 @@ class AmbiguousSubjectEpisodeIdT6024(_RepoFixture):
         with patch.object(drc, "find_episode_commit", side_effect=self._boom):
             drc._recover_locked("ep-iii", repo=self.repo, state_dir=self._sd(), send_page=pages)
         self._assert_site(pages, "case iii", "ep-iii")
+
+
+class EpisodeSubjectBackoffKeyT6830(_RepoFixture):
+    """T-6830: every rebase-edge page keys its recovery-self backoff per episode (via the
+    real org076_ports.vocab_for), keeping its readable prefix byte-identical."""
+
+    PREFIXES = (
+        "delivery-rebase ABORT-FAILED (adopt)",
+        "delivery-rebase ADD_ADD content-divergent",
+        "delivery-rebase adopt: local episode not dropped",
+        "delivery-rebase ABORT-FAILED",
+        "delivery-rebase episode vanished",
+        "delivery-rebase EXHAUSTED",
+        "delivery-rebase UNRECOVERABLE STATE",
+        "delivery-rebase RE-ENTER CAP",
+        "delivery-rebase ABORT-FAILED (3b)",
+        "delivery-rebase 3b MISMATCH",
+        "delivery-rebase ABORT-FAILED (3a-ii)",
+        "delivery-rebase HEAD MOVED",
+        "delivery-rebase UNDIAGNOSED",
+    )
+
+    def _sd(self):
+        return Path(self._tmp.name) / "state"
+
+    def test_ambiguous_subject_byte_identical(self):
+        self.assertEqual(drc._ambiguous_subject("classify", "ep-x-1"),
+                         "delivery-rebase AMBIGUOUS (classify): ep-x-1")
+
+    def test_each_prefix_preserved_and_keyed_per_episode(self):
+        from tools import org076_ports
+        for prefix in self.PREFIXES:
+            with self.subTest(prefix=prefix):
+                a1 = drc._episode_subject(prefix, "ep-one")
+                a2 = drc._episode_subject(prefix, "ep-one")
+                b = drc._episode_subject(prefix, "ep-two")
+                self.assertEqual(a1, f"{prefix}: ep-one")
+                self.assertTrue(a1.startswith(prefix))
+                self.assertEqual(org076_ports.vocab_for(a1), org076_ports.vocab_for(a2))
+                self.assertNotEqual(org076_ports.vocab_for(a1), org076_ports.vocab_for(b))
+
+    def test_every_page_call_site_uses_an_episode_subject_helper(self):
+        import ast
+        tree = ast.parse(Path(drc.__file__).read_text())
+        sites = 0
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_page"):
+                continue
+            # the subject may arrive positionally or as subject= (review nit: keyword bypass)
+            first = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "subject"), None)
+            self.assertIsNotNone(first, f"line {node.lineno}: _page call with no subject")
+            # skip _page's own forward of its parameter (not a literal subject site)
+            if isinstance(first, ast.Name) and first.id == "subject":
+                continue
+            sites += 1
+            ok = (isinstance(first, ast.Call) and isinstance(first.func, ast.Name)
+                  and first.func.id in ("_episode_subject", "_ambiguous_subject") and len(first.args) == 2
+                  # the episode argument must be the episode_id variable, never a constant (review nit)
+                  and isinstance(first.args[1], ast.Name) and first.args[1].id == "episode_id")
+            self.assertTrue(ok, f"line {node.lineno}: _page subject is not per-episode")
+        self.assertGreaterEqual(sites, 20)
+
+    def _keys(self, pages):
+        from tools import org076_ports
+        return [org076_ports.vocab_for(s) for s, _b in pages.calls]
+
+    def test_real_unrecoverable_state_site_per_episode(self):
+        pages = _Pages()
+        for ep in ("ep-u1", "ep-u2", "ep-u1"):
+            drc._recover_locked(ep, repo=self.repo, state_dir=self._sd(), send_page=pages)
+        subs = [s for s, _b in pages.calls]
+        self.assertTrue(all(s.startswith("delivery-rebase UNRECOVERABLE STATE") for s in subs), subs)
+        k = self._keys(pages)
+        self.assertEqual(len(k), 3)
+        self.assertNotEqual(k[0], k[1])
+        self.assertEqual(k[0], k[2])
+
+    def test_real_reenter_cap_site_per_episode(self):
+        pages = _Pages()
+        prevs = {ep: self._commit_ticket(f"T-{ep}", ep) for ep in ("ep-c1", "ep-c2")}
+        for ep in ("ep-c1", "ep-c2", "ep-c1"):
+            prev = prevs[ep]
+            drc.save_state(ep, drc.PHASE_INFLIGHT, prev, reenter_count=drc.MAX_REENTERS + 1,
+                           state_dir=self._sd())
+            drc._recover_locked(ep, repo=self.repo, state_dir=self._sd(), send_page=pages)
+        subs = [s for s, _b in pages.calls]
+        self.assertTrue(all(s.startswith("delivery-rebase RE-ENTER CAP") for s in subs), subs)
+        k = self._keys(pages)
+        self.assertEqual(len(k), 3)
+        self.assertNotEqual(k[0], k[1])
+        self.assertEqual(k[0], k[2])
 
 
 class PublicWrapperLockTests(_RepoFixture):

@@ -43,7 +43,7 @@ posture; don't-reclaim-because-someone-might-dispatch is not.
 - Watcher-side smell test: a build over 2× the warm expectation is still legit
   wall-clock IF a recent reclaim explains it. Check for a reclaim signal before
   reading silence as stall.
-- Not the same as [[feedback_new_delay_is_never_local]] (which is about
+- Not the same as the "a new delay is never local" rule (which is about
   attributing a specific delay to a specific mechanism); this is about the
   substrate-level cache invalidation cost being invisible to non-participants.
 - Artisan's disciplinary commitment: flag-at-reclaim-time when reclaim is within

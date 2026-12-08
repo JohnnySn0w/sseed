@@ -109,8 +109,15 @@ _ALLOWED_KEYS = frozenset({"Enter", "Down"})
 
 # Bottom-anchoring for the RECOVERABLE kinds. Footers of the update picker ("Press enter
 # to continue") and the migration prompt ("Press enter to continue" / "Use ↑/↓ to move,
-# press enter to confirm") — see tools/test_codex_modal.py fixtures.
-_RECOVERABLE_FOOTER_RE = re.compile(r"press enter to (continue|confirm)", re.IGNORECASE)
+# press enter to confirm") — see tools/test_codex_modal.py fixtures. T-7393: codex 0.172
+# composes lowercase key-hint footers instead: "enter continue · esc skip" (update picker)
+# and "enter/esc confirm · ..." / "enter/esc continue · ..." (migration prompt); see the
+# codex172_* fixtures in tools/fixtures/codex_panes.
+_RECOVERABLE_FOOTER_RE = re.compile(
+    r"press enter to (continue|confirm)"
+    r"|^\s*enter continue · esc skip\s*$"
+    r"|^\s*enter/esc (?:confirm|continue) · ",
+    re.IGNORECASE)
 # codex's normal chat-view chrome (prompt box hints + status line). Any of these in the
 # bottom region means the chat view, not a full-screen modal, owns the screen.
 _CODEX_CHROME_MARKERS = ("context left", "? for shortcuts", "esc to interrupt",

@@ -99,6 +99,18 @@ KIND_DISPOSITION = {
     "claude-mcp-server-registration": RETAINED, "seat-claude-settings-env": RETAINED,
     "seat-codex-hook-config": RETAINED,
     "seat-claude-workspace-trust": RETAINED,
+    "seat-claude-settings-merge": RETAINED,  # T-7651: like settings-env
+    "seat-claude-hook-install": RETAINED,  # T-7651 S2: seat-home hook files, like the other seat-config kinds
+    # T-7650: seat bootstrap ops install under the seat home; removal retains them (a removed seat's
+    # home is the operator's to retire), as for the other seat-config kinds above.
+    "seat-claude-onboarding": RETAINED,
+    "seat-git-identity": RETAINED,
+    "seat-manifest-pin-bootstrap": RETAINED,
+    "seat-npm-global-install": RETAINED,
+    "seat-pip-user-install": RETAINED,
+    "seat-profile-line": RETAINED,
+    "seat-user-unit-mask": RETAINED,
+    "seat-venv": RETAINED,
     "mkdir": MKDIR,
     "atomic-write": COVERED, "seat-service-decommission": COVERED,
 }
@@ -123,12 +135,15 @@ MKDIR_DISPOSITION = {
     "chronicle-export.ingested": SHARED,  # shared cross-seat ingested archive
     "chronicle-export.seat": SHARED,      # holds not-yet-ingested transcripts; see MKDIR_RETAIN_REASON
     # T-5986: shared usage history is retained; decommission never deletes accounting evidence.
+    "fleet-usage.root": SHARED,   # T-6810: root-owned 3775 top level; retained, never removed
     "fleet-usage.turns": SHARED,
     "fleet-usage.seat": SHARED,
 }
 
 #: Optional per-id reason for a retained mkdir; ids absent here keep the generic reason.
 MKDIR_RETAIN_REASON = {
+    "fleet-usage.root": "shared fleet usage top level (root:group 3775) holding every seat's ledger; "
+                        "never removed by a seat decommission (T-6810)",
     "chronicle-export.seat": "holds transcripts not yet ingested; removal belongs to the receipt-driven "
                              "prune (T-6118 PR-5), not decommission (data loss, D-2)",
     "fleet-usage.seat": "holds fleet usage history; retention belongs to fleet_usage_ledger prune, "

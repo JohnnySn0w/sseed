@@ -165,5 +165,15 @@ class Cli(unittest.TestCase):
             self.assertEqual(m.main(["--all", "--dry-run"]), 0)
 
 
+class TestHeraldSeat(unittest.TestCase):
+    """T-7520: Herald joins the snapshot-coverage roster (the per-seat timer is a post-merge install)."""
+
+    def test_herald_entry_shape(self):
+        cfg = m.COVERED_SEATS["herald"]
+        self.assertEqual(cfg["user"], "agent_herald")
+        self.assertEqual(cfg["timer"], "pantheon-agent-state-snapshot.timer")
+        self.assertEqual(cfg["repo"], "/home/agent_herald/.local/state/pantheon/agent-state-history")
+
+
 if __name__ == "__main__":
     unittest.main()

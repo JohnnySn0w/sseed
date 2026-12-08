@@ -66,6 +66,13 @@ class FakeReader:
             return None
         return sorted(rows, reverse=True)[:n]
 
+    def list_dir(self, account, path):
+        self.calls.append(("list_dir", account, path))
+        prefix = path.rstrip("/") + "/"
+        children = {p[len(prefix):].split("/", 1)[0]
+                    for p in self.files if p.startswith(prefix)}
+        return sorted(children) if children else None
+
     def read_text_tail(self, account, path, max_bytes):
         self.calls.append(("tail", account, path, max_bytes))
         if path not in self.files:
@@ -388,6 +395,30 @@ class ClassifyCodexTest(unittest.TestCase):
         recs = fx("codex/idle.jsonl")[:1]
         self.assertIs(hi.classify_codex(recs, 2e9).verdict, hi.Verdict.UNKNOWN)
         self.assertIs(hi.classify_codex([None], 2e9).verdict, hi.Verdict.UNKNOWN)
+
+    def test_recent_activity_with_boundary_outside_tail_is_working(self):
+        recs = [next(r for r in fx("codex/idle.jsonl")
+                     if r.get("type") == "event_msg"
+                     and r.get("payload", {}).get("type") == "item_completed")]
+        newest = last_activity(recs, claude=False)
+        reading = hi.classify_codex(recs, newest + 60, quiet_s=600)
+        self.assertIs(reading.verdict, hi.Verdict.WORKING)
+        self.assertIsNone(reading.last_boundary)
+        self.assertIn("outside log window", reading.reason)
+
+    def test_activity_at_quiet_boundary_with_boundary_outside_tail_is_unknown(self):
+        recs = [next(r for r in fx("codex/idle.jsonl")
+                     if r.get("type") == "event_msg"
+                     and r.get("payload", {}).get("type") == "item_completed")]
+        newest = last_activity(recs, claude=False)
+        reading = hi.classify_codex(recs, newest + 600, quiet_s=600)
+        self.assertIs(reading.verdict, hi.Verdict.UNKNOWN)
+
+    def test_recent_session_metadata_without_boundary_is_activity(self):
+        recs = fx("codex/idle.jsonl")[:1]
+        newest = last_activity(recs, claude=False)
+        reading = hi.classify_codex(recs, newest + 60, quiet_s=600)
+        self.assertIs(reading.verdict, hi.Verdict.WORKING)
 
 
 # ------------------------------------------------------------------ locate + read_idle
@@ -1209,11 +1240,59 @@ class ActiveLogMtime(unittest.TestCase):
         absent = hi.resolve_runtime("seat", home=HOME, default="claude-code", account="seat",
                                     reader=FakeReader({f"{PERSONAS}/seat/other.json": (0, "{}")}))
         self.assertEqual((absent.harness, absent.unreadable), ("claude-code", False))
+        missing_persona = hi.resolve_runtime(
+            "seat", home=HOME, default="claude-code", account="seat",
+            reader=FakeReader({f"{PERSONAS}/other/runtime-controller/runtime.json":
+                               (0, runtime_json("codex", self.STARTED))}))
+        self.assertEqual((missing_persona.harness, missing_persona.unreadable),
+                         ("claude-code", False))
+        cleared = hi.resolve_runtime(
+            "seat", home=HOME, default="claude-code", account="seat",
+            reader=FakeReader({f"{PERSONAS}/seat/runtime-controller/runtime.json": (0, "{}")}))
+        self.assertTrue(cleared.unreadable)
         dead = hi.resolve_runtime("seat", home=HOME, default="claude-code", account="seat",
                                   reader=FakeReader({}))
         self.assertTrue(dead.unreadable)
         self.assertTrue(hi.resolve_runtime("seat", home=HOME, default="claude-code",
                                            reader=RaisingReader()).unreadable)
+
+
+class TestClaudeComposerDraftT7868(unittest.TestCase):
+    """T-7868: claude_composer_draft = the log-idle pane is idle EXCEPT a non-empty composer."""
+
+    FIX = Path(__file__).parent / "fixtures" / "t7868" / "herald_collapsed_composer_20261207.txt"
+    FOOT = "  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+
+    def test_collapsed_composer_is_a_draft(self):
+        self.assertTrue(hi.claude_composer_draft(self.FIX.read_text(encoding="utf-8")))
+
+    def test_short_typed_draft_is_a_draft(self):
+        pane = "\n".join(["✻ Brewed for 18s", "─" * 80, "❯ half typed note", "─" * 80, self.FOOT])
+        self.assertTrue(hi.claude_composer_draft(pane))
+
+    def test_empty_composer_is_not_a_draft(self):
+        pane = "\n".join(["✻ Brewed for 18s", "─" * 80, "❯ ", "─" * 80, self.FOOT])
+        self.assertFalse(hi.claude_composer_draft(pane))
+
+    def test_busy_pane_with_text_is_not_a_draft(self):
+        pane = "\n".join(["✻ Working… (12s · esc to interrupt)", "─" * 80, "❯ typed", "─" * 80, self.FOOT])
+        self.assertFalse(hi.claude_composer_draft(pane))
+
+    def test_verdict_for_claude_is_unchanged(self):
+        self.assertEqual(hi.pane_inject_verdict(self.FIX.read_text(encoding="utf-8"), hi.CLAUDE),
+                         (False, "not_injectable"))
+
+
+class TestClaudeDraftIsOursT7868(unittest.TestCase):
+    FIX = Path(__file__).parent / "fixtures" / "t7868" / "herald_collapsed_composer_20261207.txt"
+
+    def test_ours_and_foreign_paste(self):
+        import keep_going as kg
+        pane = self.FIX.read_text(encoding="utf-8")
+        self.assertTrue(hi.claude_draft_is_ours(pane, kg.DEFAULT_PROMPT))
+        foreign = "\n".join(["✻ done", "─" * 80, "❯ [Pasted text #1 +30 lines]", "─" * 80,
+                             "  ⏵⏵ bypass permissions on (shift+tab to cycle)"])
+        self.assertFalse(hi.claude_draft_is_ours(foreign, kg.DEFAULT_PROMPT))
 
 
 if __name__ == "__main__":

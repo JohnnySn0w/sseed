@@ -1016,6 +1016,14 @@ class KnownRecipientsCoverageT2285(unittest.TestCase):
         self.assertIn("watchman", mailbox_mcp._KNOWN_RECIPIENTS)
         self.assertNotIn("watchman", mailbox_mcp._NO_MCP_RECIPIENT)
 
+    def test_herald_is_addressable(self) -> None:
+        """T-7517: Herald (the Bridge; claude seat, mailbox-only) must be addressable through the
+        MCP send path."""
+        import mailbox_mcp
+
+        self.assertIn("herald", mailbox_mcp._KNOWN_RECIPIENTS)
+        self.assertNotIn("herald", mailbox_mcp._NO_MCP_RECIPIENT)
+
     def test_client_facing_enum_regenerates_from_the_set(self) -> None:
         """Implementation note (1) of the ticket, checked rather than assumed.
 

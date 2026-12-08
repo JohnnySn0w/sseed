@@ -135,8 +135,13 @@ EOF
   export PANTHEON_VERIFY_PROC_ROOT="$PROC_FIXTURE"
   # T-4392 2a: hermetic break-glass base (absent by default -> C10 silent).
   export PANTHEON_BREAKGLASS_LIST_BASE="$SBX/breakglass"
+  # T-7487 (review of #2461): hermetic live-harness seam by DEFAULT. Without it every
+  # case reads the running seat's real runtime.json, and the suite goes red on any
+  # seat that is itself on codex fallback (the T-2322 class).
+  mkdir -p "$SBX/personas"
+  export PANTHEON_VERIFY_STATE_ROOT="$SBX/personas"
 }
-teardown_sandbox() { rm -rf "$SBX"; unset PANTHEON_AGENT_ROLE_MAP PANTHEON_BREAKGLASS_LIST_BASE; }
+teardown_sandbox() { rm -rf "$SBX"; unset PANTHEON_AGENT_ROLE_MAP PANTHEON_BREAKGLASS_LIST_BASE PANTHEON_VERIFY_STATE_ROOT SUT_OVERRIDE; }
 # T-4159: verify_startup resolves restart-bound seats through agent_role_map.py.
 # Every case gets a FAKE resolver so the suite never reads the live instance.yaml
 # (which flips recovery/orchestrator to control-plane at their T-3650 commit B). Default:
@@ -169,7 +174,7 @@ run_test() {
   # and not ordinary rot, but a test that never declared the mode it meant.
   # Every case below fixtures a pane into $SBX and therefore means the self path.
   # Say so, rather than inheriting it from whoever happens to run the suite.
-  "$SUT" --self "$@" >"$SBX/stdout" 2>"$SBX/stderr" || actual=$?
+  "${SUT_OVERRIDE:-$SUT}" --self "$@" >"$SBX/stdout" 2>"$SBX/stderr" || actual=$?
   local ok=1
   [[ "$actual" -eq "$expected" ]] || ok=0
   if [[ "$ok" == 1 ]] && declare -f "postcheck_${name}" >/dev/null; then
@@ -292,10 +297,13 @@ preflight_manual_mode_footer_only() { printf '%s' "$MANUAL_MODE_FOOTER_ONLY_PANE
 # T-5465: observed Specialist control-plane idle composer after its Codex runtime
 # returned to the prompt. The Claude-only classifier called this wedged even
 # though the controller, poller, and pane process were all healthy.
+# T-7487 r3: the placeholder is DIM, as codex renders it (real -e captures, e.g.
+# fixtures/codex_panes/codex172_idle_escaped_*). Undimmed text after the glyph is a typed
+# draft, which the composer classifier now (correctly) reads as not idle.
 CODEX_IDLE_PANE=$'• Ran git status --short
   └ (clean)
 
-\033[36m›\033[0m Summarize recent commits
+\033[36m›\033[0m \033[2mSummarize recent commits\033[0m
   \033[2mgpt-5.6-sol high · ~/pantheon-config · Main [default]\033[0m'
 preflight_codex_control_plane_idle() {
   printf '%s' "$CODEX_IDLE_PANE" > "$SBX/pane_text"
@@ -481,6 +489,93 @@ run_test at_boot_never_wedges   0 --agent recovery --at-boot
 run_test at_boot_breakglass_flag 0 --agent recovery --at-boot
 run_test unknown_agent         64 --agent bogus
 
+# --- T-7592 item 1: herald is a static seat; an unlisted persona is DERIVED ---
+preflight_herald_static() { : > "$SBX/capture_fails"; }
+postcheck_herald_static() {
+  grep -q 'pane capture failed/empty for agent_herald-main:0 (as agent_herald)' "$SBX/stdout" \
+    || { echo "  (expected herald -> user agent_herald, pane agent_herald-main:0)"; return 1; }
+  # telegram=1, home, unit are not echoed at runtime: pin them in the static maps.
+  grep -Eq '^declare -A AGENT_TELEGRAM=.*\[herald\]=1[ )]' "$SUT" \
+    || { echo "  (expected AGENT_TELEGRAM[herald]=1)"; return 1; }
+  grep -Eq '\[herald\]=/home/agent_herald[ )]' "$SUT" \
+    || { echo "  (expected AGENT_HOME[herald]=/home/agent_herald)"; return 1; }
+  grep -Eq '\[herald\]=pantheon-runtime-controller@herald\.service[ )]' "$SUT" \
+    || { echo "  (expected AGENT_SERVICE[herald]=pantheon-runtime-controller@herald.service)"; return 1; }
+}
+run_test herald_static 0 --agent herald
+
+# A fake role map that knows a persona the static maps do not: it answers
+# restart-target AND exposes account_persona_map() (loaded by path via runpy).
+# 'nobody-acct' has no passwd entry, so AGENT_HOME falls back to /home/<user>.
+preflight_derived_persona() {
+  : > "$SBX/capture_fails"
+  cat > "$SBX/fake_role_map.py" <<'PYEOF'
+import sys
+def account_persona_map():
+    return {"agent_herald": "herald", "ghostacct": "ghost"}
+if __name__ == "__main__":
+    if sys.argv[1:] == ["restart-target", "ghost"]:
+        print("SUPERVISOR=control-plane\nSERVICE=pantheon-persona-consume@ghost.service\nMODE=user\nPANE=ghost-main:0\nSESSION_UNIT=pantheon-runtime-controller@ghost.service")
+        sys.exit(0)
+    sys.exit(2)
+PYEOF
+}
+postcheck_derived_persona() {
+  grep -q 'pane capture failed/empty for ghost-main:0 (as ghostacct)' "$SBX/stdout" \
+    || { echo "  (expected derived user ghostacct, pane ghost-main:0)"; return 1; }
+  grep -q 'derived seat facts for ghost' "$SBX/stdout" \
+    || { echo "  (expected derived-seat note)"; return 1; }
+  grep -q 'not poller-checked' "$SBX/stdout" \
+    || { echo "  (expected telegram-off note)"; return 1; }
+}
+run_test derived_persona 0 --agent ghost
+
+# Review (T-7592): a hostile PANE / SESSION_UNIT from restart-target must be refused
+# (unknown agent, exit 64), never reach a `bash -c` string. The canary file proves it.
+preflight_derived_hostile_pane() {
+  : > "$SBX/capture_fails"
+  cat > "$SBX/fake_role_map.py" <<PYEOF
+import sys
+def account_persona_map():
+    return {"ghostacct": "ghost"}
+if __name__ == "__main__":
+    if sys.argv[1:] == ["restart-target", "ghost"]:
+        print("SUPERVISOR=control-plane\nSERVICE=x\nMODE=user\nPANE=g';touch $SBX/PWNED;':0\nSESSION_UNIT=pantheon-runtime-controller@ghost.service")
+        sys.exit(0)
+    sys.exit(2)
+PYEOF
+}
+postcheck_derived_hostile_pane() {
+  [[ ! -e "$SBX/PWNED" ]] || { echo "  (hostile pane executed)"; return 1; }
+  grep -q "unknown/undetermined agent" "$SBX/stderr" || { echo "  (expected refusal)"; return 1; }
+}
+run_test derived_hostile_pane 64 --agent ghost
+preflight_derived_hostile_unit() {
+  : > "$SBX/capture_fails"
+  cat > "$SBX/fake_role_map.py" <<PYEOF
+import sys
+def account_persona_map():
+    return {"ghostacct": "ghost"}
+if __name__ == "__main__":
+    if sys.argv[1:] == ["restart-target", "ghost"]:
+        print("SUPERVISOR=control-plane\nSERVICE=x\nMODE=user\nPANE=ghost-main:0\nSESSION_UNIT=u';touch $SBX/PWNED2;':a.service")
+        sys.exit(0)
+    sys.exit(2)
+PYEOF
+}
+postcheck_derived_hostile_unit() {
+  [[ ! -e "$SBX/PWNED2" ]] || { echo "  (hostile unit executed)"; return 1; }
+}
+run_test derived_hostile_unit 64 --agent ghost
+
+# Unknown persona (fake map = exit 2 for everything): still 64, and the message
+# lists known agents including herald.
+postcheck_unknown_agent_lists_herald() {
+  grep -q "herald" "$SBX/stderr" && grep -q "unknown/undetermined agent" "$SBX/stderr" \
+    || { echo "  (expected known-agent list naming herald)"; return 1; }
+}
+run_test unknown_agent_lists_herald 64 --agent bogus
+
 
 # --- T-2210 ---------------------------------------------------------------
 preflight_renderer_dialog_dismissed() { printf '%s' "$RENDERER_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"; }
@@ -558,6 +653,109 @@ postcheck_control_plane_session_unit() {
 }
 run_test control_plane_session_unit    0 --agent recovery
 
+# T-7487: the pane grammar follows the seat's LIVE harness (controller runtime.json,
+# the way mailbox_wake resolves it), not only the static AGENT_HARNESS map. Seam:
+# PANTHEON_VERIFY_STATE_ROOT = the personas dir holding <agent>/runtime-controller/.
+runtime_json() {  # $1=agent $2=harness|raw:<text>
+  local d="$SBX/personas/$1/runtime-controller"; mkdir -p "$d"
+  if [[ "$2" == raw:* ]]; then printf '%s' "${2#raw:}" > "$d/runtime.json"
+  else printf '{"schema":"pantheon-runtime-state/v1","harness":"%s"}' "$2" > "$d/runtime.json"; fi
+  export PANTHEON_VERIFY_STATE_ROOT="$SBX/personas"
+}
+# (a) static-Claude mason failed over to codex: idle codex composer is healthy ...
+preflight_live_codex_idle() { printf '%s' "$WATCHMAN_CODEX_IDLE_PANE" > "$SBX/pane_text"; runtime_json mason codex; }
+run_test live_codex_idle 0 --agent mason --no-dewedge
+# ... and a Claude boot dialog on that pane is NOT dismissed (no Claude keys into codex).
+preflight_live_codex_no_claude_dewedge() { printf '%s' "$BOOT_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"; runtime_json mason codex; }
+postcheck_live_codex_no_claude_dewedge() {
+  if [[ -s "$SBX/sendkeys_args" ]]; then echo "  (violation: sent keys into a live-codex pane)"; return 1; fi
+  grep -q "runs the 'codex' harness" "$SBX/stdout" || { echo "  (expected the foreign-harness refusal)"; return 1; }
+  return 0
+}
+run_test live_codex_no_claude_dewedge 7 --agent mason
+# (b) no / unreadable / unknown runtime.json keeps the claude branch (boot dialog dismissed).
+preflight_live_missing_keeps_claude() { printf '%s' "$BOOT_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"; export PANTHEON_VERIFY_STATE_ROOT="$SBX/personas"; }
+run_test live_missing_keeps_claude 0 --agent mason
+preflight_live_garbage_keeps_claude() { printf '%s' "$BOOT_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"; runtime_json mason 'raw:{not json'; }
+run_test live_garbage_keeps_claude 0 --agent mason
+preflight_live_claude_keeps_claude() { printf '%s' "$BOOT_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"; runtime_json mason claude; }
+run_test live_claude_keeps_claude 0 --agent mason
+# (c) static codex seats unchanged: watchman stays codex with absent / garbage state.
+preflight_live_watchman_garbage() { printf '%s' "$WATCHMAN_CODEX_IDLE_PANE" > "$SBX/pane_text"; runtime_json watchman 'raw:{not json'; }
+run_test live_watchman_garbage 0 --agent watchman --no-dewedge
+preflight_live_codex_agent_refuses() { printf '%s' "$RENDERER_DIALOG" > "$SBX/pane_text"; runtime_json codex codex; }
+run_test live_codex_agent_refuses 7 --agent codex
+
+# T-7487 r2: REAL captured codex 0.172 panes (capture-pane -e) through the codex branch.
+FIX="$(cd "$(dirname "$0")" && pwd)/fixtures/codex_panes"
+codex_fix() {  # $1 = fixture basename
+  cp "$FIX/$1" "$SBX/pane_text"; export PANTHEON_VERIFY_STATE_ROOT="$SBX/personas"; runtime_json mason codex; }
+preflight_r2_titled_wrapped_idle() { codex_fix codex172_watchman_idle_titled_wrapped_escaped_2026-12-02.txt; }
+preflight_r2_hint_row_idle()       { codex_fix codex172_idle_escaped_2026-12-01.txt; }
+preflight_r2_badge_idle()          { codex_fix codex172_mason_idle_badge_split_tag_escaped_2026-12-02.txt; }
+# T-7527: a codex turn in progress is a working seat, not a wedge (was 7 until T-7527).
+preflight_r2_busy_is_working()     { codex_fix codex172_busy_plain_2026-12-01.txt; }
+preflight_r2_modal_not_healthy()   { codex_fix codex172_approval_plain_2026-12-01.txt; }
+run_test r2_titled_wrapped_idle 0 --agent mason --no-dewedge
+run_test r2_hint_row_idle       0 --agent mason --no-dewedge
+run_test r2_badge_idle          0 --agent mason --no-dewedge
+# T-7527 review of #2478: busy is healthy ONLY for a codex harness, with a composer, no dialog;
+# modal and draft win over busy.
+BUSY_ROW='• Working (2s • esc to interrupt)'
+preflight_r3_draft_beats_busy() {
+  codex_fix codex172_draft_escaped_2026-12-01.txt
+  { printf '%s\n' "$BUSY_ROW"; cat "$FIX/codex172_draft_escaped_2026-12-01.txt"; } > "$SBX/pane_text"
+}
+run_test r3_draft_beats_busy 7 --agent mason --no-dewedge
+preflight_r3_modal_beats_busy() {
+  codex_fix codex172_approval_plain_2026-12-01.txt
+  { printf '%s\n' "$BUSY_ROW"; cat "$FIX/codex172_approval_plain_2026-12-01.txt"; } > "$SBX/pane_text"
+}
+run_test r3_modal_beats_busy 7 --agent mason --no-dewedge
+# Footer-only + a stale busy row has no composer: stays wedged (T-6660).
+preflight_r3_footer_only_busy_is_wedged() {
+  codex_fix codex172_busy_plain_2026-12-01.txt
+  printf '%s\n\n  GPT-6.2-Sol high · /tmp/scratch/probe-untrusted · Create hello.txt\n' "$BUSY_ROW" > "$SBX/pane_text"
+}
+run_test r3_footer_only_busy_is_wedged 7 --agent mason --no-dewedge
+# A Claude control-plane seat: a spinner row matches the codex busy row, but busy must not
+# be accepted for a non-codex harness, and a Claude dialog footer must still veto.
+preflight_r3_claude_dialog_under_spinner_is_wedged() {
+  printf '%s\n' '✻ Cogitating… (12s · esc to interrupt)' '' ' Do you want to proceed?' ' ❯ 1. Yes' '   2. No' '' ' Enter to confirm · Esc to cancel' > "$SBX/pane_text"
+  fake_role_map control-plane
+}
+run_test r3_claude_dialog_under_spinner_is_wedged 7 --agent recovery --no-dewedge
+# De-wedge ENABLED: a busy pane reads healthy and no key is ever sent into a working turn.
+postcheck_r2_busy_is_working() {
+  if [[ -s "$SBX/sendkeys_args" ]]; then echo "  (violation: sent keys into a busy codex pane)"; return 1; fi
+  return 0
+}
+run_test r2_busy_is_working     0 --agent mason
+run_test r2_modal_not_healthy   7 --agent mason --no-dewedge
+# Review of #2461: an unsubmitted draft in the codex composer is NOT healthy (it was rc 0
+# through the legacy prompt+footer fall-through).
+preflight_r3_draft_not_healthy()       { codex_fix codex172_draft_escaped_2026-12-01.txt; }
+preflight_r3_badge_draft_not_healthy() { codex_fix codex172_mason_draft_badge_only_row_escaped_2026-12-02.txt; }
+run_test r3_draft_not_healthy       7 --agent mason --no-dewedge
+run_test r3_badge_draft_not_healthy 7 --agent mason --no-dewedge
+# A classifier that cannot run is not a verdict: an idle pane falls through to the legacy
+# check (rc 0), never a false "pane wedged". SUT copy beside a broken codex_composer.
+preflight_r3_classifier_error_falls_through() {
+  local r="$SBX/repo/tools"; mkdir -p "$r"
+  cp "$SUT" "$r/verify_startup.sh"; cp "$(dirname "$SUT")/live_harness.py" "$r/"
+  printf 'raise ImportError("broken on purpose (T-7487 test)")\n' > "$r/codex_composer.py"
+  export SUT_OVERRIDE="$r/verify_startup.sh"
+  codex_fix codex172_idle_escaped_2026-12-01.txt
+}
+run_test r3_classifier_error_falls_through 0 --agent mason --no-dewedge
+# Guard: the default sandbox seam is in force, so a live codex runtime.json cannot leak in.
+preflight_r3_seam_is_hermetic_by_default() {
+  [[ "$PANTHEON_VERIFY_STATE_ROOT" == "$SBX/personas" ]] || echo "SEAM-NOT-SANDBOXED" > "$SBX/seam_flag"
+  printf '%s' "$BOOT_DIALOG" > "$SBX/pane_text"; printf '%s' "$IDLE_PANE" > "$SBX/pane_text_after"
+}
+postcheck_r3_seam_is_hermetic_by_default() { [[ ! -e "$SBX/seam_flag" ]]; }
+run_test r3_seam_is_hermetic_by_default 0 --agent mason
+
 # T-5299: a control-plane seat WITHOUT a Telegram plugin (artisan) gets a session unit from
 # restart-target, which used to be the only "has a poller" signal. The poller probe must
 # stay NOT_APPLICABLE: an ABSENT verdict there leads to poller_escalate killing a healthy
@@ -573,6 +771,86 @@ postcheck_control_plane_no_telegram_is_poller_na() {
   return 0
 }
 run_test control_plane_no_telegram_is_poller_na 0 --agent artisan
+
+# T-6621 R16: between the Consultant hand-move and commit B, codex-daemon.service is retired
+# (inactive) while the static AGENT_SERVICE entry still names it. Pin that this is a SOFT
+# warning only -- never rc 7 -- on the cross-account, --no-dewedge path Gate verification uses.
+echo "=== T-6621 R16: codex retired-daemon service check is SOFT ==="
+setup_sandbox
+fake_role_map none
+printf '%s' "$CODEX_IDLE_PANE" > "$SBX/pane_text"
+cat > "$FAKEBIN/id" <<'EOF'
+#!/bin/bash
+# Force auto mode to see codex as cross-account on every invoking account.
+case "${1:-}" in
+  -un) echo fixture-runner ;;
+  -u)  echo 4242 ;;
+  *)   exec /usr/bin/id "$@" ;;
+esac
+EOF
+chmod +x "$FAKEBIN/id"
+cat > "$FAKEBIN/sudo" <<EOF
+#!/bin/bash
+# Cross-account shim: drop "-n -u <user>" and run the rest as ourselves (PATH shims apply).
+printf '%s\n' "\$*" >> "$SBX/r16_sudo_calls"
+while [[ "\${1:-}" == -* ]]; do case "\$1" in -u) shift 2 ;; *) shift ;; esac; done
+exec "\$@"
+EOF
+chmod +x "$FAKEBIN/sudo"
+cat > "$FAKEBIN/systemctl" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *"is-active"* ]]; then echo inactive; exit 3; fi
+exit 0
+EOF
+chmod +x "$FAKEBIN/systemctl"
+r16_rc=0
+bash "$SUT" --agent codex --no-dewedge >"$SBX/stdout" 2>"$SBX/stderr" || r16_rc=$?
+r16_ok=1
+[[ "$r16_rc" -eq 0 ]] || { echo "  FAIL: expected rc 0, got $r16_rc"; r16_ok=0; }
+grep -q "service pantheon-runtime-controller@codex.service not active (got 'inactive') (SOFT)" "$SBX/stdout" \
+  || { echo "  FAIL: expected the SOFT service WARN"; r16_ok=0; }
+grep -q "=> healthy" "$SBX/stdout" || { echo "  FAIL: expected '=> healthy'"; r16_ok=0; }
+grep -q -- "-n -u codex bash -c" "$SBX/r16_sudo_calls" \
+  || { echo "  FAIL: expected a same-process cross-account sudo probe"; r16_ok=0; }
+if [[ "$r16_ok" == 1 ]]; then echo "  PASS: codex inactive controller (T-6621 B) -> rc 0 + SOFT WARN"; PASS=$((PASS+1)); else cat "$SBX/stdout"; FAIL=$((FAIL+1)); FAILED_TESTS+=("r16_codex_service_soft"); fi
+teardown_sandbox
+
+# Review of #2461 (non-blocking 4): the CROSS-ACCOUNT resolve path Recovery takes for
+# `--agent mason`: runtime.json unreadable to us -> read it via `sudo -n -u mason cat`.
+echo "=== T-7487: cross-account live-harness resolve via sudo ==="
+setup_sandbox
+fake_role_map none
+cp "$FIX/codex172_idle_escaped_2026-12-01.txt" "$SBX/pane_text"
+mkdir -p "$SBX/personas/mason/runtime-controller"
+: > "$SBX/personas/mason/runtime-controller/runtime.json"; chmod 000 "$SBX/personas/mason/runtime-controller/runtime.json"
+cat > "$FAKEBIN/id" <<'IDEOF'
+#!/bin/bash
+case "${1:-}" in
+  -un) echo fixture-runner ;;
+  -u)  echo 4242 ;;
+  *)   exec /usr/bin/id "$@" ;;
+esac
+IDEOF
+chmod +x "$FAKEBIN/id"
+cat > "$FAKEBIN/sudo" <<SUDOEOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$SBX/xa_sudo_calls"
+while [[ "\${1:-}" == -* ]]; do case "\$1" in -u) shift 2 ;; *) shift ;; esac; done
+if [[ "\${1:-}" == cat && "\${2:-}" == */runtime.json ]]; then
+  printf '{"schema":"pantheon-runtime-state/v1","harness":"codex"}'; exit 0
+fi
+exec "\$@"
+SUDOEOF
+chmod +x "$FAKEBIN/sudo"
+xa_rc=0
+bash "$SUT" --agent mason --no-dewedge >"$SBX/stdout" 2>"$SBX/stderr" || xa_rc=$?
+xa_ok=1
+[[ "$xa_rc" -eq 0 ]] || { echo "  FAIL: expected rc 0 (codex idle via the sudo-read harness), got $xa_rc"; xa_ok=0; }
+grep -q -- "-n -u agent_sub1 cat .*runtime.json" "$SBX/xa_sudo_calls" \
+  || { echo "  FAIL: expected the runtime.json read through sudo -n -u agent_sub1 cat (mason's account)"; xa_ok=0; }
+if [[ "$xa_ok" == 1 ]]; then echo "  PASS: cross-account runtime.json read via sudo -> codex branch"; PASS=$((PASS+1)); else cat "$SBX/stdout"; FAIL=$((FAIL+1)); FAILED_TESTS+=("xa_live_harness_sudo"); fi
+chmod 600 "$SBX/personas/mason/runtime-controller/runtime.json" 2>/dev/null
+teardown_sandbox
 
 echo "=== T-2210: every seat is addressable ==="
 for a in recovery orchestrator specialist archivist mason artisan codex watchman; do

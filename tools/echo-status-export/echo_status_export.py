@@ -1400,11 +1400,16 @@ def verify_export(directory: str, max_age_s: float, owner: str = "claude") -> tu
     return VERIFY_OK, f"ok: fresh ({int(age)} s), owner {owner}, not a symlink"
 
 
-# T-4337 label-hold counters (crates/echo/src/status.rs MetricsRollup).
+# T-4337 label-hold counters (crates/echo/src/status.rs MetricsRollup), then
+# the echo T-6937 stale-tail counters (stt_tail_dropped_count / stt_tail_total_count
+# is the drop rate; per-reason detail stays available via --key). A boot from a
+# daemon older than T-6937 lacks the stt_tail keys and shows "-".
 DEFAULT_BOOT_KEYS = (
     "metrics.stt_label_final_count",
     "metrics.stt_label_held_count",
     "metrics.stt_label_hold_max_ms",
+    "metrics.stt_tail_total_count",
+    "metrics.stt_tail_dropped_count",
 )
 _MAX_KEY = re.compile(r"(?:^|_)max(?:_|$)")
 

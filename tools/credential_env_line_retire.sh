@@ -9,6 +9,7 @@
 #   23 mention count, 24 show-environment failed, 25 unit carries var,
 #   26 rollback path exists/unusable, 30 pre-mv verification failed.
 set -euo pipefail
+set +x
 export LC_ALL=C
 umask 077
 G=/usr/bin/grep
@@ -18,11 +19,11 @@ die() { echo "STOP: $2" >&2; exit "$1"; }
 ENVF=""; VARNAME=""; RB=""; OWNER=""; UNIT=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --env-file) ENVF=${2-}; shift 2 ;;
-    --var)      VARNAME=${2-}; shift 2 ;;
-    --rollback) RB=${2-}; shift 2 ;;
-    --owner)    OWNER=${2-}; shift 2 ;;
-    --unit)     UNIT=${2-}; shift 2 ;;
+    --env-file) [ $# -ge 2 ] || die 10 "missing value for --env-file"; ENVF=$2; shift 2 ;;
+    --var)      [ $# -ge 2 ] || die 10 "missing value for --var"; VARNAME=$2; shift 2 ;;
+    --rollback) [ $# -ge 2 ] || die 10 "missing value for --rollback"; RB=$2; shift 2 ;;
+    --owner)    [ $# -ge 2 ] || die 10 "missing value for --owner"; OWNER=$2; shift 2 ;;
+    --unit)     [ $# -ge 2 ] || die 10 "missing value for --unit"; UNIT=$2; shift 2 ;;
     *) die 10 "unknown argument" ;;
   esac
 done
@@ -42,6 +43,14 @@ cnt_l() { $G -ac '' -- "$1" || true; }
 [ "$(cnt_e "$PAT" "$ENVF")" = 1 ] || die 22 "assignment count in env file is not exactly 1"
 [ "$(cnt_f "$VARNAME" "$ENVF")" = 1 ] \
   || die 23 "name appears on other lines (comment, indent or suffix)"
+# The file is bash-sourced. Refuse a target assignment that continues onto another
+# physical line: removing only its first line would leave active shell syntax behind.
+$G -aE -- "$PAT" "$ENVF" | bash -n >/dev/null 2>&1 \
+  || die 22 "assignment is not one self-contained bash line"
+ASSIGNHEX=$($G -aE -- "$PAT" "$ENVF" | tail -c2 | od -An -tx1 | tr -d ' \n')
+case "$ASSIGNHEX" in
+  *5c|5c0a) die 22 "assignment ends in a backslash continuation" ;;
+esac
 
 if [ -n "$UNIT" ]; then
   UENV=$(systemctl --user show-environment) || die 24 "systemctl --user show-environment failed"
@@ -63,7 +72,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TMP=$(mktemp "$ENVF.retire.XXXXXX")
+TMP=$(mktemp "$ENVF.retire.XXXXXX") || die 30 "could not create temporary file"
 ( set -C; : > "$RB" ) || die 26 "could not create rollback file exclusively"
 RB_MADE=1
 

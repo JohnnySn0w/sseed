@@ -10,7 +10,9 @@ import builtins
 import dataclasses
 import json
 import os
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -509,8 +511,8 @@ class MailboxReaderTests(unittest.TestCase):
         out = mailbox_reader(FakeCommandRunner(edit_facl(good_scripts(), HUB, fn("zzz")))).observe()
         self.assertEqual(out.status, "gap")
         self.assertTrue(any("unmodelled" in g for g in out.gaps), out.gaps)
-        # a VALID value, sticky included, is not judged (sticky semantics are out of scope)
-        out = mailbox_reader(FakeCommandRunner(edit_facl(good_scripts(), HUB, fn("--t")))).observe()
+        # a VALID non-sticky value is modelled and attested (sticky: see StickyOwnMaildirTests, T-6836)
+        out = mailbox_reader(FakeCommandRunner(edit_facl(good_scripts(), HUB, fn("-s-")))).observe()
         self.assertEqual((out.status, out.gaps), ("attested", ()))
 
     def test_mailbox_reader_consistent_effective_suffix_is_attested(self) -> None:
@@ -618,6 +620,48 @@ class CredentialReaderTests(unittest.TestCase):
         out = reader.observe(["A", "B", "C"])
         self.assertEqual(out.status, "observed")
         self.assertEqual([(r.ref_id, r.status) for r in out.refs], [("A", "granted"), ("B", "not-granted"), ("C", "unmapped")])
+
+    def test_from_binding_maps_declared_proxy_refs(self) -> None:
+        """T-6792: ref_map comes from the manifest's declared proxy_ref; mapped+granted attests, mapped+not-granted
+        and unmapped fall back (ORG-107 s4: no live lease at install time is normal, never a refusal)."""
+        import tempfile as _tf
+        import yaml as _yaml
+
+        raw = _t._manifest_dict()
+        base = {"kind": "bearer-token", "provider": "broker", "owner": ACCOUNT, "scope": ["x"],
+                "rotation": {"strategy": "s", "revoke": "r"}}
+        raw["roles"]["recovery"]["credential_refs"] = [
+            dict(base, id="a/granted", proxy_ref="cred:svc/one"),
+            dict(base, id="a/held", proxy_ref="cred:svc/two"),
+            dict(base, id="a/unmapped"),
+        ]
+        with _tf.TemporaryDirectory() as d:
+            mp = Path(d) / "instance.yaml"
+            mp.write_text(_yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            binding = _pim.Manifest.load(mp).binding("recovery")
+        proxy = FakeProxy(self, good_script())
+        with enabled():
+            reader = la.CredentialGrantReader.from_binding(
+                SEAT, binding, socket_path=proxy.path, timeout_s=2.0, clock=lambda: NOW,
+                uid_lookup=lambda _a: PROXY_UID,
+            )
+        out = reader.observe(["a/granted", "a/held", "a/unmapped"])
+        self.assertEqual(
+            [(r.ref_id, r.status) for r in out.refs],
+            [("a/granted", "granted"), ("a/held", "not-granted"), ("a/unmapped", "unmapped")],
+        )
+        verdicts = {
+            t: ev.judge_action(f"operator.credential.{t}", t, ev.LiveAttestEvidence(mailbox=None, credential=out),
+                               persona="recovery", account=ACCOUNT).verdict
+            for t in ("a/granted", "a/held", "a/unmapped")
+        }
+        self.assertEqual(verdicts, {"a/granted": ev.VERDICT_SATISFIED, "a/held": ev.VERDICT_FALLBACK,
+                                    "a/unmapped": ev.VERDICT_FALLBACK})
+
+    def test_from_binding_is_still_dark_by_default(self) -> None:
+        binding = _pim.PersonaBinding("r", "recovery", ACCOUNT, "claude")
+        with self.assertRaises(la.LiveAttestDisabled):
+            la.CredentialGrantReader.from_binding(SEAT, binding)
 
     def test_credential_reader_expired_grant_is_not_granted(self) -> None:
         proxy = FakeProxy(self, good_script(grants=[grant(expires=PAST)]))
@@ -1269,6 +1313,76 @@ class ProductionIsolationTests(unittest.TestCase):
                 if hit:
                     offenders.append(str(path.relative_to(REPO)))
         self.assertEqual(offenders, [])
+
+
+def _flag_block(text, path, flags, owner=OWNER):
+    """Insert a `# flags:` header into the one getfacl block for `path` (real `getfacl -p` shape)."""
+    head = f"# file: {path}\n# owner: {owner}\n# group: x\n"
+    assert head in text, path
+    return text.replace(head, head + f"# flags: {flags}\n")
+
+
+class StickyOwnMaildirTests(unittest.TestCase):
+    """T-6836: a sticky bit on the seat's OWN new/ makes the claim rename EPERM (silent non-delivery); the attest must not read attested."""
+
+    def observe(self, own_flags=None, sibling_flags=None):
+        scripts = good_scripts()
+        for who, flags in (("recovery", own_flags or {}), ("consultant", sibling_flags or {})):
+            for sub, fl in flags.items():
+                edit_facl(scripts, HUB, lambda t, sub=sub, fl=fl, who=who: _flag_block(t, f"{HUB}/{who}{sub}", fl), who)
+        with enabled():
+            return mailbox_reader(FakeCommandRunner(scripts)).observe()
+
+    def test_sticky_on_own_new_is_a_gap_with_claim_message(self) -> None:
+        out = self.observe(own_flags={"/new": "--t"})
+        self.assertEqual(out.status, "gap")
+        self.assertIn(f"{HUB}/recovery/new: sticky bit set on own new/ (claim rename refused; mail silently not delivered)", out.gaps)
+        self.assertTrue(out.gaps[0].startswith(f"{HUB}/recovery/new:"), out.gaps)  # front block, ahead of any clip
+
+    def test_sticky_on_own_tmp_or_root_does_not_block_the_claim(self) -> None:
+        # only new/ is the claim's rename source dir; the shared acl_is_exact does not read sticky (germinate parity)
+        out = self.observe(own_flags={"": "--t", "/tmp": "--t"})
+        self.assertEqual((out.status, out.gaps), ("attested", ()))
+
+    def test_sticky_with_seat_account_as_owner_is_not_a_sticky_gap(self) -> None:
+        paths = tuple(f"{HUB}/recovery{sub}" for sub in ("", "/new", "/tmp"))
+        text = "\n".join(_flag_block(facl(p, owner=ACCOUNT), p, "--t", owner=ACCOUNT) for p in paths)
+        kw = dict(member_ok=True, members=(ACCOUNT, PEER_ACCOUNT), own_paths=paths,
+                  own_parsed=la.parse_getfacl(text), own_sticky=la.sticky_paths(text), siblings={"consultant": ((f"{HUB}/consultant",), la.parse_getfacl(facl(f"{HUB}/consultant")))})
+        _status, gaps = la.classify_mailbox(account=ACCOUNT, owner=ACCOUNT, **kw)
+        self.assertFalse(any("sticky" in g for g in gaps), gaps)
+        _status, gaps = la.classify_mailbox(account=ACCOUNT, owner=OWNER, **kw)  # control: a non-owner seat is blocked
+        self.assertTrue(any("sticky bit set on own new/" in g for g in gaps), gaps)
+
+    def test_sticky_on_a_sibling_maildir_is_not_a_gap(self) -> None:
+        out = self.observe(sibling_flags={"": "--t", "/new": "--t", "/tmp": "--t"})
+        self.assertEqual((out.status, out.gaps), ("attested", ()))
+
+    def test_setgid_without_sticky_is_unchanged(self) -> None:
+        out = self.observe(own_flags={"": "-s-", "/new": "-s-", "/tmp": "-s-"})
+        self.assertEqual((out.status, out.gaps), ("attested", ()))
+
+    @unittest.skipUnless(shutil.which("getfacl"), "getfacl not installed")
+    def test_real_getfacl_sticky_dir_parses_sticky(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            plain, sticky = Path(d, "plain"), Path(d, "sticky")
+            for p, mode in ((plain, 0o2770), (sticky, 0o3770)):
+                p.mkdir()
+                os.chmod(p, mode)
+            out = subprocess.run([shutil.which("getfacl"), "-p", str(plain), str(sticky)],
+                                 capture_output=True, text=True, check=True).stdout
+        parsed = la.parse_getfacl(out)
+        self.assertEqual(la.sticky_paths(out), frozenset({str(sticky)}))
+        self.assertFalse(any("sticky" in e for e in parsed.values()))  # the shared parser is unchanged
+        self.assertFalse(parsed[str(sticky)].get("unmodelled"))
+
+    def test_sticky_paths_reads_flags_per_file_header(self) -> None:
+        def text(*pairs):
+            return "".join(f"# file: {p}\n# owner: o\n# group: g\n# flags: {f}\nuser::rwx\n\n" for p, f in pairs)
+
+        got = la.sticky_paths(text(("/a", "-s-"), ("/b", "--t"), ("/c", "-st"), ("/d", "---"), ("/e", "xyz")))
+        self.assertEqual(got, frozenset({"/b", "/c"}))
+        self.assertEqual(la.sticky_paths("# flags: --t\n"), frozenset())  # no header: nothing to attribute
 
 
 if __name__ == "__main__":

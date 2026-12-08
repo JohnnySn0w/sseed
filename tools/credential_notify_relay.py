@@ -9,12 +9,20 @@ Design contract (cadence SOP sop/standard/cadence-fired-remediation-design.md):
 * effectiveness signal: a Telegram send succeeded;
 * bound: two consecutive ineffective fires suppress further attempts, with ONE escalation
   (non-zero exit -> OnFailure) on the transition into suppression;
-* state gate: while suppressed the relay re-probes (new spool entries, or 60 minutes since the
-  last attempt).  A re-probe success ends the episode; a re-probe failure stays quiet (exit 0);
+* state gate: while suppressed the relay re-probes (new immediate-class spool entries, or 60
+  minutes since the last attempt).  Digest-class arrivals do not trigger freshness.  A re-probe
+  success ends the episode; a re-probe failure stays quiet (exit 0);
 * every other failure (corrupt state, unreadable spool or audit, lock, state write) escalates
   once per condition, tracked by per-condition markers in the state file (a condition clears only
   after CLEAR_AFTER consecutive clean cycles, so a flapping fault does not page on every flip),
   then logs quietly;
+* automatic grants (``grant_issued``, decision ``auto``) are NOT sent one by one: they accumulate in
+  the spool and go out as ONE terse digest (per seat and credential: count, first and last time),
+  daily at DIGEST_HOUR_UTC, or early when DIGEST_FLUSH_BOUND are pending.  Everything else
+  (approvals, outcomes, value reflections, rejection reports, audit failures, escalations) stays
+  immediate.  The producer's filename suffix (``<ns>-<seq>-<event>.json``) classifies a record
+  before it is read, so a deep digest backlog can never starve an urgent entry; a file whose
+  content event disagrees with its suffix is rejected;
 * the relay degrades per record: a spool entry that fails read, validation or render is
   quarantined (renamed ``<name>.rejected`` inside the spool), reported once by name and reason,
   and never blocks the rest.  A rejection is not a send failure.
@@ -30,7 +38,7 @@ import secrets
 import stat
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -45,6 +53,9 @@ MAX_FILE_BYTES = 16 * 1024
 MAX_AUDIT_SCAN = 8 * 1024 * 1024
 MAX_FILES = 100
 MAX_MESSAGE_CHARS = 3500
+DIGEST_HOUR_UTC = 14         # fixed UTC: the first fire at or after this hour sends the daily digest
+DIGEST_FLUSH_BOUND = 150     # pending auto grants that force an early digest ("something unusual")
+DIGEST_MAX_READ = 1000       # auto-grant files read per digest; the rest ride the next fire
 FAILURE_BOUND = 2
 DELAYED_S = 15 * 60
 REPROBE_S = 60 * 60
@@ -54,13 +65,16 @@ REJECTED_SUFFIX = ".rejected"
 # Mirrors of the producer (tools/credential_proxy.py).  The relay is not a policy gate: it must
 # accept everything the proxy can emit.  tools/test_credential_notify_relay.py pins these to the
 # producer's source (every plane= emit site, ASK_CAP_S, the _notify event names).
-PLANES = frozenset({"data", "runs", "telegram", "github", "acquisition"})
+PLANES = frozenset({"data", "runs", "telegram", "github", "acquisition", "verification"})
 MAX_TTL_S = 72 * 3600
 
+_EVENT_SUFFIX_RE = re.compile(r"-([a-z_]+)\.json\Z")
 _SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REF_RE = re.compile(r"^(?:cred|tmpl):[a-z0-9][a-z0-9-]{0,47}/[a-z0-9][a-z0-9-]{0,47}\Z")
 _REQ_RE = re.compile(r"^r_[0-9a-f]{32}\Z")
 _GRANT_RE = re.compile(r"^g_[0-9a-f]{24}\Z")
+_KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
+_TIERS = ("reserved", "agent-managed")
 _BASE_KEYS = {"schema", "event", "seat", "cred", "decision", "ttl_s", "reason", "ts"}
 _REFLECTION_KEYS = {
     "schema", "event", "seat", "cred", "grant_id", "above_bar", "side", "plane",
@@ -68,7 +82,9 @@ _REFLECTION_KEYS = {
 }
 _EVENT_KEYS = {
     "grant_issued": _BASE_KEYS | {"grant_id"},
-    "approval_pending": _BASE_KEYS | {"request_id", "quarantined"},
+    # T-7740 (a): tier/kind are optional, so this relay accepts a proxy that sends them (notify_approval_tier)
+    # and one that does not, whichever is deployed first.
+    "approval_pending": _BASE_KEYS | {"request_id", "quarantined", "tier", "kind"},
     "approval_granted": _BASE_KEYS | {"request_id", "grant_id"},
     "approval_denied": _BASE_KEYS | {"request_id"},
     "value_reflected": _REFLECTION_KEYS,
@@ -105,6 +121,7 @@ class Delivery:
     audit_offset: int | None = None
     rejected: tuple[Rejection, ...] = ()
     notes_delivered: bool = False
+    is_digest: bool = False
 
 
 def _fresh_state(audit_path: Path) -> dict:
@@ -129,6 +146,7 @@ def _fresh_state(audit_path: Path) -> dict:
         "suppressed_seen": [],
         "suppressed_audit_end": 0,
         "stuck_rejected": [],
+        "last_digest": None,
     }
 
 
@@ -144,6 +162,8 @@ def _load_state(path: Path) -> dict | None:
         return None
     except (OSError, UnicodeError, ValueError) as exc:
         raise SourceError(f"invalid relay state: {exc}", "state_corrupt") from None
+    if isinstance(data, dict):
+        data.setdefault("last_digest", None)     # a state written before the digest existed
     expected = set(_fresh_state(Path("/nonexistent")))
     if (not isinstance(data, dict) or set(data) != expected or data.get("schema") != SCHEMA_STATE
             or type(data.get("consecutive_failures")) is not int or data["consecutive_failures"] < 0
@@ -157,6 +177,7 @@ def _load_state(path: Path) -> dict | None:
             or not isinstance(data.get("notes"), list)
             or not all(isinstance(n, str) for n in data["notes"])
             or not _is_num(data.get("suppressed_at")) or not _is_num(data.get("last_attempt"))
+            or not _is_num(data.get("last_digest"))
             or not isinstance(data.get("suppressed_seen"), list)
             or not all(isinstance(n, str) for n in data["suppressed_seen"])
             or type(data.get("suppressed_audit_end")) is not int):
@@ -198,7 +219,7 @@ def _valid_doc(doc: object) -> dict:
     event = doc["event"]
     allowed = _EVENT_KEYS[event]
     optional = {
-        "approval_pending": {"quarantined"},
+        "approval_pending": {"quarantined", "tier", "kind"},
         "value_reflected": {"template"},
     }.get(event, set())
     required = allowed - optional
@@ -228,10 +249,14 @@ def _valid_doc(doc: object) -> dict:
             or type(doc.get("ttl_s")) is not int or not 0 < doc["ttl_s"] <= MAX_TTL_S
             or not isinstance(doc.get("reason"), str) or not doc["reason"]
             or len(doc["reason"]) > 200
-            or ("quarantined" in doc and not isinstance(doc["quarantined"], bool))):
+            or ("quarantined" in doc and not isinstance(doc["quarantined"], bool))
+            or ("tier" in doc and doc["tier"] not in _TIERS)
+            or ("kind" in doc and (not isinstance(doc["kind"], str) or not _KIND_RE.match(doc["kind"])))):
         raise SourceError("bad notify fields")
-    expected_decision = "auto" if event == "grant_issued" else "ask" if event == "approval_pending" else "operator"
-    if doc["decision"] != expected_decision:
+    expected_decision = "ask" if event == "approval_pending" else "operator"
+    if event != "grant_issued" and doc["decision"] != expected_decision:
+        raise SourceError("bad notify decision")
+    if event == "grant_issued" and not doc["decision"]:
         raise SourceError("bad notify decision")
     if "request_id" in doc and (not isinstance(doc["request_id"], str) or not _REQ_RE.match(doc["request_id"])):
         raise SourceError("bad request id")
@@ -264,17 +289,28 @@ def _read_entry(path: Path) -> Entry:
     return Entry(path, current.st_dev, current.st_ino, doc)
 
 
-def _read_entries(spool_dir: Path) -> tuple[list[Entry], list[Rejection], list[str]]:
-    """Valid entries, per-entry rejections, and every *.json name seen.  One bad entry never aborts."""
-    # os.scandir raises on a missing, non-directory or unreadable spool; Path.glob swallows those
-    # (Python 3.12), which would leave the relay silently blind.
-    try:
-        with os.scandir(spool_dir) as listing:
-            paths = sorted(spool_dir / item.name for item in listing if item.name.endswith(".json"))
-    except OSError as exc:
-        raise SourceError(f"unreadable spool: {type(exc).__name__}: {exc}", "spool_unreadable") from None
+def _filename_event(name: str) -> str | None:
+    match = _EVENT_SUFFIX_RE.search(name)
+    return match.group(1) if match else None
+
+
+def _is_digest_name(name: str) -> bool:
+    return _filename_event(name) == "grant_issued"
+
+
+def _read_classified(path: Path, digest: bool) -> Entry:
+    """Read one entry and require its content event to agree with its filename class."""
+    entry = _read_entry(path)
+    event = entry.doc["event"]
+    suffix = _filename_event(path.name)
+    if suffix != event or digest != (event == "grant_issued"):
+        raise SourceError("filename and event disagree")
+    return entry
+
+
+def _read_paths(paths: list[Path], digest: bool) -> tuple[list[Entry], list[Rejection]]:
     entries, rejections = [], []
-    for path in paths[:MAX_FILES]:
+    for path in paths:
         try:
             lst = os.lstat(path)
             ident: tuple[int, int] | None = (lst.st_dev, lst.st_ino)
@@ -283,12 +319,35 @@ def _read_entries(spool_dir: Path) -> tuple[list[Entry], list[Rejection], list[s
         except OSError:
             ident = None
         try:
-            entries.append(_read_entry(path))
+            entries.append(_read_classified(path, digest))
         except SourceError as exc:
             rejections.append(Rejection(path, _safe(exc, 100), ident))
         except Exception as exc:  # noqa: BLE001 - nothing one record does may abort the cycle
             rejections.append(Rejection(path, f"read failed: {type(exc).__name__}", ident))
-    return entries, rejections, [path.name for path in paths[:MAX_FILES]]
+    return entries, rejections
+
+
+def _read_entries(spool_dir: Path) -> tuple[list[Entry], list[Rejection], list[str], list[str]]:
+    """Immediate-class entries, their rejections, their names, and the pending digest-class names.
+
+    Digest-class (``*-grant_issued.json``) files are only listed here, never read: a digest backlog
+    costs nothing on a fire that sends no digest, and cannot starve an urgent entry.  One bad
+    entry never aborts."""
+    # os.scandir raises on a missing, non-directory or unreadable spool; Path.glob swallows those
+    # (Python 3.12), which would leave the relay silently blind.
+    try:
+        with os.scandir(spool_dir) as listing:
+            paths = sorted(spool_dir / item.name for item in listing if item.name.endswith(".json"))
+    except OSError as exc:
+        raise SourceError(f"unreadable spool: {type(exc).__name__}: {exc}", "spool_unreadable") from None
+    immediate = [path for path in paths if not _is_digest_name(path.name)][:MAX_FILES]
+    digest_names = [path.name for path in paths if _is_digest_name(path.name)]
+    entries, rejections = _read_paths(immediate, False)
+    return entries, rejections, [path.name for path in immediate], digest_names
+
+
+def _read_digest(spool_dir: Path, digest_names: list[str]) -> tuple[list[Entry], list[Rejection]]:
+    return _read_paths([spool_dir / name for name in digest_names[:DIGEST_MAX_READ]], True)
 
 
 def _safe(value: object, limit: int = 200) -> str:
@@ -310,6 +369,8 @@ def _pending_message(entry: Entry, now: float) -> str:
     rid = doc["request_id"]
     flag = ("quarantined: true (asked after a value-reflection hit; nothing is automatic until you decide)\n"
             if doc.get("quarantined") else "")
+    if "tier" in doc or "kind" in doc:
+        flag += f"tier: {doc.get('tier', 'unknown')} (kind: {doc.get('kind', 'unknown')})\n"
     return (
         f"CREDENTIAL APPROVAL NEEDED{_delay(doc, now)}\n"
         f"seat: {doc['seat']}\ncredential: {doc['cred']}\nTTL: {doc['ttl_s']}s\n"
@@ -325,18 +386,61 @@ def _outcome_message(entry: Entry, now: float) -> str:
             f"credential: {doc['cred']}\nrequest: {doc['request_id']}\nreason: {_safe(doc['reason'])}")
 
 
-def _auto_message(entries: list[Entry], now: float) -> str:
-    lines = [f"Credential proxy FYI: {len(entries)} automatic grants"]
-    for entry in entries:
-        doc = entry.doc
-        lines.append(f"- {doc['seat']}: {doc['cred']}, TTL {doc['ttl_s']}s, {doc['grant_id']}"
-                     f"{_delay(doc, now)} — {_safe(doc['reason'], 100)}")
-    return "\n".join(lines)
+def _grant_message(entry: Entry, now: float) -> str:
+    """Keep a defensive non-auto grant individual once a due digest read encounters it."""
+    doc = entry.doc
+    return (f"Credential grant issued{_delay(doc, now)}\nseat: {doc['seat']}\n"
+            f"credential: {doc['cred']}\ndecision: {_safe(doc['decision'], 40)}\n"
+            f"grant: {doc['grant_id']}\nreason: {_safe(doc['reason'])}")
 
 
 def _telegram_units(message: str) -> int:
     """Telegram's text bound is measured in UTF-16 code units, not Python code points."""
     return len(message.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _stamp(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%m-%d %H:%MZ")
+
+
+def _digest_message(entries: list[Entry], early: bool) -> str:
+    """One terse message: a header, then one line per (seat, cred).  No per-grant lines, no reasons."""
+    groups: dict[tuple[str, str], list[float]] = {}
+    for entry in entries:
+        key = (_safe(entry.doc["seat"], 64), _safe(entry.doc["cred"], 100))
+        groups.setdefault(key, []).append(_parse_ts(entry.doc["ts"]))
+    stamps = [t for times in groups.values() for t in times]
+    header = (f"Credential proxy digest: {len(entries)} automatic grants, "
+              f"{_stamp(min(stamps))} to {_stamp(max(stamps))}{' (early flush)' if early else ''}")
+    ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+    lines = [f"{seat} {cred}: {len(times)}, {_stamp(min(times))} to {_stamp(max(times))}"
+             for (seat, cred), times in ordered]
+
+    def compose(shown: int) -> str:
+        body = [header] + [f"- {line}" for line in lines[:shown]]
+        if shown < len(lines):
+            rest = sum(len(times) for _, times in ordered[shown:])
+            body.append(f"(+{len(lines) - shown} more groups, {rest} grants)")
+        return "\n".join(body)
+
+    for shown in range(len(lines), -1, -1):
+        message = compose(shown)
+        if _telegram_units(message) <= MAX_MESSAGE_CHARS:
+            return message
+    return header[:MAX_MESSAGE_CHARS]
+
+
+def _digest_reason(now: float, last_digest: float | None, pending: int, hour: int) -> str | None:
+    """"daily", "early" or None: is a digest of the ``pending`` auto grants due at ``now``?"""
+    if pending <= 0:
+        return None
+    day_start = now - now % 86400
+    window = day_start + hour * 3600
+    # Any successful digest earlier in this UTC day (including an early flush) closes this day's
+    # daily window.  Reaching the early-flush bound again remains an independent trigger below.
+    if now >= window and (last_digest is None or last_digest < day_start):
+        return "daily"
+    return "early" if pending >= DIGEST_FLUSH_BOUND else None
 
 
 def _reflection_message(entry: Entry, now: float) -> str:
@@ -431,21 +535,9 @@ def _deliveries(entries: list[Entry], failures: list[dict], audit_offset: int, s
     for entry in entries:
         if entry.doc["event"] in ("approval_granted", "approval_denied"):
             render(entry, _outcome_message)
-    batch: list[Entry] = []
-    for entry in (e for e in entries if e.doc["event"] == "grant_issued"):
-        try:
-            candidate = batch + [entry]
-            if batch and _telegram_units(_auto_message(candidate, now)) > MAX_MESSAGE_CHARS:
-                out.append(Delivery(_auto_message(batch, now), tuple(batch)))
-                batch = [entry]
-            else:
-                _auto_message([entry], now)
-                batch = candidate
-        except Exception as exc:  # noqa: BLE001
-            rejects.append(Rejection(entry.path, f"render failed: {type(exc).__name__}",
-                                     (entry.device, entry.inode)))
-    if batch:
-        out.append(Delivery(_auto_message(batch, now), tuple(batch)))
+    for entry in entries:
+        if entry.doc["event"] == "grant_issued":
+            render(entry, _grant_message)
     skip_line = f"\naudit: {skipped} malformed line(s) skipped" if skipped else ""
     if failures:
         kinds = ", ".join(_safe(doc.get("reason", "unknown"), 40) for doc in failures[:20])
@@ -520,7 +612,7 @@ def _attach_notes(out: list[Delivery], notes: list[str]) -> list[Delivery]:
     first = out[0]
     joined = f"{first.message}\n\n{block}"
     if _telegram_units(joined) <= MAX_MESSAGE_CHARS:
-        return [Delivery(joined, first.entries, first.audit_offset, first.rejected, True)] + out[1:]
+        return [replace(first, message=joined, notes_delivered=True)] + out[1:]
     return [Delivery(f"CREDENTIAL NOTIFY RELAY NOTICE\n{block}", notes_delivered=True)] + out
 
 
@@ -556,7 +648,7 @@ def _finish(state: dict, persist: Callable[[], None], problems: dict[str, str]) 
 
 
 def _cycle(*, spool_dir: Path, audit_path: Path, state_path: Path, send: Callable[[str], bool],
-           now: float, state: dict, writable: bool = True) -> int:
+           now: float, state: dict, writable: bool = True, digest_hour: int | None = None) -> int:
     def persist() -> None:
         if writable:
             _save_state(state_path, state)
@@ -565,8 +657,18 @@ def _cycle(*, spool_dir: Path, audit_path: Path, state_path: Path, send: Callabl
     entries: list[Entry] = []
     rejections: list[Rejection] = []
     names: list[str] = []
+    digest_names: list[str] = []
+    digest_entries: list[Entry] = []
+    reason: str | None = None
     try:
-        entries, rejections, names = _read_entries(spool_dir)
+        entries, rejections, names, digest_names = _read_entries(spool_dir)
+        reason = _digest_reason(now, state["last_digest"], len(digest_names),
+                                DIGEST_HOUR_UTC if digest_hour is None else digest_hour)
+        if reason:
+            digest_candidates, digest_rejects = _read_digest(spool_dir, digest_names)
+            digest_entries = [entry for entry in digest_candidates if entry.doc["decision"] == "auto"]
+            entries += [entry for entry in digest_candidates if entry.doc["decision"] != "auto"]
+            rejections += digest_rejects
     except SourceError as exc:
         problems[exc.cond] = str(exc)
     failures: list[dict] = []
@@ -578,11 +680,14 @@ def _cycle(*, spool_dir: Path, audit_path: Path, state_path: Path, send: Callabl
             failures, audit_offset, audit_identity, skipped, _more = _audit_failures(audit_path, state)
         except SourceError as exc:
             problems.setdefault(exc.cond, str(exc))
-    stuck = set(state["stuck_rejected"]) & set(names)
+    stuck = set(state["stuck_rejected"]) & (set(names) | set(digest_names))
     state["stuck_rejected"] = sorted(stuck)
     rejections = [item for item in rejections if item.path.name not in stuck]
     deliveries, render_rejects = _deliveries(entries, failures, audit_offset, skipped, now)
     rejections += [item for item in render_rejects if item.path.name not in stuck]
+    if digest_entries:
+        deliveries.append(Delivery(_digest_message(digest_entries, reason == "early"),
+                                   tuple(digest_entries), is_digest=True))
     notes = list(state["notes"]) if writable else []
     if state["suppressed"]:
         if not deliveries and not rejections:
@@ -642,6 +747,10 @@ def _cycle(*, spool_dir: Path, audit_path: Path, state_path: Path, send: Callabl
             _enter_suppressed(state, now, names, audit_offset)
             persist()
             return 1
+        if delivery.is_digest:
+            # A sent-but-unconsumed digest must remain retryable.  Mark its window complete only
+            # after every source inode is consumed successfully.
+            state["last_digest"] = now
         for rej in delivery.rejected:
             try:
                 _quarantine(rej)
@@ -686,7 +795,7 @@ def _safe_message(message: str) -> str:
 
 
 def _run_cycle(*, spool_dir: Path, audit_path: Path, state_path: Path,
-               send: Callable[[str], bool], now: float) -> int:
+               send: Callable[[str], bool], now: float, digest_hour: int | None = None) -> int:
     state: dict | None = None
     try:
         try:
@@ -706,7 +815,8 @@ def _run_cycle(*, spool_dir: Path, audit_path: Path, state_path: Path,
         except OSError as exc:
             write_error = exc
         rc = _cycle(spool_dir=spool_dir, audit_path=audit_path, state_path=state_path,
-                    send=send, now=now, state=state, writable=write_error is None)
+                    send=send, now=now, state=state, writable=write_error is None,
+                    digest_hour=digest_hour)
         if write_error is not None:
             # No marker can persist, so the relay cannot remember it escalated: it keeps exiting 1
             # every fire.  That is the operator-staring case.  It sends no state-write Telegram
@@ -722,8 +832,8 @@ def _run_cycle(*, spool_dir: Path, audit_path: Path, state_path: Path,
 
 
 def run_once(*, spool_dir: Path, audit_path: Path, state_path: Path,
-             send: Callable[[str], bool], now: float) -> int:
-    """Run one serialized, bounded relay cycle; overlapping timer fires defer."""
+             send: Callable[[str], bool], now: float, digest_hour: int | None = None) -> int:
+    """Run one serialized cycle with bounded content reads but unbounded directory enumeration/sort."""
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = state_path.with_name(f".{state_path.name}.lock")
@@ -744,7 +854,7 @@ def run_once(*, spool_dir: Path, audit_path: Path, state_path: Path,
         except BlockingIOError:
             return 0
         return _run_cycle(spool_dir=spool_dir, audit_path=audit_path, state_path=state_path,
-                          send=send, now=now)
+                          send=send, now=now, digest_hour=digest_hour)
     finally:
         os.close(lock_fd)
 
@@ -766,12 +876,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spool-dir", type=Path, default=DEFAULT_SPOOL)
     parser.add_argument("--audit-path", type=Path, default=DEFAULT_AUDIT)
     parser.add_argument("--state-path", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--digest-hour", type=int, choices=range(24), default=None, metavar="0-23",
+                        help=f"UTC hour of the daily auto-grant digest (default {DIGEST_HOUR_UTC})")
     args = parser.parse_args(argv)
     if not args.deliver:
         print("credential-notify-relay: refusing unflagged run; pass --deliver", file=sys.stderr)
         return 64
     return run_once(spool_dir=args.spool_dir, audit_path=args.audit_path, state_path=args.state_path,
-                    send=_send_production, now=datetime.now(timezone.utc).timestamp())
+                    send=_send_production, now=datetime.now(timezone.utc).timestamp(),
+                    digest_hour=args.digest_hour)
 
 
 if __name__ == "__main__":

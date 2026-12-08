@@ -714,5 +714,163 @@ class HealthCollectorSeam(Rig):
         self.assertIn("'not_measured': 1", line)
 
 
+class StuckDeliverySignal(Rig):
+    """T-6782: a delivery past its cap fails the unit EVERY cycle (report.errors -> EXIT_PARTIAL), and a
+    clone far behind while delivery owns ahead commits does too. Operators mirror the controller's own:
+    >= for push_failures, > for rebase_retries and reenter_count."""
+
+    def _episode(self, **delivery):
+        failing = lambda argv: SimpleNamespace(returncode=1, stdout="", stderr="nope")
+        for _ in range(3):
+            self.drop_sample()
+        self.cycle(filer=failing)
+        path = es.store_path(f"{qpd.DETECTOR}:recovery", self.state)
+        doc = es._load(path, f"{qpd.DETECTOR}:recovery")
+        (ep,) = doc["episodes"].values()
+        ep["delivery"].update(delivery)
+        es._save(path, doc)
+        return ep["episode_id"]
+
+    def _set_state(self, eid, **top):
+        path = es.store_path(f"{qpd.DETECTOR}:recovery", self.state)
+        doc = es._load(path, f"{qpd.DETECTOR}:recovery")
+        doc["episodes"][eid].update(top)
+        es._save(path, doc)
+
+    def _reenter(self, eid, n):
+        from tools import delivery_rebase_controller as drc
+        drc.save_state(eid, drc.PHASE_INFLIGHT, "a" * 40, reenter_count=n, state_dir=self.state / "delivery-rebase")
+
+    def _stuck_errors(self, rep):
+        return [e for e in rep.errors if "stuck delivery" in e]
+
+    def _run(self):
+        return self.cycle(filer=lambda argv: SimpleNamespace(returncode=1, stdout="", stderr="nope"))
+
+    def test_push_failures_at_cap_fails_unit_naming_episode_and_counter(self):
+        eid = self._episode(push_failures=es.MAX_PUSH_FAILURES_BEFORE_PAGE)
+        rep = self._run()
+        self.assertEqual(rep.exit_code, run.EXIT_PARTIAL)
+        (err,) = self._stuck_errors(rep)
+        self.assertIn(eid, err)
+        self.assertIn("push_failures", err)
+
+    def test_push_failures_below_cap_is_ok(self):
+        self._episode(push_failures=es.MAX_PUSH_FAILURES_BEFORE_PAGE - 1)
+        rep = self._run()
+        self.assertEqual((rep.exit_code, self._stuck_errors(rep)), (run.EXIT_OK, []))
+
+    def test_rebase_retries_over_cap_fails_unit_but_at_cap_is_ok(self):
+        eid = self._episode(rebase_retries=es.MAX_REBASE_RETRIES)
+        rep = self._run()
+        self.assertEqual((rep.exit_code, self._stuck_errors(rep)), (run.EXIT_OK, []))
+        path = es.store_path(f"{qpd.DETECTOR}:recovery", self.state)
+        doc = es._load(path, f"{qpd.DETECTOR}:recovery")
+        doc["episodes"][eid]["delivery"]["rebase_retries"] = es.MAX_REBASE_RETRIES + 1
+        es._save(path, doc)
+        rep = self._run()
+        self.assertEqual(rep.exit_code, run.EXIT_PARTIAL)
+        (err,) = self._stuck_errors(rep)
+        self.assertIn(eid, err)
+        self.assertIn("rebase_retries", err)
+
+    def test_reenter_count_over_cap_fails_unit_but_at_cap_is_ok(self):
+        from tools import delivery_rebase_controller as drc
+        eid = self._episode()
+        self._reenter(eid, drc.MAX_REENTERS)
+        rep = self._run()
+        self.assertEqual((rep.exit_code, self._stuck_errors(rep)), (run.EXIT_OK, []))
+        self._reenter(eid, drc.MAX_REENTERS + 1)
+        rep = self._run()
+        self.assertEqual(rep.exit_code, run.EXIT_PARTIAL)
+        (err,) = self._stuck_errors(rep)
+        self.assertIn(eid, err)
+        self.assertIn("reenter_count", err)
+
+    def test_unreadable_controller_state_fails_unit(self):
+        eid = self._episode()
+        d = self.state / "delivery-rebase"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{eid}.json").write_text("{not json")
+        rep = self._run()
+        self.assertEqual(rep.exit_code, run.EXIT_PARTIAL)
+        self.assertIn(f"episode {eid}: delivery-rebase state unreadable (StateCorruptionError)", rep.errors)
+
+    def test_resolved_or_pushed_episode_with_leftover_counters_gives_no_error(self):
+        from tools import delivery_rebase_controller as drc
+        for phase, state in ((es.PUSHED, es.EMITTED), (es.NONE, es.RESOLVED)):
+            with self.subTest(phase=phase, state=state):
+                eid = self._episode(push_failures=9, rebase_retries=9, phase=phase)
+                self._set_state(eid, state=state)
+                self._reenter(eid, drc.MAX_REENTERS + 3)
+                rep = self._run()
+                self.assertEqual((rep.exit_code, self._stuck_errors(rep)), (run.EXIT_OK, []))
+                for p in (self.state / "delivery-rebase").glob("*.json"):
+                    p.unlink()
+                self.tearDown_state()
+
+    def tearDown_state(self):
+        import shutil
+        shutil.rmtree(self.state / "episode-store", ignore_errors=True)
+
+    # -- behind-while-owning-ahead
+    def _owns_ahead(self):
+        for _ in range(3):
+            self.drop_sample()
+        down = lambda repo: es.PushResult(ok=False, detail="network down")
+        self.cycle(pusher=down)
+        self.assertEqual(git("rev-list", "--count", "origin/main..HEAD", cwd=self.fx.repo).stdout.strip(), "1")
+
+    def _behind(self, n):
+        for i in range(n):
+            self.fx.peer_advance(f"p{i}")
+
+    def _down(self, **kw):
+        return self.cycle(pusher=lambda repo: es.PushResult(ok=False, detail="network down"), **kw)
+
+    def test_owns_ahead_and_behind_over_n_fails_unit_with_real_count(self):
+        self._owns_ahead()
+        self._behind(3)
+        with mock.patch.object(run, "BEHIND_ERROR_THRESHOLD", 2):
+            rep = self._down()
+        self.assertEqual(rep.exit_code, run.EXIT_PARTIAL)
+        self.assertIn("clone 3 behind while delivery owns ahead commits", rep.errors)
+
+    def test_owns_ahead_and_behind_exactly_n_is_ok(self):
+        self._owns_ahead()
+        self._behind(2)
+        with mock.patch.object(run, "BEHIND_ERROR_THRESHOLD", 2):
+            rep = self._down()
+        self.assertFalse([e for e in rep.errors if "behind" in e])
+
+    def test_behind_check_still_runs_on_last_known_origin_when_fetch_fails(self):
+        self._owns_ahead()
+        self._behind(3)
+        self.cycle(pusher=lambda repo: es.PushResult(ok=False, detail="x"))  # fetch real: origin/main known
+        git("remote", "set-url", "origin", str(self.fx.root / "gone.git"), cwd=self.fx.repo)
+        with mock.patch.object(run, "BEHIND_ERROR_THRESHOLD", 2):
+            rep = self._down(fetch=False)
+        (err,) = [e for e in rep.errors if "behind while delivery" in e]
+        self.assertIn("clone 3 behind", err)
+        self.assertIn("fetch failed", err)
+        self.assertIn("last-known", err)
+
+    def test_not_owns_ahead_skips_the_behind_check(self):
+        self.fx.peer_advance("p0")
+        self.fx.peer_advance("p1")
+        with mock.patch.object(run, "BEHIND_ERROR_THRESHOLD", 0):
+            rep = self.cycle()
+        self.assertEqual(rep.exit_code, run.EXIT_OK)
+        self.assertFalse([e for e in rep.errors if "behind" in e])
+
+    def test_default_threshold_is_50_and_read_through_the_git_port(self):
+        self.assertEqual(run.BEHIND_ERROR_THRESHOLD, 50)
+        repo = Path("/nonexistent")
+        mk = lambda n: SimpleNamespace(_git=lambda *a, cwd=None: SimpleNamespace(returncode=0, stdout=f"{n}\n", stderr=""))
+        rep = run.Report()
+        self.assertIsNone(run._behind_error(rep, repo, mk(50)))
+        self.assertEqual(run._behind_error(rep, repo, mk(51)), "clone 51 behind while delivery owns ahead commits")
+
+
 if __name__ == "__main__":
     unittest.main()

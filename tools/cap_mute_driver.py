@@ -96,7 +96,7 @@ MAX_CAP_MUTE_HOURS = float(os.environ.get("CAP_MUTE_MAX_HOURS", str(24 * 8)))  #
 # the alias of the canonical `codex` persona, so both the detector record and mute
 # readers key that seat as `codex`; Watchman is independently canonical.
 FLEET_PERSONAS: tuple[str, ...] = (
-    "orchestrator", "specialist", "recovery", "archivist", "mason", "artisan", "codex", "watchman",
+    "orchestrator", "specialist", "recovery", "archivist", "mason", "artisan", "codex", "watchman", "herald",
 )
 CODEX_PERSONAS = frozenset({"codex", "watchman"})
 REPO_ROOT = Path(__file__).resolve().parents[1]

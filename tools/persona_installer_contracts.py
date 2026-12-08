@@ -46,6 +46,8 @@ OperationKind = Literal[
     "seat-service-enable-observe",
     "seat-service-decommission",
     "seat-claude-settings-env",
+    "seat-claude-settings-merge",
+    "seat-claude-hook-install",
     "seat-codex-hook-config",
     "seat-runtime-residue-quarantine",
     "seat-claude-workspace-trust",
@@ -68,6 +70,15 @@ OperationKind = Literal[
     "codex-standing-instructions-override-check",
     "claude-mcp-server-check",
     "claude-mcp-server-registration",
+    # T-7650: seat bootstrap ops (tools/persona_installer_bootstrap.py)
+    "seat-npm-global-install",
+    "seat-profile-line",
+    "seat-git-identity",
+    "seat-claude-onboarding",
+    "seat-pip-user-install",
+    "seat-user-unit-mask",
+    "seat-venv",
+    "seat-manifest-pin-bootstrap",
 ]
 
 
@@ -96,6 +107,13 @@ class OperationFailed(InstallerError):
 # in provenance so the digest the operator approves covers them. Lexical check:
 # symlinks are not resolved.
 ALLOWED_TARGET_ROOTS_KEY = "allowed_target_roots"
+# T-6810: manifest-derived pin "<root>|<owner>|<group>|<mode>" for the one exact mkdir that may BE the
+# fleet-usage top level (never an allowed root). Verified against the manifest by _pinned_roots_refusal.
+FLEET_USAGE_ROOT_PIN_KEY = "fleet_usage_root_pin"
+# T-7783: the cap on persona_installer.claude_config.base.env keys. Lives here (not in the claude_config module)
+# so the host_control planner can size its claude-config residue bucket from it without importing a
+# persona_installer submodule (test_host_control_import_closure).
+CLAUDE_CONFIG_MAX_ENV_KEYS = 8
 
 
 def _canonical_json(value: Any) -> str:
@@ -154,6 +172,8 @@ class ExecutionContext:
     # containment before each write. Empty means "none supplied": a backend
     # that needs them (LocalHostBackend) fails closed.
     allowed_roots: tuple[str, ...] = ()
+    # T-6810: manifest-verified exact-entry pins (see FLEET_USAGE_ROOT_PIN_KEY); empty means none.
+    pinned_entries: tuple[str, ...] = ()
 
 
 EXECUTION_CONTEXT_ALL_IN_ONE = ExecutionContext("all-in-one")

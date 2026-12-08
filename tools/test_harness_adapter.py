@@ -563,6 +563,31 @@ class TestClaudeTranslations(unittest.TestCase):
         self.assertEqual(two.status, "authentication-loss")
         self.assertEqual(two.pattern_id, "login-required")
 
+    def test_claude_fresh_boot_no_credential_pane_is_authentication_loss(self) -> None:
+        """T-7455: live Mason pane (empty credential): login-timeout banner plus
+        the 'Not logged in' status line, against an empty booting baseline."""
+        adapter = ClaudeHarnessAdapter(
+            "orchestrator", claude_home=Path("/tmp/fake-claude-home"),
+            launch=_claude_launch_config({}),
+        )
+        pane = (Path(__file__).resolve().parent / "fixtures" / "claude_panes"
+                / "claude_no_credential_mason_live_2026-12-02.txt").read_text(encoding="utf-8")
+        status_only = pane.replace("● Login reached its time limit · Please run /login", "")
+        baseline = _post_start_sample("", 0)
+        for label, text in (("full", pane), ("status-only", status_only)):
+            with self.subTest(label=label):
+                one = adapter.assess_post_start_readiness(
+                    harness="claude", profile="interactive-subscription", baseline=baseline,
+                    samples=(_post_start_sample(text, 1),),
+                )
+                two = adapter.assess_post_start_readiness(
+                    harness="claude", profile="interactive-subscription", baseline=baseline,
+                    samples=(_post_start_sample(text, 1), _post_start_sample(text + " ", 2)),
+                )
+                self.assertNotEqual(one.status, "authentication-loss")
+                self.assertEqual(two.status, "authentication-loss")
+                self.assertEqual(two.cause, "claude-authentication-loss")
+
     def test_claude_interactive_completion_observer_uses_fresh_statusline_boundary_without_raw_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2019,9 +2044,10 @@ class LifecycleSourceResolutionTest(unittest.TestCase):
             "mason": "mason.md",
             "artisan": "artisan.md",
             "watchman": "watchman.md",
+            "herald": "herald-codex.md",  # T-7593: codex compat layer over the T-7517 pack (herald.md)
         }
         self.assertEqual({binding["persona"] for binding in bindings.values()}, set(expected))
-        self.assertEqual(len(bindings), 8)
+        self.assertEqual(len(bindings), 9)
 
         with tempfile.TemporaryDirectory() as tmp:
             for role, binding in bindings.items():

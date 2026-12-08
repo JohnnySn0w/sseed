@@ -29,6 +29,10 @@ RULED (Recovery, T-5653 D15): the symlink guard. ``acl.converge`` runs
 ONLY two argv changes. ``path_type`` (the row-4 stat, no new argv) types a subject so
 ``RootHelper`` refuses a symlink before any path-taking actuation.
 
+T-7730 (argv change, lead-approved): ``account.ensure``'s useradd gains ``-K HOME_MODE=<m> -K UMASK=<0777&~m>`` before
+``--home-dir``, ``m`` being the manifest's declared mode for the account's home path, so ``--create-home`` yields a
+home of EXACTLY that mode on any host and the planner's same-plan precondition for the home stays exact.
+
 RULED (Recovery, T-5657 D15): the ancestor walk. ``path_stat`` runs the SAME row-4 stat on
 every ancestor of a path subject; no new argv template. The one new operand value is
 ``/``, accepted only by the walk-only ``_ancestor_path`` (the subject validator ``_path``
@@ -129,7 +133,25 @@ class SimulatedSubstratePort:
             self.load(state)
 
     def get(self, subject: str) -> Any:
-        return copy.deepcopy(self.state["subjects"].get(subject))
+        value = self.state["subjects"].get(subject)
+        if value is None and subject.startswith("acl:"):
+            value = self._base_acl_of_created(subject.split(":", 1)[1])
+        return copy.deepcopy(value)
+
+    def _base_acl_of_created(self, path: str) -> Any:
+        """T-7640: ``getfacl`` answers a path's BASE ACL the moment the path exists. The Sim knows a path exists
+        only when a same-run create put an ``owner_mode:`` / ``dir:`` value there (the same modelled-existence
+        rule as ``path_stat``), so only then does an unset ``acl:`` read the base ACL of that mode; otherwise None,
+        as before (an unlisted path is NOT asserted present, so an ACL-only path stays unobserved here)."""
+
+        stats = self.state["path_stats"]
+        if path in stats:  # an explicit override wins, exactly as in path_stat (None = absent)
+            return None if stats[path] is None else {"entries": F.base_acl(stats[path][3])}
+        for kind in ("owner_mode", "dir"):
+            v = self.state["subjects"].get(f"{kind}:{path}")
+            if isinstance(v, dict) and "mode" in v:
+                return {"entries": F.base_acl(v["mode"])}
+        return None
 
     def put(self, subject: str, value: Any) -> None:
         if value is None:
@@ -167,11 +189,18 @@ class SimulatedSubstratePort:
         return out
 
     def snapshot(self) -> dict[str, Any]:
-        # Shape divergence (T-2920 U3b review): this returns every subject, so ``passwd:*``
-        # carries ``locked``; HostSubstratePort.snapshot does NOT (no shadow enumeration,
-        # Recovery D15). RootHelper.preflight reads only uid/gid/home/shell, so both serve it;
-        # invariants.evaluate over a HOST snapshot would see HS1 drift (``after`` has locked).
-        return copy.deepcopy(self.state["subjects"])
+        # Shape divergence (T-2920 U3b review; narrowed by T-7731): this returns every subject.
+        # HostSubstratePort.snapshot has no shadow ENUMERATION (Recovery D15), so unmanaged ``passwd:*`` carry
+        # no ``locked`` there; but MANAGED accounts now carry locked/linger/member on the host port too
+        # (keyed ``observe`` overlay), so a re-plan after apply is a no-op. RootHelper.preflight reads
+        # only uid/gid/home/shell, so both serve it.
+        out = copy.deepcopy(self.state["subjects"])
+        for subject in list(out):  # T-7640: for owner_mode:/dir: paths ``snapshot`` mirrors ``get``'s base ACL; ``get`` ALSO answers it for a ``path_stats``-only path, which ``snapshot`` does not
+            if subject.startswith(("owner_mode:", "dir:")):
+                acl = f"acl:{subject.split(':', 1)[1]}"
+                if acl not in out and (base := self._base_acl_of_created(acl.split(":", 1)[1])) is not None:
+                    out[acl] = base
+        return out
 
     def dump(self) -> dict[str, Any]:
         return copy.deepcopy(self.state)
@@ -194,7 +223,28 @@ def _exact_mode(mode: str) -> str:
     return mode.zfill(5)
 
 
-def apply_argv(r: Resolved, *, staged_source: str | None = None, create: bool = False) -> list[list[str]]:
+def home_mode(mode: Any) -> str:
+    """T-7730: a declared home mode -> its canonical 4-digit octal string; ValueError unless octal with no bits
+    outside 0777 (the home's mode is pinned into useradd, which takes no setuid/sticky bits)."""
+
+    if not isinstance(mode, str) or not re.fullmatch(r"[0-7]{3,4}", mode) or int(mode, 8) & ~0o777:
+        raise ValueError(f"home mode {mode!r} is not an octal mode within 0777")  # ArgvGap at the root boundary
+    return mode.zfill(4)
+
+
+def home_mode_keys(mode: str) -> list[str]:
+    """T-7730: the useradd ``-K`` pair that makes ``--create-home`` produce EXACTLY ``mode``, whatever the host's
+    login.defs say. HOME_MODE needs shadow >= 4.8: an older useradd rejects the unknown ``-K`` key and exits 3, so
+    account creation FAILS CLOSED there (after groupadd; the engine rolls back). UMASK = 0777 & ~mode is redundancy,
+    not a fallback. Note useradd exits 0 even when it cannot chown the new home (a warning only), so the planned
+    ``owner_mode.set`` on the home, whose precondition is exactly this created state, is load-bearing."""
+
+    m = int(home_mode(mode), 8)
+    return ["-K", f"HOME_MODE={m:04o}", "-K", f"UMASK={0o777 & ~m:04o}"]
+
+
+def apply_argv(r: Resolved, *, staged_source: str | None = None, create: bool = False,
+               home_mode: str | None = None) -> list[list[str]]:
     """The fixed argv that converges ``r.subject`` to ``r.after`` on a real host.
 
     ``staged_source`` is a root-owned staging copy whose hash the caller already
@@ -209,9 +259,15 @@ def apply_argv(r: Resolved, *, staged_source: str | None = None, create: bool = 
     if f == "group.ensure":
         return [[GROUPADD, "--gid", str(e["gid"]), name]]
     if f == "account.ensure":
-        uid = str(e["uid"])
-        return [[GROUPADD, "--gid", uid, name],
-                [USERADD, "--uid", uid, "--gid", uid, "--home-dir", e["home"], "--create-home", "--shell", e["shell"], name]]
+        uid, gid = str(e["uid"]), str(F.private_gid(e))  # T-7648: explicit private gid, default uid
+        keys = []  # T-7730: no declared home path (a system/service account) -> today's argv, byte-identical
+        if home_mode is not None:
+            try:
+                keys = home_mode_keys(home_mode)
+            except ValueError as exc:
+                raise ArgvGap(f"{r.subject}: {exc}") from None
+        return [[GROUPADD, "--gid", gid, name],
+                [USERADD, "--uid", uid, "--gid", gid, *keys, "--home-dir", e["home"], "--create-home", "--shell", e["shell"], name]]
     if f == "account.retire":
         return [[USERMOD, "--lock", "--expiredate", "1", name]]
     if f == "group.member":
@@ -405,10 +461,10 @@ OBSERVE_ARGV_TABLE: Final = (
      "T-6622 names what kept a seat LIVE: pid, comm, cgroup/unit", ("active",), "survivors()"),
 )
 
-_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.][A-Za-z0-9@_.-]*$")
-_MODE_RE = re.compile(r"^[0-7]{1,4}$")
-_INT_RE = re.compile(r"^[0-9]+$")
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.][A-Za-z0-9@_.-]*\Z")
+_MODE_RE = re.compile(r"^[0-7]{1,4}\Z")
+_INT_RE = re.compile(r"^[0-9]+\Z")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _REGULAR = frozenset({"regular file", "regular empty file"})
 #: T-2920 U3c review MED-1: the ONLY stat ``%F`` texts the parsers accept. They are the
 #: C-locale strings of gnulib ``file_type()`` (lib/file-type.c, used by coreutils stat) for
@@ -776,7 +832,7 @@ def parse_observation(subject: str, results: Sequence[_Result]) -> Any:
         if ftype not in _REGULAR:
             raise ObservationError(f"{subject}: linger flag is a {ftype}")
         return True
-    if kind == "dir" and ftype != "directory":
+    if kind in ("dir", "owner_mode") and ftype != "directory":  # T-6806: owner_mode is directory-only too
         raise ObservationError(f"{subject}: is a {ftype}, not a directory")
     return {"owner": owner, "group": group, "mode": mode}
 
@@ -841,7 +897,9 @@ def parse_snapshot(results: Sequence[_Result], seat_accounts: frozenset[str] = f
     gid, home and shell; ``_group_collision`` takes gid): ``passwd:*`` carries
     {uid, gid, home, shell} and ``group:*`` carries {gid}. There is no shadow
     enumeration (Recovery D15 redirect of the former row 10), so no ``locked`` here:
-    ``get("passwd:<A>")`` is the only path that reads one account's expiry.
+    ``get("passwd:<A>")`` is the only path that reads one account's expiry. (T-7731: the
+    live port's ``snapshot`` overlays ``locked``/``linger``/``member`` for managed accounts
+    via ``observe``; this parser stays enumeration-only.)
 
     T-5847: with ``seat_accounts``, also ``member:<g>:<a>`` for every observed group and every
     seat account: True when listed in the group's members field OR when the group is the
@@ -920,7 +978,10 @@ def manifest_subjects(manifest: F.Manifest) -> frozenset[str]:
     for p in m.section("paths"):
         out |= {f"owner_mode:{p}", f"acl:{p}"}
     out |= {f"dir:{spec['path']}" for spec in m.section("mailbox_dirs").values()}
-    for spec in m.section("units").values():
+    for uid_, spec in m.section("units").items():
+        if F.is_instance_unit(spec):  # T-7649: no file; only its enablement is observable
+            out.add(f"enabled:{F.instance_unit_name('units', uid_, spec, m.section('units'))}")
+            continue
         out.add(f"file:{spec['path']}")
         if ".d/" not in spec["path"]:
             out.add(f"enabled:{posixpath.basename(spec['path'])}")
@@ -928,6 +989,31 @@ def manifest_subjects(manifest: F.Manifest) -> frozenset[str]:
         out |= {f"file:{spec['path']}" for spec in m.section(section).values()}
     out |= {f"file:{req['path']}" for req in m.doc.get("legacy_requirements") or []}
     return frozenset(out)
+
+
+def enable_read_subjects(manifest: F.Manifest) -> frozenset[str]:
+    """T-7742 / T-7827: the ``enabled:`` subjects that may be READ: units with ``enable: true`` (converge enables them;
+    a seat's instance timer carries it, so retire/unretire act on it). Never a template (``systemctl show`` refuses
+    its name, rc 1) or a static unit (``UnitFileState`` ``static`` is neither enabled nor disabled to
+    ``parse_observation``). The planner's per-subject read and the health1 observer both use this one rule."""
+
+    units = manifest.section("units")
+    out = set()
+    for uid_, spec in units.items():
+        if not spec.get("enable"):
+            continue
+        if F.is_instance_unit(spec):
+            out.add(f"enabled:{F.instance_unit_name('units', uid_, spec, units)}")
+        elif ".d/" not in spec["path"]:
+            out.add(f"enabled:{posixpath.basename(spec['path'])}")
+    return frozenset(out)
+
+
+def readable_subjects(manifest: F.Manifest) -> frozenset[str]:
+    """``manifest_subjects`` minus the ``enabled:`` subjects ``enable_read_subjects`` excludes (T-7827)."""
+
+    enable = enable_read_subjects(manifest)
+    return frozenset(s for s in manifest_subjects(manifest) if not s.startswith("enabled:") or s in enable)
 
 
 # ---------------------------------------------------------------------------
@@ -945,7 +1031,7 @@ def _owner_mode_value(subject: str, value: Any) -> None:
     if (not isinstance(value, dict) or set(value) != {"owner", "group", "mode"}
             or not all(isinstance(value[k], str) for k in value)
             or not (F._NAME_RE.match(value["owner"]) and F._NAME_RE.match(value["group"]))
-            or not re.match(r"^[0-7]{4}$", value["mode"])):
+            or not re.match(r"^[0-7]{4}\Z", value["mode"])):
         raise ArgvGap(f"{subject}: {value!r} is not an owner/group/mode value")
 
 
@@ -975,13 +1061,18 @@ def put_argv(subject: str, current: Any, value: Any, manifest: F.Manifest,
         spec = spec_of("accounts", key)
         if value is None:
             return [] if current is None else rollback_argv(R("account.ensure", subject, None, spec), None)
-        identity = {"uid": spec["uid"], "gid": spec["uid"], "home": spec["home"], "shell": spec["shell"]}
+        identity = {"uid": spec["uid"], "gid": F.private_gid(spec), "home": spec["home"], "shell": spec["shell"]}
         if not isinstance(value, dict) or {k: value.get(k) for k in identity} != identity:
             raise ArgvGap(f"{subject}: {value!r} differs from the manifest identity; no argv converges it")
         argvs: list[list[str]] = []
         cur = current
         if cur is None:
-            argvs += apply_argv(R("account.ensure", subject, value, spec))
+            declared = m.section("paths").get(spec["home"])
+            if declared is not None and not (isinstance(declared, dict) and "mode" in declared):
+                # a DECLARED home must pin a mode; the root boundary never relies on the planner's refusal
+                raise ArgvGap(f"{subject}: home {spec['home']} is declared without a mode; useradd --create-home is never run with a host-default mode")
+            argvs += apply_argv(R("account.ensure", subject, value, spec),
+                                home_mode=declared["mode"] if declared is not None else None)
             cur = {**identity, "locked": False}
         if value.get("locked") and not cur.get("locked"):
             argvs += apply_argv(R("account.retire", subject, value, spec))
@@ -996,6 +1087,8 @@ def put_argv(subject: str, current: Any, value: Any, manifest: F.Manifest,
             if current != value:
                 raise ArgvGap(f"{subject}: exists with {current!r}; no approved argv changes a gid")
             return []
+        if "external" in spec:  # T-7648: reference-only; its creator is not host-substrate
+            raise ArgvGap(f"{subject}: reference-only group created by {spec['external']}; never created here")
         return apply_argv(R("group.ensure", subject, value, spec))
     if kind == "member":
         group, account = key.split(":", 1)
@@ -1030,14 +1123,19 @@ def put_argv(subject: str, current: Any, value: Any, manifest: F.Manifest,
             raise ArgvGap(f"{subject}: linger is True or None")
         return apply_argv(R("linger.enable" if value else "linger.disable", subject, value, spec))
     if kind == "enabled":
-        units = {posixpath.basename(s["path"]): s for s in m.section("units").values() if ".d/" not in s["path"]}
+        units = {}
+        for uid_, s in m.section("units").items():
+            if F.is_instance_unit(s):  # T-7649: keyed by the instance unit name
+                units[F.instance_unit_name("units", uid_, s, m.section("units"))] = s
+            elif ".d/" not in s["path"]:
+                units[posixpath.basename(s["path"])] = s
         if key not in units:
             raise ArgvGap(f"{subject}: not an enableable manifest unit")
         if value not in (True, None):
             raise ArgvGap(f"{subject}: enablement is True or None")
         return apply_argv(R("unit.system.enable", subject, value, units[key]))
     # file:
-    owner = next(((section, s) for section in _FILE_FAMILIES for s in m.section(section).values() if s["path"] == key), None)
+    owner = next(((section, s) for section in _FILE_FAMILIES for s in m.section(section).values() if s.get("path") == key), None)
     if owner is None:
         raise ArgvGap(f"{subject}: not a manifest unit / D-Bus policy / sudoers file (legacy files are verify-only)")
     section, spec = owner
@@ -1133,8 +1231,25 @@ class _LiveSubstrateOps:
         return parse_visudo(self._runner.run(argv))
 
     def snapshot(self) -> dict[str, Any]:  # pragma: no cover - live only (attested nspawn rehearsal)
-        # No ``locked`` on passwd:* (see SimulatedSubstratePort.snapshot): shape divergence.
-        return parse_snapshot([self._runner.run(argv) for argv in snapshot_argv()])
+        # T-7731: the enumeration carries no ``locked`` (no shadow enumeration, Recovery D15), so every managed
+        # account's passwd:/linger:/member:<g>:<a> is overlaid from the keyed ``observe`` (zero new argv; row-2
+        # single-account expiry, linger stat, getent group). A re-plan then sees an applied seat as converged.
+        # Fail closed: an ObservationError propagates, and an account the enumeration and the keyed read
+        # disagree on (vanished or changed between the reads) is refused. Unmanaged passwd:* keep no ``locked``.
+        # member: keeps an explicit None (observed not a member = drift); passwd:/linger: None stays a missing key.
+        out = parse_snapshot([self._runner.run(argv) for argv in snapshot_argv()])
+        for subject in sorted(self._subjects):
+            if not subject.startswith(("passwd:", "linger:", "member:")):
+                continue
+            value = observe(self._runner, subject)
+            if subject.startswith("passwd:"):
+                listed = out.get(subject)
+                seen = None if value is None else {k: v for k, v in value.items() if k != "locked"}
+                if seen != listed:
+                    raise ObservationError(f"{subject}: the keyed read disagrees with the enumeration")
+            if value is not None or subject.startswith("member:"):  # member: None = observed not a member (drift), not could-not-ask
+                out[subject] = value
+        return out
 
     def seat_identity(self, seats: Mapping[str, str], acl_homes: frozenset[str] = frozenset()) -> dict[str, Any]:  # pragma: no cover - live only
         """T-5847: seat members, homes and ACLs for the U2 drift check. The one plain read of

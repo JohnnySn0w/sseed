@@ -170,7 +170,7 @@ class DeliveryReceiptTest(unittest.TestCase):
             event=_event(),
         )
         (self.inbox / ".acks.jsonl").write_text(
-            json.dumps({"id": "m1", "label": "bridge", "pid": 123, "ts_ns": 456}) + "\n",
+            json.dumps({"id": "m1", "label": "agent_herald", "pid": 123, "ts_ns": 456}) + "\n",
             encoding="utf-8",
         )
         inspected = inspect_delivery(receipt)

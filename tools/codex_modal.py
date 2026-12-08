@@ -69,7 +69,9 @@ from typing import Callable
 MAX_MODAL_NAV_ATTEMPTS = 4
 MODAL_NAV_POLL_S = 0.3
 
-_UPDATE_MODAL_NEEDLES = ("Update available!", "Skip until next version")
+# T-7393: codex 0.172 titles the picker "Update available · <cur> → <new>" (the
+# 0.147 "Update available!" lost its "!"), so the needle is the common prefix.
+_UPDATE_MODAL_NEEDLES = ("Update available", "Skip until next version")
 
 _SKIP_UNTIL_NEXT_VERSION_LINE = re.compile(r"^\s*›\s*3\.\s*Skip until next version\s*$")
 
@@ -131,9 +133,18 @@ def dismiss_codex_update_modal(
 # docstring). Neither alone covers every shape (the heading is absent when
 # migration_markdown is set; the menu prompt is absent when the FROM-model
 # has no opt-out) -- OR'd together they cover 3 of the 4 known shapes.
+#
+# T-7393: codex 0.172 dropped "Choose how you'd like Codex to proceed." and
+# composes a key-hint footer at runtime instead: "enter/esc confirm · <ctrl-c>
+# quit" with the opt-out menu, "enter/esc continue · <ctrl-c> quit" without it
+# (model_migration.rs render_ref; the ctrl-c label is platform-rendered, so it
+# is not part of the needle). The footer is drawn in every shape, including the
+# markdown + no-opt-out one that had no detectable text before.
 _MODEL_MIGRATION_MODAL_NEEDLES = (
     "Codex just got an upgrade. Introducing",
     "Choose how you'd like Codex to proceed.",
+    "enter/esc confirm · ",
+    "enter/esc continue · ",
 )
 
 
@@ -141,9 +152,10 @@ def is_codex_model_migration_modal(pane_text: str) -> bool:
     """True iff ``pane_text`` is (one of the detectable shapes of) codex's
     blocking model-migration modal.
 
-    NOT exhaustive by construction: the markdown-body + no-opt-out shape has
-    no compiled-constant text at all (see module docstring) and can never
-    match here -- a documented gap, not a bug.
+    On codex <= 0.147 the markdown-body + no-opt-out shape had no
+    compiled-constant text and could not match (see module docstring). From
+    0.172 every shape draws the "enter/esc ... · " footer, which closes that
+    gap (T-7393).
     """
     return any(needle in pane_text for needle in _MODEL_MIGRATION_MODAL_NEEDLES)
 

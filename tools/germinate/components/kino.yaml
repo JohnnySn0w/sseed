@@ -51,13 +51,13 @@ component:
   steward: orchestrator
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:0041eb74f1e5b8e02d1441dd911b15129ebceb7f42c8ff8cae0d03774dbea028
+  handlers_digest: sha256:dd3e72b43d678b70a81a4e2c3e08b517420f5e79f4fb16eb8587a1e53d41db7f
+  planner_digest: sha256:225719ee7b367fe3fbea5d8b0b504849869fd08ff30f1ddec93f0883f5bffb97
   depends_on: []
   scopes: [system]
   invariant_list_id: org.pantheon.kino/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:2c02b934698416421519672d70876d7d7112ea4b533d1b8b40610de6f3446405
   privilege:
     seat: [kino.adopt-attest, kino.update-advance, kino.update-gate, kino.update-deploy, kino.repair-gate, kino.repair-deploy]
   legs:
@@ -67,7 +67,7 @@ component:
     remove: plan_remove
     repair: plan_repair
     verify:
-      invariant_list_ref: org.pantheon.kino/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.kino/v1@sha256:2c02b934698416421519672d70876d7d7112ea4b533d1b8b40610de6f3446405
   gates:
     - {id: kino-adopt, irreversible: false, note: "records the engine attestation of an already-running kino; changes nothing on the host", approval: {class: operator}}
     - {id: kino-redeploy, irreversible: false, note: "advances the kino checkout and restarts the production kino service on the new revision (or, for the repair leg, redeploys a completed update's previous revision without moving the checkout); rolls back on a post-rsync halt", approval: {class: operator}}

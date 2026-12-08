@@ -92,6 +92,36 @@ def _root_route_argv(command: str) -> list[str]:
 
 DRIVER = "recovery"
 
+def _codex_services() -> list[str]:
+    """T-6621: codex's quiesce units, in STOP order (an unmarked, bespoke binding would give
+    [codex-daemon, poller]). Since commit B marks the seat `supervisor: control-plane`, nothing that can
+    relaunch the runtime may survive the quiesce, so: the consume TIMER first (no new fire),
+    then the consume SERVICE (a fire already in flight; stopping an inactive unit is a no-op),
+    then the runtime controller, then the standalone poller. All are `stop`, never `disable`, so
+    the boot re-arms them. (Other control-plane seats take the handoff_pause path, which stops
+    nothing and relies on the reboot; there is no per-seat consume-timer convention to follow.
+    fleet_reboot has no start side: the reboot restores the units.) Unknown authority stops the
+    union of both shapes."""
+    consume = "pantheon-persona-consume@codex.service"
+    controller = "pantheon-runtime-controller@codex.service"
+    cp = [consume.removesuffix(".service") + ".timer", consume, controller,
+          "codex-telegram-poller.service"]
+    try:
+        binding = agent_role_map.instance_binding("codex")
+    except Exception:  # noqa: BLE001 - unknown authority: stop the union (below)
+        binding = None
+    if isinstance(binding, dict) and isinstance(binding.get("account"), str) and binding["account"]:
+        if binding.get("supervisor") is None:
+            return ["codex-daemon.service", "codex-telegram-poller.service"]
+        if binding.get("supervisor") == "control-plane":
+            return cp
+    # Unreadable / malformed / unrecognised binding: unknown authority. `stop` on an inactive
+    # unit is a no-op, so stop the UNION, relaunchers first (consume timer, consume service,
+    # controller), then the bespoke writer and daemon, then the poller. Stop only, never disable.
+    return [cp[0], consume, controller, "codex-seat-delivery.service", "codex-daemon.service",
+            "codex-telegram-poller.service"]
+
+
 FLEET = {
     "orchestrator": {
         "strategy": "handoff_pause",
@@ -112,6 +142,8 @@ FLEET = {
     "codex": {
         "strategy": "repo_clean",
         "user": "codex",
+        # Static (bespoke) default; quiesce_repo_clean resolves the live units at CALL time via
+        # _codex_services() (T-6621) -- not an import-time instance_binding() snapshot.
         "services": ["codex-daemon.service", "codex-telegram-poller.service"],
         "mode": "user",
     },
@@ -147,6 +179,15 @@ FLEET = {
         "pane": "codex-fallback-main:0",
         "handoff_file": "/home/codex-fallback/HANDOFF.md",
     },
+    # T-7517: Herald, the Bridge (claude, control-plane; Telegram since T-7577); account/pane stay `agent_herald`.
+    "herald": {
+        "strategy": "handoff_pause",
+        "user": "agent_herald",
+        "service": "pantheon-persona-consume@herald.service",
+        "mode": "user",
+        "pane": "agent_herald-main:0",
+        "handoff_file": "/home/agent_herald/HANDOFF.md",
+    },
     "recovery": {
         "strategy": "driver",
         "user": "agent-recovery",
@@ -157,6 +198,7 @@ FLEET = {
 # Non-driver-first, driver last.
 QUIESCE_ORDER = [
     "orchestrator", "specialist", "codex", "archivist", "mason", "artisan", "watchman",
+    "herald",
     "recovery",
 ]
 
@@ -219,7 +261,8 @@ def quiesce_repo_clean(agent: str, cfg: dict, *, run=_run, dry_run: bool,
         return {"agent": agent, "status": OK,
                 "action": "no-op (repo-clean covered by pre-check; daemon restarts on boot)"}
     actions = []
-    for svc in cfg.get("services", []):
+    services = _codex_services() if agent == "codex" else cfg.get("services", [])
+    for svc in services:
         inner = f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {svc}"
         argv = ["sudo", "-n", "-u", cfg["user"], "bash", "-lc", inner]
         if dry_run:

@@ -66,8 +66,7 @@ means you are wedged, not idle. Say so via mailbox and Telegram rather than sitt
   `...recovery-orchestrator-durable-opus-pin-rewedge-loop` (the revert loop + root cause).
 - Detection half generalized in T-1980. Only one agent was affected; the rest of the
   fleet was untouched and correctly still on the subscription-covered model.
-- Related: `reference_auth_liveness_not_process_liveness`,
-  `reference_model_pinned_agent_silent_outage` (memory pins, same wrong-layer-GREEN class).
+- Related class: auth liveness is not process liveness, and a model-pinned agent can fail silently (same wrong-layer-GREEN class).
 
 ## Update 2026-07-24 — a SECOND cap class, the promo-end trigger, and a coverage void
 
@@ -92,7 +91,7 @@ cap class with a different signal shape** and cost ~3.5h of Recovery silence bef
 2. **The trigger can be an external event, not a mistake.** The pin was correct while the
    promo ran; the promo *ending* turned the same `--model claude-fable-5` flag into a
    liability with zero config change on our side. Watch for promo/plan-tier changes as a
-   silent pin-invalidation event. (See `project_fable_bump`: the revert is event-triggered.)
+   silent pin-invalidation event. (The revert is event-triggered.)
 
 3. **The stall precedes the log record.** For class (b), the `model_consent_fallback`
    record only lands *after* the 25–48 min stall — so detecting on the jsonl record is

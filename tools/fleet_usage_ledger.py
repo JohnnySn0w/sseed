@@ -30,6 +30,13 @@ COMMANDS.
           period aggregates merged across every seat's aggregate plus unfolded raw days:
           per-turn n/mean/stddev/min/max, totals, units, usd_est, share of the Claude pool.
   markers [--since T]   the committed change-marker log plus seat/model first-seen markers.
+  idle-drain [--since DATE] [--until DATE] [--max-gap SECONDS] [--min-rise PCT]
+          flags intervals between consecutive gate readings (turns/<seat>/readings-<day>.jsonl,
+          T-7807) where seven_day or five_hour ROSE while the fleet's Claude turn rows in the
+          interval has no turn row whose span [ts - duration, ts] overlaps it (the server-side
+          idle-drain pattern, T-7409). Evidence, not proof: turn rows are lossy. Fleet-wide;
+          resets, over-long gaps and intervals older than turn-row coverage are skipped.
+          Reports only: exit 0 always.
   Every command takes --json and --now (epoch seconds, for reproducible output).
   The period store, its merge math and its alignment are documented in tools/fleet_usage_agg.py.
 
@@ -93,6 +100,8 @@ MIN_PRUNE_DAYS = 8  # never prune inside the current seven_day window
 AGG_FILE = "aggregate-v1.json"
 AGG_LOCK_FILE = ".aggregate-v1.lock"
 AGG_TMP_PREFIX = ".aggregate-v1."
+# T-7807: gate-reading history files (tools/fleet_usage_readings.py) share the seat dir.
+READINGS_PREFIX = "readings-"
 
 # T-4536 review F1: `.` and `..` are refused (a seat name is a path component under turns/).
 # Review N4: anchored with \Z, not $ (Python's $ also matches before a trailing newline, JS's
@@ -310,8 +319,10 @@ class ReadResult:
 
 
 def is_reserved_name(name: str) -> bool:
-    """The seat's aggregate, its lock and its temp files (T-5962)."""
-    return name in (AGG_FILE, AGG_LOCK_FILE) or name.startswith(AGG_TMP_PREFIX)
+    """The seat's aggregate, its lock and its temp files (T-5962), and the gate-reading
+    history files (T-7807), which are not turn rows."""
+    return (name in (AGG_FILE, AGG_LOCK_FILE) or name.startswith(AGG_TMP_PREFIX)
+            or name.startswith(READINGS_PREFIX))
 
 
 def _day_of_file(name: str) -> date | None:
@@ -749,6 +760,24 @@ def _cmd_share(args) -> int:
     return 0
 
 
+def _prune_readings(args, out: dict, today) -> None:
+    """T-7807: drop gate-reading history older than max(RETENTION_DAYS, --older-than-days).
+    Never fatal: the turn-row prune above has already run and decides the exit code."""
+    out["readings"] = {"deleted" if args.commit else "would_delete": [], "error": None}
+    try:
+        rd = _readings()
+        seat_dir = Path(args.dir) / "turns" / args.seat
+        if not seat_dir.is_dir() or seat_dir.is_symlink():
+            return
+        today = today or datetime.now(timezone.utc).date()
+        cutoff = today - timedelta(days=max(rd.RETENTION_DAYS, args.older_than_days))
+        names = rd.prune_readings(seat_dir, cutoff, commit=args.commit)
+        out["readings"]["deleted" if args.commit else "would_delete"] = names
+        out["readings"]["cutoff"] = cutoff.isoformat()
+    except Exception as exc:  # noqa: BLE001 - the readings prune must never fail the turn prune
+        out["readings"]["error"] = f"{type(exc).__name__}: {exc}"
+
+
 def _cmd_prune(args) -> int:
     now = int(float(args.now)) if args.now else None
     today = datetime.fromtimestamp(now, timezone.utc).date() if now is not None else None
@@ -761,6 +790,7 @@ def _cmd_prune(args) -> int:
     # T-5962: a day kept because it is not (or no longer) folded exits 3, so the unit's
     # OnFailure alert fires; nothing about it was deleted.
     rc = 3 if out["refused"] else 0
+    _prune_readings(args, out, today)
     if args.json:
         print(json.dumps(out, indent=2, sort_keys=True))
         return rc
@@ -780,6 +810,10 @@ def _cmd_prune(args) -> int:
         print(f"  {n}")
     for n in out["refused"]:
         print(f"  REFUSED {n}: {out['refused_reasons'][n]}", file=sys.stderr)
+    rd = out["readings"]
+    rnames = rd.get("deleted" if args.commit else "would_delete") or []
+    print(f"prune gate-reading history older than {rd.get('cutoff', 'n/a')}: {verb} {len(rnames)}"
+          + "".join(f"\n  {n}" for n in rnames))
     return rc
 
 
@@ -850,6 +884,43 @@ def _cmd_history(args) -> int:
     return 0
 
 
+def _readings():
+    try:
+        from tools import fleet_usage_readings as rd
+    except ImportError:  # run as a script from tools/
+        import fleet_usage_readings as rd  # type: ignore
+    return rd
+
+
+def _cmd_idle_drain(args) -> int:
+    rd = _readings()
+    start = end = None
+    if args.since:
+        d = _parse_day(args.since)
+        start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()
+    if args.until:
+        d = _parse_day(args.until) + timedelta(days=1)
+        end = datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()
+    max_gap = rd.MAX_GAP_SECONDS if args.max_gap is None else args.max_gap
+    out = rd.idle_drain(args.dir, start_ts=start, end_ts=end, max_gap=max_gap,
+                        min_rise=args.min_rise)
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    if out["status"] == "no-data":
+        print("idle-drain: no Claude gate readings found (no-data)")
+        return 0
+    for f in out["flags"]:
+        print(rd.format_flag(f))
+    sk = out["skipped"]
+    print(f"idle-drain: {len(out['flags'])} flagged of {out['intervals_checked']} intervals "
+          f"(skipped: reset {sk['reset']}, gap {sk['gap']}, no rise {sk['no_rise']}, "
+          f"with turn rows {sk['with_turn_rows']}, before turn coverage "
+          f"{sk['before_turn_coverage']}; codex readings ignored "
+          f"{out['codex_readings_ignored']})")
+    return 0
+
+
 def _cmd_markers(args) -> int:
     agg = _agg()
     views = agg.fleet_views(args.dir)
@@ -908,6 +979,13 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("markers", allow_abbrev=False)
     m.add_argument("--since", help="DATE or ISO instant")
     m.set_defaults(func=_cmd_markers)
+    i = sub.add_parser("idle-drain", allow_abbrev=False)
+    i.add_argument("--since", help="DATE (UTC)")
+    i.add_argument("--until", help="DATE (UTC), inclusive")
+    i.add_argument("--max-gap", type=float, default=None,
+                   help="skip intervals longer than this many seconds (default 21600)")
+    i.add_argument("--min-rise", type=float, default=1, help="percentage points (default 1)")
+    i.set_defaults(func=_cmd_idle_drain)
     return p
 
 

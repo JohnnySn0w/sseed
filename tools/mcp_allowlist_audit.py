@@ -57,6 +57,14 @@ DEFAULT_PROJECT_TMP_ROOT = Path("/tmp")
 DEFAULT_MANAGED_OWNER_UID = 0
 _MISSING = object()
 
+# T-7518: the managed tier (/etc/claude-code/managed-settings.json + .d/) is ROOT-HAND-MANAGED;
+# no repo tool writes it (tools/deploy_hook.py only reads it). Its deniedMcpServers is policy,
+# not drift: the operator TG 15398, corrected by TG 15404, removed the claude.ai Gmail and Google
+# Drive connectors from every seat (Google Calendar and Claude Docs stay allowed). This set
+# is the repo source of truth for that policy; the audit reports DRIFT when the merged managed
+# tier no longer denies any of them, so a rebuild or hand-edit that drops the key is caught.
+REQUIRED_MANAGED_DENIED_MCP: frozenset[str] = frozenset({"claude.ai Gmail", "claude.ai Google Drive"})
+
 PROBE_BOOTSTRAP = """import builtins, math, os, signal, sys, time
 def _probe_alarm(_signum, _frame):
     os._exit(124)
@@ -722,10 +730,31 @@ def _managed_settings(
     return result
 
 
+def _deny_slug(name: str) -> str:
+    """A _plain_name-safe token for a managed-deny server name (T-7518). Finding.server must be
+    a plain name: the probe envelope validator rejects anything else as READER_OUTPUT_INVALID,
+    and the human line is whitespace-delimited. "claude.ai Gmail" -> "claude.ai_Gmail"."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_.-")[:128]
+    return slug if _plain_name(slug) else "<invalid>"
+
+
+def _managed_denied_servers(managed_tier: Sequence[tuple[str, Any]]) -> set[str]:
+    """serverName values of every deniedMcpServers row across the managed files (T-7518)."""
+    denied: set[str] = set()
+    for _source_id, settings in managed_tier:
+        rows = settings.get("deniedMcpServers") if isinstance(settings, Mapping) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, Mapping) and isinstance(row.get("serverName"), str):
+                    denied.add(row["serverName"])
+    return denied
+
+
 def _scan_seat(
     seat: Seat, authority: Authority, max_bytes: int, *, managed_root: Path, proc_root: Path,
     project_tmp_root: Path = DEFAULT_PROJECT_TMP_ROOT, project_owner_uid: int | None = None,
     managed_owner_uid: int = DEFAULT_MANAGED_OWNER_UID,
+    required_managed_denies: frozenset[str] = REQUIRED_MANAGED_DENIED_MCP,
 ) -> tuple[list[Finding], set[tuple[str, str]]]:
     if project_owner_uid is None:
         project_owner_uid = os.getuid()
@@ -824,6 +853,10 @@ def _scan_seat(
             runtime_enabled[key] = runtime_enabled.get(key, False) or value
     enabled.update(runtime_enabled)
     managed_tier = _managed_settings(seat, managed_root, max_bytes, findings)
+    if seat.harness == "claude-code":
+        for name in sorted(required_managed_denies - _managed_denied_servers(managed_tier)):
+            findings.append(Finding("DRIFT", seat.persona, "settings:managed", "claude-settings",
+                                    _deny_slug(name), "MANAGED_DENY_MISSING"))
     managed_markets = _managed_marketplaces(managed_tier)
     for source_id, settings in managed_tier:
         _apply_settings(settings, seat=seat, authority=authority, source_id=source_id,
@@ -895,6 +928,7 @@ def scan_fleet(
     max_bytes: int = DEFAULT_MAX_BYTES, only_seat: str | None = None,
     project_tmp_root: Path = DEFAULT_PROJECT_TMP_ROOT, project_owner_uid: int | None = None,
     managed_owner_uid: int = DEFAULT_MANAGED_OWNER_UID,
+    required_managed_denies: frozenset[str] = REQUIRED_MANAGED_DENIED_MCP,
 ) -> ScanResult:
     try:
         authority = load_authority(authority_path)
@@ -911,7 +945,7 @@ def scan_fleet(
         seat_findings, seat_discovered = _scan_seat(
             seat, authority, max_bytes, managed_root=managed_root, proc_root=proc_root,
             project_tmp_root=project_tmp_root, project_owner_uid=project_owner_uid,
-            managed_owner_uid=managed_owner_uid,
+            managed_owner_uid=managed_owner_uid, required_managed_denies=required_managed_denies,
         )
         findings.extend(seat_findings)
         discovered.update(seat_discovered)

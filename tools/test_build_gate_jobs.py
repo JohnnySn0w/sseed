@@ -198,9 +198,9 @@ class PoolAndQueueTest(GateCase):
 
     def test_stale_queue_entry_of_a_dead_supervisor_is_skipped(self):
         qdir = os.path.join(self.cfg["state_dir"], "queue")
-        stale = os.path.join(qdir, "000000000001-20261124T000000Z-00000000")
+        stale = os.path.join(qdir, "000000000001-20261124T000000Z-aaaaaaaa")
         with open(stale, "w") as fh:
-            fh.write('{"run_id": "20261124T000000Z-00000000"}')
+            fh.write('{"run_id": "20261124T000000Z-aaaaaaaa"}')
         rc, out, _ = self.run_gate("test")
         self.assertEqual(rc, 0, out)
         self.assertFalse(os.path.exists(stale))
@@ -287,7 +287,7 @@ class RetentionAndIdsTest(GateCase):
     def test_gc_removes_old_finished_runs_only(self):
         rc, out, _ = self.run_gate("test")
         young = parse_verdict(out)["run_id"]
-        old = "20260101T000000Z-00000000"
+        old = "20260101T000000Z-aaaaaaaa"
         d = os.path.join(self.runs_dir(), old)
         os.mkdir(d, 0o700)
         open(os.path.join(d, "verdict.json"), "w").write("{}")

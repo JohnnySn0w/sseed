@@ -4,11 +4,14 @@ the running uid stands in for root's /opt, and an in-memory reader stands in
 for `runuser -u <account> cat`."""
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -364,6 +367,284 @@ class AllowlistRegenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ces.SyncError, "0o644"):
             self._sync()
 
+
+
+_TWO_TARGETS = json.dumps({
+    "targets": {k: {"account": k, "uid": 1001, "foreground_exe_allowlist": ["/home/x/claude.exe"]}
+                for k in ("seat-a", "seat-b")},
+    "invokers": {"seat-a": {"verbs": ["lease"]}},
+}, indent=2) + "\n"
+
+
+class LockAndOrderTests(unittest.TestCase):
+    """T-6786: one flock serialises the shared manifest+shadow span; the allowlist
+    is regenerated to include a new exe BEFORE `current` points at it."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        os.chmod(base, 0o755)
+        self.base = base
+        self.home = base / "home"
+        self.etc = base / "etc"
+        self.etc.mkdir(mode=0o755)
+        self.manifest = self.etc / "manifest.json"
+        self.manifest.write_text(_TWO_TARGETS)
+        os.chmod(self.manifest, 0o644)
+        self.state = base / "state"
+        self.dests = {}
+        for k in ("seat-a", "seat-b"):
+            self.dests[k] = base / f"claude-{k}"
+            self.dests[k].mkdir(mode=0o755)
+        self.trusted = frozenset(os.lstat(p).st_uid for p in self.dests["seat-a"].parents)
+        ces.rebaseline(self.manifest, state_dir=self.state, validate=self._validate,
+                       manifest_owner_uid=UID, manifest_owner_gid=GID)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _validate(path: Path) -> None:
+        json.loads(path.read_text())
+
+    def _sync(self, key: str = "seat-a", version: str = "2.3.4", *, manifest="default", **kw) -> dict:
+        return ces.sync(key, self.dests[key], account_home=self.home, reader=_Fake(version),
+                        owner_uid=UID, owner_gid=GID, live=kw.pop("live", ()), trusted_uids=self.trusted,
+                        manifest=self.manifest if manifest == "default" else manifest, target_key=key,
+                        state_dir=self.state, validate=self._validate, **kw)
+
+    def _allow(self, key: str) -> list[str]:
+        return json.loads(self.manifest.read_text())["targets"][key]["foreground_exe_allowlist"]
+
+    def _current_exe(self, key: str) -> str:
+        return str(self.dests[key] / os.readlink(self.dests[key] / "current") / "claude.exe")
+
+    # (a) concurrency ------------------------------------------------------
+    def _race(self) -> list:
+        """Two real threads (separate lock fds) sync different seats. A barrier
+        after each thread's first two baseline checks forces the interleave."""
+        barrier = threading.Barrier(2, timeout=0.5)  # reusable: one wait per pass
+        local = threading.local()
+        real = ces.check_manifest_baseline
+
+        def hooked(*a, **k):
+            out = real(*a, **k)
+            # Pause after the sync-level check AND after regenerate's own check, so
+            # both threads hold the same stale bytes before either one writes.
+            local.n = getattr(local, "n", 0) + 1
+            if local.n <= 2:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    barrier.wait()
+            return out
+        errors: list = []
+
+        def run(key: str) -> None:
+            try:
+                self._sync(key, "3.0.0" if key == "seat-a" else "3.0.1")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+        with mock.patch.object(ces, "check_manifest_baseline", hooked):
+            threads = [threading.Thread(target=run, args=(k,)) for k in ("seat-a", "seat-b")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        return errors
+
+    def _chain_intact(self) -> bool:
+        """Every allowlist write started from the bytes the previous write left."""
+        ev = [json.loads(l) for l in (self.state / ces.AUDIT_NAME).read_text().splitlines()]
+        return all(b["sha256_before"] == a["sha256_after"] for a, b in zip(ev, ev[1:]))
+
+    def test_a_concurrent_syncs_both_succeed_and_manifest_equals_shadow(self) -> None:
+        self.assertEqual(self._race(), [])
+        self.assertTrue(self._chain_intact())
+        self.assertEqual(self._allow("seat-a"), [str(self.dests["seat-a"] / "3.0.0" / "claude.exe")])
+        self.assertEqual(self._allow("seat-b"), [str(self.dests["seat-b"] / "3.0.1" / "claude.exe")])
+        self.assertEqual(self.manifest.read_bytes(), (self.state / ces.SHADOW_NAME).read_bytes())
+
+    def test_a_the_harness_is_red_without_the_lock(self) -> None:
+        with mock.patch.object(ces, "_manifest_lock", lambda *a, **k: contextlib.nullcontext()):
+            errors = self._race()
+        # Unlocked, the interleave is a false tamper error or a lost update (two writers
+        # starting from the same bytes). A later regenerate can heal the final state, so
+        # the broken audit chain is the durable evidence.
+        self.assertTrue(errors or not self._chain_intact(),
+                        "interleave did not corrupt anything: harness is not forcing the race")
+
+    # (b) ordering ---------------------------------------------------------
+    def _boom_after_first(self, name: str, *, nth: int = 1):
+        real = getattr(ces, name)
+        calls = []
+
+        def wrapper(*a, **k):
+            calls.append(1)
+            if len(calls) == nth:
+                raise RuntimeError(f"injected {name}#{nth}")
+            return real(*a, **k)
+        return mock.patch.object(ces, name, wrapper)
+
+    def test_b_failure_in_prune_leaves_current_allowlisted(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        with self._boom_after_first("prune"), self.assertRaisesRegex(RuntimeError, "injected prune"):
+            self._sync("seat-a", "1.0.1")
+        self.assertEqual(os.readlink(self.dests["seat-a"] / "current"), "1.0.1")
+        self.assertIn(self._current_exe("seat-a"), self._allow("seat-a"))
+
+    def test_b_failure_in_second_regenerate_leaves_current_allowlisted(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        with self._boom_after_first("regenerate_allowlist", nth=2), \
+                self.assertRaisesRegex(RuntimeError, "injected regenerate_allowlist#2"):
+            self._sync("seat-a", "1.0.1")
+        self.assertEqual(os.readlink(self.dests["seat-a"] / "current"), "1.0.1")
+        self.assertIn(self._current_exe("seat-a"), self._allow("seat-a"))
+
+    def test_b_failure_right_after_point_current_leaves_current_allowlisted(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        real = ces.point_current
+
+        def then_boom(*a, **k):
+            real(*a, **k)
+            raise RuntimeError("injected after point_current")
+        with mock.patch.object(ces, "point_current", then_boom), self.assertRaisesRegex(RuntimeError, "injected after"):
+            self._sync("seat-a", "1.0.1")
+        self.assertIn(self._current_exe("seat-a"), self._allow("seat-a"))
+
+    def test_b_failure_in_first_regenerate_leaves_current_unchanged(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        before = self.manifest.read_bytes()
+        with self._boom_after_first("regenerate_allowlist", nth=1), self.assertRaisesRegex(RuntimeError, "#1"):
+            self._sync("seat-a", "1.0.1")
+        self.assertEqual(os.readlink(self.dests["seat-a"] / "current"), "1.0.0")
+        self.assertEqual(self.manifest.read_bytes(), before)
+        self.assertIn(self._current_exe("seat-a"), self._allow("seat-a"))
+
+    def test_b_first_sync_failure_in_first_regenerate_creates_no_current(self) -> None:
+        with self._boom_after_first("regenerate_allowlist", nth=1), self.assertRaisesRegex(RuntimeError, "#1"):
+            self._sync("seat-a", "1.0.0")
+        self.assertFalse((self.dests["seat-a"] / "current").is_symlink())
+
+    def test_b_new_exe_is_allowlisted_before_current_points_at_it(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        seen = []
+        real = ces.point_current
+
+        def spy(dest, version):
+            seen.append(str(dest / version / "claude.exe") in self._allow("seat-a"))
+            return real(dest, version)
+        with mock.patch.object(ces, "point_current", spy):
+            self._sync("seat-a", "1.0.1")
+        self.assertEqual(seen, [True])
+        old = str(self.dests["seat-a"] / "1.0.0" / "claude.exe")
+        self.assertEqual(sorted(self._allow("seat-a")),
+                         sorted([old, str(self.dests["seat-a"] / "1.0.1" / "claude.exe")]))
+
+    def test_b_non_target_still_copies_and_skips_allowlist(self) -> None:
+        self.dests["other"] = self.base / "claude-other"
+        self.dests["other"].mkdir(mode=0o755)
+        before = self.manifest.read_bytes()
+        result = ces.sync("other", self.dests["other"], account_home=self.home, reader=_Fake("1.0.0"),
+                          owner_uid=UID, owner_gid=GID, live=(), trusted_uids=self.trusted,
+                          manifest=self.manifest, target_key="other", state_dir=self.state,
+                          validate=self._validate)
+        self.assertEqual(result["allowlist_skipped"], "not a broker target yet")
+        self.assertEqual(os.readlink(self.dests["other"] / "current"), "1.0.0")
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    # F1: seat-controlled reads stay outside the lock ---------------------------
+    def test_f1_a_stalled_seat_read_does_not_block_another_seats_locked_sync(self) -> None:
+        release, started, b_done = threading.Event(), threading.Event(), threading.Event()
+        fake_a = _Fake("4.0.0")
+
+        def stalled(account: str, path: Path) -> bytes:
+            started.set()
+            release.wait(30)
+            return fake_a(account, path)
+        errors: list = []
+
+        def run_a() -> None:
+            try:
+                ces.sync("seat-a", self.dests["seat-a"], account_home=self.home, reader=stalled,
+                         owner_uid=UID, owner_gid=GID, live=(), trusted_uids=self.trusted,
+                         manifest=self.manifest, target_key="seat-a", state_dir=self.state,
+                         validate=self._validate, lock_timeout=5)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+        ta = threading.Thread(target=run_a)
+        ta.start()
+        try:
+            self.assertTrue(started.wait(10))
+            # seat-b has a short lock timeout: if seat-a held the lock while stalled, this fails.
+            self._sync("seat-b", "4.0.1", lock_timeout=2)
+            b_done.set()
+        finally:
+            release.set()
+            ta.join(30)
+        self.assertTrue(b_done.is_set())
+        self.assertEqual(errors, [])
+        self.assertEqual(self._allow("seat-a"), [str(self.dests["seat-a"] / "4.0.0" / "claude.exe")])
+
+    # F2: the invariant is enforced ---------------------------------------------
+    def test_f2_ineligible_existing_version_dir_is_refused_and_current_not_moved(self) -> None:
+        self._sync("seat-a", "1.0.0")
+        bad = self.dests["seat-a"] / "1.0.1"
+        bad.mkdir(mode=0o755)
+        exe = bad / "claude.exe"
+        exe.write_bytes(ELF)
+        os.chmod(exe, 0o775)  # group-writable: fails eligible_exe_paths
+        before = self.manifest.read_bytes()
+        with self.assertRaisesRegex(ces.SyncError, "not an eligible"):
+            self._sync("seat-a", "1.0.1")
+        self.assertEqual(os.readlink(self.dests["seat-a"] / "current"), "1.0.0")
+        self.assertNotIn(str(exe), self._allow("seat-a"))
+        self.assertIn(self._current_exe("seat-a"), self._allow("seat-a"))
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    # (c)/(d) lock behaviour -----------------------------------------------
+    def _held(self):
+        return ces._manifest_lock(self.state, owner_uid=UID, owner_gid=GID)
+
+    def test_c_rebaseline_blocks_while_the_lock_is_held(self) -> None:
+        before = self.manifest.read_bytes()
+        with self._held(), self.assertRaisesRegex(ces.SyncError, "lock"):
+            ces.rebaseline(self.manifest, state_dir=self.state, validate=self._validate,
+                           manifest_owner_uid=UID, manifest_owner_gid=GID, lock_timeout=0.3)
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_c_rebaseline_proceeds_once_the_lock_is_free(self) -> None:
+        with self._held():
+            pass
+        ces.rebaseline(self.manifest, state_dir=self.state, validate=self._validate,
+                       manifest_owner_uid=UID, manifest_owner_gid=GID, lock_timeout=0.3)
+
+    def test_d_sync_fails_closed_when_the_lock_is_held(self) -> None:
+        with self._held(), self.assertRaisesRegex(ces.SyncError, "lock"):
+            self._sync("seat-a", "1.0.0", lock_timeout=0.3)
+        self.assertEqual(list(self.dests["seat-a"].iterdir()), [])
+
+    def test_d_sync_fails_closed_when_flock_errors(self) -> None:
+        with mock.patch.object(ces.fcntl, "flock", side_effect=OSError(errno.EIO, "io")), \
+                self.assertRaisesRegex(ces.SyncError, "lock"):
+            self._sync("seat-a", "1.0.0")
+        self.assertEqual(list(self.dests["seat-a"].iterdir()), [])
+
+    def test_lock_file_is_0600_owned_cloexec_and_refuses_a_hardlink(self) -> None:
+        with self._held() as fd:
+            self.assertFalse(os.get_inheritable(fd))
+        st = os.lstat(self.state / ces.LOCK_NAME)
+        self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (UID, 0o600))
+        extra = self.base / "extra-link"
+        os.link(self.state / ces.LOCK_NAME, extra)
+        with self.assertRaisesRegex(ces.SyncError, "lock"), self._held():
+            pass
+        extra.unlink()
+        with self._held():
+            pass
+
+    def test_no_manifest_mode_takes_no_lock(self) -> None:
+        with mock.patch.object(ces, "_manifest_lock", side_effect=AssertionError("locked")):
+            self._sync("seat-a", "1.0.0", manifest=None)
+        self.assertEqual(os.readlink(self.dests["seat-a"] / "current"), "1.0.0")
 
 
 class BrokerValidatorLoadsRealBrokerTests(unittest.TestCase):

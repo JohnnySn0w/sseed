@@ -11,6 +11,7 @@ from unittest import mock
 
 from tools import echo_target_prune as ep
 
+_REAL_CARGO_PROCESS_RUNNING = ep.cargo_process_running
 DAY = 86400
 H_OLD, H_NEW, H_MIX, H_ORPH = "a" * 16, "b" * 16, "c" * 16, "d" * 16
 
@@ -517,6 +518,136 @@ class CapTest(unittest.TestCase):
             os.makedirs(os.path.join(proc, "100"))   # vanished/unreadable comm: ignored
             self.assertIn("99", ep._scan_cargo(proc))
 
+    # --- T-6957: busy check scoped to the shared target -------------------------
+
+    def _fake_proc(self, root, pid, comm, env=None, cwd=None):
+        d = os.path.join(root, str(pid))
+        touch(os.path.join(d, "comm"), (comm + "\n").encode())
+        if env is not None:
+            touch(os.path.join(d, "environ"),
+                  b"\0".join(("%s=%s" % kv).encode() for kv in env.items()) + b"\0")
+        if cwd is not None:
+            os.symlink(cwd, os.path.join(d, "cwd"))
+
+    def test_unrelated_cargo_is_not_busy(self):
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 5, "cargo", {"CARGO_TARGET_DIR": other}, cwd=other)
+            self._fake_proc(proc, 6, "rustc", {"PATH": "/usr/bin"}, cwd=other)
+            self.assertIsNone(ep._scan_cargo(proc, self.target))
+            # the legacy host-wide form (no target) still sees them
+            self.assertRegex(ep._scan_cargo(proc) or "", r"pid [56]")  # first match; order unspecified
+
+    def test_cargo_with_the_shared_target_env_or_cwd_is_busy(self):
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 5, "cargo", {"CARGO_TARGET_DIR": self.target}, cwd=other)
+            self.assertIn("pid 5", ep._scan_cargo(proc, self.target))
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 7, "rustc", {"PATH": "/x"}, cwd=self.p)
+            self.assertIn("pid 7", ep._scan_cargo(proc, self.target))
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 8, "cargo", {"CARGO_TARGET_DIR": "debug"}, cwd=self.target)
+            self.assertIn("pid 8", ep._scan_cargo(proc, self.target))
+
+    def test_undeterminable_cargo_is_busy_even_with_all_locks_free(self):
+        # cross-uid environ/cwd unreadable: fail closed. All cargo locks are free during
+        # the test phase, so the flock fallback would clear under a running test binary.
+        self._fill(self.p, 3)
+        with tempfile.TemporaryDirectory() as proc:
+            self._fake_proc(proc, 5, "cargo", None, cwd=None)
+            self.assertIn("pid 5", ep._scan_cargo(proc, self.target))
+        with mock.patch.object(ep, "cargo_process_running",
+                               side_effect=lambda t=None: self._scan_fake(t)):
+            out = self.run_prune(max_gb=self._cap(1))
+        self.assertEqual(out.cap["status"], "skipped-busy")
+        self.assertTrue(self.exists("deps"))
+
+    def _scan_fake(self, target):
+        with tempfile.TemporaryDirectory() as proc:
+            self._fake_proc(proc, 5, "cargo", None, cwd=None)
+            return ep._scan_cargo(proc, target)
+
+    def test_wrapper_lock_held_is_busy_and_probe_is_nondestructive(self):
+        lock = os.path.join(self.target, ".echo-wrapper-lock")
+        self.assertFalse(ep._wrapper_lock_held(self.target))
+        self.assertFalse(os.path.exists(lock), "probe must not create the lock file")
+        touch(lock, b"")
+        self.assertFalse(ep._wrapper_lock_held(self.target))
+        fd = os.open(lock, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertTrue(ep._wrapper_lock_held(self.target))
+        with mock.patch.object(ep, "_scan_cargo", return_value=None):
+            self.assertTrue(_REAL_CARGO_PROCESS_RUNNING(self.target))
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertFalse(ep._wrapper_lock_held(self.target))
+
+    def test_cargo_build_target_dir_env_is_read_like_cargo_target_dir(self):
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 5, "cargo", {"CARGO_BUILD_TARGET_DIR": self.target}, cwd=other)
+            self.assertIn("pid 5", ep._scan_cargo(proc, self.target))
+
+    def test_enforce_cap_scopes_the_busy_scan_to_the_target(self):
+        self._fill(self.p, 3)
+        with mock.patch.object(ep, "cargo_process_running", return_value=None) as m:
+            self.run_prune(max_gb=self._cap(1))
+        m.assert_called_with(self.target)
+
+    def test_a_lock_held_in_the_shared_target_is_busy(self):
+        self._fill(self.p, 3)
+        fd = self._hold(self.p)
+        try:
+            out = self.run_prune(max_gb=self._cap(1))
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(out.cap["status"], "skipped-locked")
+        self.assertTrue(self.exists("deps"))
+
+    def test_many_busy_skips_never_latch_and_next_idle_fire_prunes(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        with mock.patch.object(ep, "cargo_process_running", return_value="cargo (pid 42)"):
+            for _ in range(5):
+                rc, out, err = self._fire(args)
+                self.assertEqual(rc, 0)
+                self.assertNotIn("bounded after", err)
+                self.assertFalse(os.path.exists(state))
+        self.assertEqual(self._fire(args)[0], 0)
+        self.assertEqual(os.listdir(self.p), [".cargo-lock"])
+
+    def test_busy_skips_between_ineffective_fires_do_not_reset_or_advance_bound(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(os.path.join(self.target, "other.bin"), b"x" * (3 * self.MB))
+        self.assertEqual(self._fire(args)[0], 0)          # ineffective #1
+        self.assertEqual(self._read_state(state)["consecutive"], 1)
+        self._fill(self.p, 3)
+        with mock.patch.object(ep, "cargo_process_running", return_value="cargo (pid 42)"):
+            self.assertEqual(self._fire(args)[0], 0)      # busy skip: no count
+        self.assertEqual(self._read_state(state)["consecutive"], 1)
+        self.assertEqual(self._fire(args)[0], 4)          # ineffective #2 -> latch once
+
+    def test_gate_runs_before_prune_and_unrelated_cargo_does_not_hold_recovery(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(os.path.join(self.target, "other.bin"), b"x" * (3 * self.MB))
+        touch(state, json.dumps({"consecutive": 2, "escalated": True,
+                                 "last_status": "ineffective", "trigger": "cap",
+                                 "recovery_attempted": True}).encode())
+        # exhausted episode: the gate suppresses up front, prune never runs
+        with mock.patch.object(ep, "prune_target") as pt:
+            self.assertEqual(self._fire(args)[0], 0)
+        pt.assert_not_called()
+        # fresh latch + unrelated cargo only: gate (scoped) lets the one recovery run
+        touch(state, json.dumps({"consecutive": 2, "escalated": True,
+                                 "last_status": "ineffective", "trigger": "cap"}).encode())
+        with tempfile.TemporaryDirectory() as proc, tempfile.TemporaryDirectory() as other:
+            self._fake_proc(proc, 5, "cargo", {"CARGO_TARGET_DIR": other}, cwd=other)
+            with mock.patch.object(ep, "cargo_process_running",
+                                   side_effect=lambda t=None: ep._scan_cargo(proc, t)), \
+                 mock.patch.object(ep, "prune_target", wraps=ep.prune_target) as pt:
+                self._fire(args)
+        pt.assert_called_once()
+
     def test_over_cap_and_idle_clears_every_profile_but_keeps_lock_file(self):
         rel = os.path.join(self.target, "release")
         touch(os.path.join(rel, ".cargo-lock"), b"")
@@ -641,49 +772,244 @@ class CapTest(unittest.TestCase):
         with self.assertRaises(ep.Refused):
             ep.prune_target(self.target, min_free_gb=0, log=lambda *_: None)
 
-    def test_ineffective_fires_escalate_once_then_effective_fire_resets_T6637(self):
+    def _cadence_args(self):
         state = os.path.join(self.tmp.name, "state", "ineffective.json")
-        skipped = {"status": "skipped-locked", "trigger": "host-floor"}
-        self.assertFalse(ep.update_ineffective_state(skipped, state))
-        self.assertTrue(ep.update_ineffective_state(skipped, state))
-        self.assertFalse(ep.update_ineffective_state(skipped, state))
-        with open(state) as fh:
-            self.assertEqual(json.load(fh)["consecutive"], 3)
-        self.assertFalse(ep.update_ineffective_state(
-            {"status": "under-cap", "trigger": None}, state))
+        return state, ["--target", self.target, "--max-gb", str(self._cap(1)),
+                       "--lock-timeout", "0.01", "--ineffective-state", state]
+
+    def _fire(self, args):
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = ep.main(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _read_state(self, state):
+        with open(state, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_busy_deferrals_then_idle_prune(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        with mock.patch.object(ep, "cargo_process_running", return_value="cargo (pid 42)"):
+            for _ in range(2):
+                rc, out, _ = self._fire(args)
+                self.assertEqual(rc, 0)
+                self.assertIn("cap: skipped-busy", out)
+                self.assertTrue(self.exists("deps"))
         self.assertFalse(os.path.exists(state))
-        self.assertFalse(ep.update_ineffective_state(skipped, state))
+        self.assertEqual(self._fire(args)[0], 0)
+        self.assertEqual(os.listdir(self.p), [".cargo-lock"])
 
-    def test_post_clear_that_cannot_restore_floor_is_ineffective_T6637(self):
+    def test_deferrals_preserve_genuine_streak(self):
+        state, _ = self._cadence_args()
+        failure = {"status": "ineffective", "trigger": "cap"}
+        self.assertFalse(ep.update_ineffective_state(failure, state))
+        first = self._read_state(state)
+        for skipped in ("skipped-busy", "skipped-locked", "skipped-measure"):
+            self.assertFalse(ep.update_ineffective_state({"status": skipped}, state))
+            self.assertEqual(self._read_state(state), first)
+        self.assertTrue(ep.update_ineffective_state(failure, state))
+        self.assertEqual(self._read_state(state)["consecutive"], 2)
+
+    def test_legacy_skip_latch_recovers(self):
+        state, args = self._cadence_args()
+        for skipped in ("skipped-busy", "skipped-locked", "skipped-measure"):
+            with self.subTest(skipped=skipped):
+                self._fill(self.p, 3)
+                touch(state, json.dumps({"consecutive": 2, "escalated": True,
+                                        "last_status": skipped, "trigger": "cap"}).encode())
+                with mock.patch.object(ep, "cargo_process_running", return_value="cargo (pid 42)"):
+                    self.assertEqual(self._fire(args)[0], 0)
+                    self.assertTrue(self.exists("deps"))
+                self.assertEqual(self._fire(args)[0], 0)
+                self.assertEqual(os.listdir(self.p), [".cargo-lock"])
+                self.assertFalse(os.path.exists(state))
+
+    def test_true_failures_allow_one_idle_recovery(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        # Whole-profile deletion cannot affect this target-root file.
+        touch(os.path.join(self.target, "other.bin"), b"x" * (3 * self.MB))
+        self.assertEqual(self._fire(args)[0], 0)
+        self._fill(self.p, 3)
+        rc, _, err = self._fire(args)
+        self.assertEqual(rc, 4)
+        self.assertIn("bounded after 2 consecutive ineffective pressure fires", err)
+        escalated = self._read_state(state)
+        self.assertEqual(escalated["consecutive"], 2)
+        self._fill(self.p, 3)
+        with mock.patch.object(ep, "cargo_process_running", return_value="cargo (pid 42)"):
+            self.assertEqual(self._fire(args)[0], 0)
+            self.assertTrue(self.exists("deps"))
+        with mock.patch.object(ep, "_target_bytes", side_effect=OSError("unmeasurable")):
+            self.assertEqual(self._fire(args)[0], 0)
+            self.assertTrue(self.exists("deps"))
+        fd = self._hold(self.p)
+        try:
+            self.assertEqual(self._fire(args)[0], 0)
+            self.assertTrue(self.exists("deps"))
+            self.assertEqual(self._read_state(state), escalated)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+        rc, out, err = self._fire(args)
+        self.assertEqual(rc, 0)
+        self.assertIn("cap: ineffective", out)
+        self.assertNotIn("bounded after", err)
+        self.assertEqual(os.listdir(self.p), [".cargo-lock"])
+        self._fill(self.p, 3)
+        self.assertEqual(self._fire(args)[0], 0)
+        self.assertTrue(self.exists("deps"), "exhausted same-pressure episode must not clear")
+
+        os.unlink(os.path.join(self.target, "other.bin"))
+        os.unlink(os.path.join(self.p, "deps", "big-%s.bin" % H_NEW))
+        self.assertEqual(self._fire(args)[0], 0)  # recovery observation only
+        self.assertFalse(os.path.exists(state))
+        self.assertTrue(self.exists("deps"))
+        self._fill(self.p, 3)
+        self.assertEqual(self._fire(args)[0], 0)
+        self.assertEqual(os.listdir(self.p), [".cargo-lock"])
+
+    def test_host_floor_without_clearable_target(self):
         self._fill(self.p, 1)
-        with mock.patch.object(ep, "_available_bytes", return_value=1 * self.MB):
-            res = self.run_prune(max_gb=1.0, min_free_gb=self._cap(2))
-        self.assertEqual(res.cap["status"], "ineffective")
-        self.assertEqual(res.cap["trigger"], "host-floor")
+        state, args = self._cadence_args()
+        args[args.index("--max-gb") + 1] = "1"
+        args += ["--min-free-gb", str(self._cap(2))]
+        with mock.patch.object(ep, "_available_bytes", return_value=self.MB):
+            for _ in range(3):
+                rc, out, err = self._fire(args)
+                self.assertEqual(rc, 0)
+                self.assertIn("cap: external-pressure", out)
+                self.assertNotIn("bounded after", err)
+                self.assertFalse(os.path.exists(state))
+                self.assertEqual(os.listdir(self.p), [".cargo-lock"])
 
-    def test_cli_emits_rc4_only_on_ineffective_bound_transition_T6637(self):
-        state = os.path.join(self.tmp.name, "state", "ineffective.json")
-        results = ep.Results()
-        results.cap = {"status": "skipped-locked", "trigger": "host-floor",
-                       "size": self.MB, "cap": 16 * 1024 ** 3,
-                       "available": self.MB, "floor": 24 * 1024 ** 3, "freed": 0}
-        argv = ["--target", self.target, "--max-gb", "16", "--min-free-gb", "24",
-                "--ineffective-state", state]
-        with mock.patch.object(ep, "prune_target", return_value=results) as prune, \
-             mock.patch.object(ep, "_target_bytes", return_value=17 * 1024 ** 3), \
-             mock.patch.object(ep, "_available_bytes", return_value=self.MB), \
-             mock.patch("sys.stdout", new_callable=io.StringIO), \
-             mock.patch("sys.stderr", new_callable=io.StringIO):
-            self.assertEqual(ep.main(argv), 0)
-            self.assertEqual(ep.main(argv), 4)
-            self.assertEqual(ep.main(argv), 0)
-            self.assertEqual(prune.call_count, 2, "bounded fire must gate before prune")
-            with mock.patch.object(ep, "_target_bytes", return_value=0), \
-                 mock.patch.object(ep, "_available_bytes", return_value=30 * 1024 ** 3):
-                self.assertEqual(ep.main(argv), 0)  # recovery observation resets, still no action
-            self.assertEqual(prune.call_count, 2)
-            self.assertEqual(ep.main(argv), 0)      # following fire may act again
-            self.assertEqual(prune.call_count, 3)
+    def test_dry_run_preserves_cadence_state(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(state, b'{"consecutive": 2, "escalated": true, "last_status": "ineffective"}')
+        before = self._read_state(state)
+        rc, out, _ = self._fire(args + ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("cap: would-clear", out)
+        self.assertEqual(self._read_state(state), before)
+        self.assertEqual(os.listdir(os.path.dirname(state)), [os.path.basename(state)])
+        self.assertTrue(self.exists("deps"))
+
+    def test_overlapping_state_run_defers_before_prune(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(os.path.join(self.target, "other.bin"), b"x" * (3 * self.MB))
+        # Hold the state lock through the real run. A second timer or post-build
+        # call must return without invoking prune_target or consuming an attempt.
+        prune_target = ep.prune_target
+
+        def overlapping_prune(*args_, **kwargs):
+            with mock.patch.object(ep, "prune_target", wraps=prune_target) as nested:
+                self.assertEqual(self._fire(args)[0], 0)
+                nested.assert_not_called()
+            return prune_target(*args_, **kwargs)
+
+        with mock.patch.object(ep, "prune_target", side_effect=overlapping_prune):
+            self.assertEqual(self._fire(args)[0], 0)
+        self.assertEqual(self._read_state(state)["consecutive"], 1)
+
+    def test_unreadable_entries_defer_instead_of_reporting_external_pressure(self):
+        self._fill(self.p, 1)
+        state, args = self._cadence_args()
+        args[args.index("--max-gb") + 1] = "1"
+        args += ["--min-free-gb", str(self._cap(2))]
+        touch(state, b'{"consecutive": 2, "escalated": true, "last_status": "ineffective"}')
+        previous = self._read_state(state)
+        with mock.patch.object(ep, "_available_bytes", return_value=self.MB), \
+             mock.patch.object(ep, "_clearable_profile_entries", side_effect=PermissionError):
+            rc, out, _ = self._fire(args)
+        self.assertEqual(rc, 0)
+        self.assertIn("cap: skipped-measure", out)
+        self.assertTrue(self.exists("deps"))
+        self.assertEqual(self._read_state(state), previous)
+
+    def test_cadence_lock_error_refuses_to_run_without_serialization(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(os.path.dirname(state))
+        with mock.patch.object(ep, "prune_target", wraps=ep.prune_target) as prune:
+            rc, _, err = self._fire(args)
+            prune.assert_not_called()
+        self.assertEqual(rc, 3)
+        self.assertIn("cannot open cadence lock", err)
+        self.assertTrue(self.exists("deps"))
+
+    def test_unknown_result_after_clear_consumes_recovery_attempt(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(state, b'{"consecutive": 2, "escalated": true, "last_status": "ineffective"}')
+        pre_size = ep._target_bytes(self.target)
+        with mock.patch.object(ep, "_target_bytes",
+                               side_effect=[pre_size, pre_size, OSError("unknown after clear")]):
+            rc, out, err = self._fire(args)
+        self.assertEqual(rc, 0)
+        self.assertIn("cap: ineffective", out)
+        self.assertIn("post-clear measurement failed", out)
+        self.assertNotIn("bounded after", err)
+        self.assertEqual(os.listdir(self.p), [".cargo-lock"])
+        self.assertTrue(self._read_state(state)["recovery_attempted"])
+        self._fill(self.p, 3)
+        self.assertEqual(self._fire(args)[0], 0)
+        self.assertTrue(self.exists("deps"))
+
+    def test_interrupted_clear_cannot_repeat_recovery_after_restart(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(state, b'{"consecutive": 2, "escalated": true, "last_status": "ineffective"}')
+        safe_remove = ep.safe_remove
+
+        def remove_then_interrupt(path, profile):
+            safe_remove(path, profile)
+            raise KeyboardInterrupt("after first cap removal")
+
+        with mock.patch.object(ep, "safe_remove", side_effect=remove_then_interrupt) as remove:
+            with self.assertRaisesRegex(KeyboardInterrupt, "after first cap removal"):
+                self._fire(args)
+            remove.assert_called_once_with(os.path.join(self.p, ".fingerprint"), self.p)
+        self.assertFalse(self.exists(".fingerprint"))
+        self.assertTrue(self._read_state(state).get("recovery_attempted"))
+
+        self._release_ok(self.p)
+        with open(state + ".lock", "rb") as state_lock:
+            fcntl.flock(state_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._fill(self.p, 3)
+        with mock.patch.object(ep, "prune_target", wraps=ep.prune_target) as prune:
+            rc, _, err = self._fire(args)
+            prune.assert_not_called()
+        self.assertEqual(rc, 0)
+        self.assertNotIn("bounded after", err)
+        self.assertTrue(self.exists("deps", "big-%s.bin" % H_NEW))
+
+    def test_failed_recovery_reservation_leaves_cap_entries_and_prior_state(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        touch(state, b'{"consecutive": 2, "escalated": true, "last_status": "ineffective"}')
+        before = self._read_state(state)
+        with mock.patch.object(ep, "_write_cadence_state", side_effect=OSError("write failed")), \
+             mock.patch.object(ep, "safe_remove", wraps=ep.safe_remove) as remove:
+            rc, out, err = self._fire(args)
+            remove.assert_not_called()
+        self.assertEqual(rc, 3)
+        self.assertIn("cannot reserve cadence recovery", out)
+        self.assertNotIn("bounded after", err)
+        self.assertEqual(self._read_state(state), before)
+        self.assertTrue(self.exists("deps", "big-%s.bin" % H_NEW))
+        self._release_ok(self.p)
+
+    def test_unreadable_cadence_state_refuses_to_act(self):
+        self._fill(self.p, 3)
+        state, args = self._cadence_args()
+        os.makedirs(state)  # Opening the state as a file raises IsADirectoryError.
+        rc, _, err = self._fire(args)
+        self.assertEqual(rc, 3)
+        self.assertIn("cannot read or reset cadence state", err)
+        self.assertTrue(self.exists("deps"))
 
 
 if __name__ == "__main__":

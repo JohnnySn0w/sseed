@@ -28,8 +28,9 @@ BASE = {
     "groups": {"pmail": {"gid": 3001}},
     "accounts": {"alice": {"uid": 3101, "home": "/home/alice", "shell": "/bin/bash", "linger": True, "groups": ["pmail"]},
                  "bob": {"uid": 3102, "home": "/home/bob", "shell": "/bin/bash"}},
-    "installer_roots": ["/srv/pantheon"],
-    "paths": {"/srv/pantheon/shared": {"owner": "alice", "group": "pmail", "mode": "0750", "acl": ["user::rwx", "group::r-x", "other::---", "group:pmail:r-x", "mask::r-x"]}},
+    "installer_roots": ["/srv/pantheon", "/home/alice"],
+    "paths": {"/home/alice": {"owner": "alice", "group": "alice", "mode": "0750"},  # T-7730: useradd's home mode is pinned to this
+              "/srv/pantheon/shared": {"owner": "alice", "group": "pmail", "mode": "0750", "acl": ["user::rwx", "group::r-x", "other::---", "group:pmail:r-x", "mask::r-x"]}},
     "mailbox_dirs": {"alice": {"path": "/srv/pantheon/mbox-alice", "owner": "alice", "group": "pmail", "mode": "2770"}},
     "units": {"x.service": {"path": "/etc/systemd/system/x.service", "source": "x.service", "sha256": "a" * 64, "enable": True}},
     "dbus_policies": {},
@@ -515,12 +516,18 @@ def test_the_host_port_constructor_refuses_and_never_runs_a_command():
     assert runner.calls == []
 
 
+def _home(family, m):
+    """T-7730: account.ensure's argv needs the manifest-declared home mode (the composer passes it from the paths)."""
+
+    return {"home_mode": m.section("paths")["/home/alice"]["mode"]} if family == "account.ensure" else {}
+
+
 def test_argv_is_fixed_lists_of_absolute_binaries():
     m = manifest()
     golden = {
         ("account.ensure", (("account", "alice"),)): [
             ["/usr/sbin/groupadd", "--gid", "3101", "alice"],
-            ["/usr/sbin/useradd", "--uid", "3101", "--gid", "3101", "--home-dir", "/home/alice", "--create-home", "--shell", "/bin/bash", "alice"]],
+            ["/usr/sbin/useradd", "--uid", "3101", "--gid", "3101", "-K", "HOME_MODE=0750", "-K", "UMASK=0027", "--home-dir", "/home/alice", "--create-home", "--shell", "/bin/bash", "alice"]],
         ("account.retire", (("account", "alice"),)): [["/usr/sbin/usermod", "--lock", "--expiredate", "1", "alice"]],
         ("group.member", (("account", "alice"), ("group", "pmail"), ("state", "present"))): [["/usr/bin/gpasswd", "--add", "alice", "pmail"]],
         ("linger.enable", (("account", "alice"),)): [["/usr/bin/loginctl", "enable-linger", "alice"]],
@@ -534,7 +541,7 @@ def test_argv_is_fixed_lists_of_absolute_binaries():
         ("mailbox_dir.retire", (("mailbox", "alice"),)): [["/usr/bin/chmod", "00000", "/srv/pantheon/mbox-alice"]],
     }
     for (family, params), want in golden.items():
-        assert P.apply_argv(F.resolve(family, dict(params), m)) == want
+        assert P.apply_argv(F.resolve(family, dict(params), m), **_home(family, m)) == want
     r = F.resolve("sudoers_fragment.ensure", sudo_params(m), m)
     argvs = P.apply_argv(r, staged_source="/run/pantheon/host-substrate/stage/abc")
     assert argvs[1] == ["/usr/sbin/visudo", "-cf", "/etc/sudoers.d/pantheon-alice-probe.pantheon-tmp"]
@@ -659,7 +666,7 @@ _SUDO_SHA = "e61d5c8006f3dddffdd59ab6bfd626ca2c9a2a6981ed1281eb1f57f525551924"
 FULL_SURFACE = [
     ("account.ensure", {"account": "alice"}, None, [
         ["/usr/sbin/groupadd", "--gid", "3101", "alice"],
-        ["/usr/sbin/useradd", "--uid", "3101", "--gid", "3101", "--home-dir", "/home/alice", "--create-home", "--shell", "/bin/bash", "alice"]]),
+        ["/usr/sbin/useradd", "--uid", "3101", "--gid", "3101", "-K", "HOME_MODE=0750", "-K", "UMASK=0027", "--home-dir", "/home/alice", "--create-home", "--shell", "/bin/bash", "alice"]]),
     ("account.retire", {"account": "alice"}, None, [["/usr/sbin/usermod", "--lock", "--expiredate", "1", "alice"]]),
     ("group.ensure", {"group": "pmail"}, None, [["/usr/sbin/groupadd", "--gid", "3001", "pmail"]]),
     ("group.member", {"group": "pmail", "account": "alice", "state": "present"}, None, [["/usr/bin/gpasswd", "--add", "alice", "pmail"]]),
@@ -705,7 +712,7 @@ def test_the_full_apply_argv_surface_is_pinned_for_every_family():
     m = _surface_manifest()
     assert {row[0] for row in FULL_SURFACE} == F.FAMILIES
     for family, params, staged, want in FULL_SURFACE:
-        assert P.apply_argv(F.resolve(family, params, m), staged_source=staged) == want, family
+        assert P.apply_argv(F.resolve(family, params, m), staged_source=staged, **_home(family, m)) == want, family
     r = F.resolve("account.ensure", {"account": "alice"}, m)
     rr = F.resolve("account.retire", {"account": "alice"}, m)
     assert P.rollback_argv(r, None) == [["/usr/sbin/userdel", "alice"], ["/usr/sbin/groupdel", "alice"]]

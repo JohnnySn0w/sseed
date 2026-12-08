@@ -26,6 +26,18 @@ Classes, each independent (a refusal in any one refuses the op):
       owner is an account (owner != the planning component's id). The component-
       label owners (``action-broker``, ``watch``) are exempt; a context that sets
       an account never actuates a seat op owned by another account.
+* C7  service-account backend (T-6758). A backend may declare a typed
+      ``service_account`` (read with ``getattr(backend, "service_account", None)``,
+      so every backend that does not declare it is unchanged). It is a system-scope
+      identity, separate from ``bound_account`` (which stays None for it; declaring
+      both is contradictory and refused). C4 for such a backend admits ONLY the
+      ``system`` scope; C7 requires EVERY op it executes, of any privilege, to have
+      owner == service_account. No component-label exemption: an owner that is not
+      exactly the service account (including None) is refused. The ceiling of
+      such a backend must not contain ``root`` (refused at every plan/actuation).
+      C6 additionally requires ctx.account, when set, to equal the service
+      account (None imposes nothing, as for every backend). Evaluated wherever
+      C4/C5 are, at plan time and at actuation.
 
 Scope SHAPE is not re-validated here: ``refusal`` relies on ``backend.validate_scope``
 having run first (the executor does so at plan entry). On an unbound backend a
@@ -86,6 +98,16 @@ def refusal(backend: Any, ctx: InvocationContext, node_scope: str, op: Any, comp
         return f"{head}: privilege {privilege} is not permitted in a {scope_class} scope (ORG-080 A-3, ORG-082 §1)"
 
     bound = backend.bound_account
+    service = getattr(backend, "service_account", None)
+    if service is not None:
+        if bound is not None:  # contradictory identity
+            return f"{head}: a backend declares both bound account {bound} and service account {service}"
+        if "root" in backend.privilege_ceiling:  # service accounts never hold root
+            return f"{head}: a backend with service account {service} must not declare root in its privilege ceiling"
+        if scope_acct is not None:  # C4 (service account)
+            return f"{head}: a backend with service account {service} admits only the system scope"
+        if owner != service:  # C7
+            return f"{head}: a backend with service account {service} cannot actuate an op owned by {owner}"
     if bound is not None:
         if scope_acct is None:  # C4
             if privilege != "none":
@@ -97,6 +119,8 @@ def refusal(backend: Any, ctx: InvocationContext, node_scope: str, op: Any, comp
 
     acct = ctx.account
     if acct is not None:  # C6
+        if service is not None and acct != service:
+            return f"{head}: invocation account {acct} is not the backend's service account {service}"
         if bound is not None and acct != bound:
             return f"{head}: invocation account {acct} is not the backend's bound account {bound}"
         if scope_acct is not None and acct != scope_acct:

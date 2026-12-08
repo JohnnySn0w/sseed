@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import tempfile
 import unittest
@@ -674,6 +675,38 @@ class TestDefaultSafeGate(unittest.TestCase):
         self.assertIsNone(
             ks._enforce_default_safe(self._args(repo_root=Path("/tmp/x")))
         )
+
+
+class FileSweepTicketLockHeldT7188(unittest.TestCase):
+    """T-7188: a held git mutation lock is soft (exit 0, next fire retries);
+    any other filing failure stays rc 1."""
+
+    def _run(self, outcome):
+        old = {"lessons/a.md": "h1"}
+        new = {"lessons/a.md": "h2"}
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with patch.object(ks, "compute_corpus_fingerprint", return_value=new), \
+             patch.object(ks, "load_state", return_value={
+                 "schema_version": 1, "corpus_fingerprint": old, "last_sweep": None}), \
+             patch.object(ks, "pending_dispatch_in_inbox", return_value=None), \
+             patch.object(ks, "_check_day_index_drift"), \
+             patch.object(ks, "_append_runner_log"), \
+             patch.object(ks, "_invoke_ticket_file",
+                          return_value=(outcome, None, "retries=2; stderr=lock")) as mock_file, \
+             contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            rc = ks.file_sweep_ticket(date(2026, 6, 6))
+        return rc, buf_out.getvalue() + buf_err.getvalue(), mock_file
+
+    def test_lock_held_exits_zero_with_next_fire_log_line(self):
+        rc, text, mock_file = self._run("lock_held")
+        self.assertEqual(rc, 0)
+        self.assertIn("lock held, next fire retries", text)
+        self.assertTrue(mock_file.call_args.kwargs.get("soft_on_lock_contention"))
+
+    def test_control_errored_still_exits_one(self):
+        rc, text, _ = self._run("errored")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED to file knowledge sweep dispatch ticket", text)
 
 
 if __name__ == "__main__":

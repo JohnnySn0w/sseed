@@ -7,7 +7,7 @@
 # /var/lib/pantheon/fleet-usage/turns/%i/quota.json from account/rateLimits/read, atomically,
 # and never touches git. Prerequisite (root, once): turns/%i pre-created as
 # <account>:pantheon-shared 2755, because the codex accounts are not in pantheon-shared and
-# so cannot create it under the root-owned 3775 turns/.
+# so cannot create it under the root-owned 2755 turns/.
 Description=Pantheon fleet usage: export Codex rollout usage rows for seat %i
 OnFailure=pantheon-unit-failure-alert@%n.service
 

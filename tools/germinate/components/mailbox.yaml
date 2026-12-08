@@ -11,35 +11,39 @@
 # * install: observe-and-attest (T-5947). A healthy, already-running organ gets
 #   ONE mailbox.adopt-attest op binding the legacy verify evidence; a matching
 #   rerun plans nothing; healthy drift re-attests; unhealthy evidence refuses.
-#   Greenfield: per-persona maildir and sole-path wake-unit provision ops (the
-#   tool's two provision legs, seat privilege, run as the hub-owner / persona).
-# * configure: converge provisionable drift (a new persona, a missing unit) and
+#   Greenfield: per-persona maildir provision ops (the tool's hub leg, seat
+#   privilege, run as the hub-owner). The sole-wake unit is the seat account's own
+#   act and is planned by the mailbox-wake component in scope seat-<account>
+#   (T-6743), never here: one backend per run, no identity change in a backend.
+# * configure: converge provisionable drift (a new persona's maildir) and
 #   the exact closed access/default ACL for every current mailbox-group member.
 # * update: one operator-gated, rollback-backed simulated hub identity move to
 #   the manifest path/owner, preserving the maildirs and replacing the bound
 #   attestation from the projected after-state. No live handler selects it.
-# * remove: retire sole-path wake units and the engine attestation only; never
-#   a maildir or the hub (ORG-052 gate 34). Gate mailbox-retire.
+# * remove: retire the engine attestation only (a seat's sole-path wake unit is
+#   mailbox-wake's to retire, T-6743); never a maildir or the hub (ORG-052 gate 34).
+#   Gate mailbox-retire.
 # * the hub substrate (group, hub-owner, linger, hub root) is host-substrate's
 #   (ORG-082 families), hence depends_on; this component only observes it.
 # * repair restores an owned maildir's exact required mode or reprovisions an
 #   explicitly missing persona directory. It does not claim ACL convergence.
 # * verify is bound to the DRAFT invariant list org.pantheon.mailbox/v1 (M1-M7;
 #   mailbox.invariants.yaml), signoff pending (recovery, D15), tracked on T-5991. It is
-#   evaluated by mailbox_handlers.VERIFY over the handler's own observation. No
-#   emitter block: no Health1 emitter exists for mailbox (ORG-081 D-11, T-5102).
+#   evaluated by mailbox_handlers.VERIFY over the handler's own observation.
+#   T-6646 declares exact literal-dark emitter root resources; T-5990 still owns
+#   the runnable exporter, activation and collector promotion.
 component:
   id: mailbox
   steward: orchestrator
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:c561a02b174880c9a25293565659d7859e7f2160f2124a4085d827dacb51607d
+  handlers_digest: sha256:4fe17df185fdead84e8c093decce04aa970abbadce2e4d45e47aaf08d1af157e
+  planner_digest: sha256:ed8cebbb3ad16afe2bed1689c2b74c83d40489bcce885c0a126dab74f0a0db5b
   depends_on: [host-substrate]
   scopes: [system]
   invariant_list_id: org.pantheon.mailbox/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:1b10f148f52bc39329000383eb178e289d1f0811289e7249e3b007220a931451
   privilege:
     seat: [mailbox.maildir-provision, mailbox.maildir-mode-repair, mailbox.maildir-acl-converge, mailbox.wake-unit-install, mailbox.wake-unit-retire, mailbox.adopt-attest, mailbox.attest-retire, mailbox.hub-update]
   legs:
@@ -49,9 +53,36 @@ component:
     repair: plan_repair
     remove: plan_remove
     verify:
-      invariant_list_ref: org.pantheon.mailbox/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.mailbox/v1@sha256:1b10f148f52bc39329000383eb178e289d1f0811289e7249e3b007220a931451
   gates:
     - {id: mailbox-hub-update, irreversible: false, note: "moves the simulated hub identity to the manifest path/owner with an exact rollback preimage; production selection remains unavailable", approval: {class: operator}}
-    - {id: mailbox-retire, irreversible: false, note: "retires sole-path wake units and the engine attestation; never deletes a maildir or the hub (ORG-052 gate 34)", approval: {class: operator}}
+    - {id: mailbox-retire, irreversible: false, note: "retires the engine attestation; never deletes a maildir or the hub (ORG-052 gate 34)", approval: {class: operator}}
+  emitter:
+    bus: system
+    interface: org.pantheon.Health1
+    collector_attachment: required
+    invariant_list_ref: org.pantheon.mailbox/v1@sha256:1b10f148f52bc39329000383eb178e289d1f0811289e7249e3b007220a931451
+    endpoints:
+      - {component_id: mailbox, bus_name: org.pantheon.Mailbox1, object_path: /org/pantheon/Mailbox1/Health}
+    root_resources:
+      schema: pantheon-health1-root-resources/v1
+      activation: declaration_only
+      resource_owner: mailbox
+      physical_applier: host-substrate
+      receipt_attribution: {component: host-substrate, resource_owner: mailbox}
+      lifecycle: {install: converge, configure: converge, update: staged-converge, remove: retire}
+      fragment:
+        schema: pantheon-host-substrate-manifest/v0
+        units:
+          pantheon-mailbox-health.service:
+            path: /etc/systemd/system/pantheon-mailbox-health.service
+            source: tools/systemd/system/pantheon-mailbox-health.service
+            sha256: 12cb76204b93dfe185a17fb441f2c8eae4ae7bd007a49094e214b0a76f7266cc
+            enable: false
+        dbus_policies:
+          org.pantheon.Mailbox1.conf:
+            path: /etc/dbus-1/system.d/org.pantheon.Mailbox1.conf
+            source: tools/dbus/system.d/org.pantheon.Mailbox1.conf
+            sha256: d64fc06b09a09dd1260e335ec1c29e94425c5c69acf3547b1da8c940c656f73f
   receipts:
     schema: pantheon-receipt/v1

@@ -9,9 +9,13 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Mapping
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.deepseek_egress_firewall import BEGIN as BEGIN_TEXT, END as END_TEXT
 from tools.deepseek_egress_proxy import FIREWALL_SCHEMA, GATE_SCHEMA, FirewallState

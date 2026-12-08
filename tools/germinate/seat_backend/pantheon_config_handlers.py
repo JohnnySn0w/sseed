@@ -15,6 +15,7 @@ T-3936/T-5083/D15 cutover.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import stat
@@ -22,7 +23,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from tools._organ_lifecycle import CommandResult, CommandRunner, CommandTimeout, SubprocessCommandRunner
+from tools._organ_lifecycle import CommandResult, CommandRunner, CommandTimeout
 from tools.checkout_spec import CheckoutEntry, CheckoutSpec, load_checkout_spec
 from tools.germinate.engine.backend import guard_sim_root
 from tools.persona_installer import MutationRecord, OperationEvidence, OperationFailed, PreflightResult
@@ -108,6 +109,24 @@ def _fd_identity(fd: int) -> dict[str, int]:
     return {"device": st.st_dev, "inode": st.st_ino}
 
 
+def _require_conforming_runner(runner: Any) -> Any:
+    """Port contract: an INJECTED runner (no default) whose run() takes the kwargs _git passes."""
+
+    if runner is None:
+        raise PantheonConfigLocalRefused("an injected CommandRunner is required (no default runner)")
+    run = getattr(runner, "run", None)
+    if not callable(run):
+        raise PantheonConfigLocalRefused("the injected runner has no callable run()")
+    try:
+        # Signature-only: cannot prove pass_fds is honoured, only that it is accepted.
+        inspect.signature(run).bind(("git",), env={}, timeout=1, pass_fds=())
+    except (TypeError, ValueError) as exc:
+        raise PantheonConfigLocalRefused(
+            f"the injected runner's run() must accept env, timeout and pass_fds: {exc}"
+        ) from None
+    return runner
+
+
 class _PantheonConfigLocalCore:
     """Real-checkout core.  Direct construction is test-only while dark."""
 
@@ -116,8 +135,8 @@ class _PantheonConfigLocalCore:
     kinds = LIVE_KINDS
 
     def __init__(self, spec: CheckoutSpec, *, sandbox_root: Path, store: PantheonConfigStateStore | None,
-                 timeout: int = 20, runner: CommandRunner | None = None) -> None:
-        self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
+                 runner: CommandRunner, timeout: int = 20) -> None:
+        self.runner: CommandRunner = _require_conforming_runner(runner)
         if store is None:
             raise PantheonConfigLocalRefused("a durable pantheon-config attestation store is required")
         self._sandbox = guard_sim_root(Path(sandbox_root))

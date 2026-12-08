@@ -48,6 +48,7 @@ from tools.harness_adapter.codex import (
 )
 from tools.harness_adapter.types import TmuxTarget
 from tools.submit_verify import ready_for_submission
+from tools.test_codex_adapter_stand_in_route import enabled_route_home_patch
 
 
 # T-5317: the drivers converge the worker-guard hook (real codex binary) before
@@ -978,6 +979,14 @@ class CodexReadyDisposableScopeLiveTests(unittest.TestCase):
                 check=False, capture_output=True, text=True,
             )
             self.assertNotEqual(has_session.returncode, 0)
+
+    def test_stand_in_ignores_enabled_controller_route(self) -> None:
+        # T-6886: codex-seat condition (ENABLED route on the home) on any seat.
+        with tempfile.TemporaryDirectory() as tmp, enabled_route_home_patch(Path(tmp) / "h"):
+            evidence = hcr.run_codex_ready_bringup(
+                work_root=Path(tmp) / "codex-ready", account=getpass.getuser())
+            self.assertEqual(evidence["mode"], hcr._MODE_STAND_IN)
+            self.assertTrue(evidence["ready"])
 
 
 class TestT5317Converge(unittest.TestCase):

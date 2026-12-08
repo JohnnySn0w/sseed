@@ -8,8 +8,10 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import stat
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -322,6 +324,68 @@ class SnapshotDiffTests(unittest.TestCase):
         self.assertEqual(tw.diff(before, self._snap("artisan")), [])
         (self.export / "recovery" / "2026-11-04" / "leak.md").write_text("another seat: a leak")
         self.assertEqual(tw.diff(before, self._snap("artisan")), ["added    export/recovery/2026-11-04/leak.md"])
+
+    def test_concurrent_foreign_export_is_ignored_but_same_uid_leak_is_guarded(self) -> None:
+        """A real other-seat exporter may land a record during this test session.
+
+        The production exporter runs in a concurrent thread here and hardlinks the same
+        three record kinds observed in T-7298.  Patching only the detector's final uid
+        comparison models that writer as another account; the unpatched assertion proves
+        identical bytes owned by the test uid remain findings.
+        """
+        from tools import chronicle_export
+
+        seat = self.export / "specialist"
+        seat.mkdir(parents=True)
+        stem = "2026-11-25T162001.596088Z-planned-runtime-swap"
+        sources = []
+        for suffix, content in (
+            (".md", "handoff"),
+            (".summary.md", "summary"),
+            (".session.json", "{}"),
+        ):
+            source = self.home / f"{stem}{suffix}"
+            source.write_text(content)
+            sources.append(source)
+
+        before = self._snap("artisan")
+        outcomes = []
+        writer = threading.Thread(
+            target=lambda: outcomes.append(chronicle_export.export_files(
+                sources, root=self.export, seat="specialist", date="2026-11-25",
+            ))
+        )
+        writer.start()
+        writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(outcomes[0].status, chronicle_export.STATUS_EXPORTED)
+        after = self._snap("artisan")
+
+        same_uid_findings = tw.diff(before, after)
+        self.assertEqual(len(same_uid_findings), 4)  # date dir plus three files
+        detector_uid = os.geteuid() + 1
+        with mock.patch.object(tw.os, "geteuid", return_value=detector_uid):
+            self.assertEqual(tw.diff(before, after), [])
+
+    def test_foreign_export_exception_is_narrow_to_exact_record_grammar(self) -> None:
+        foreign_uid = os.geteuid() + 1
+        regular = (1, 1, stat.S_IFREG, foreign_uid)
+        directory = (None, None, stat.S_IFDIR, foreign_uid)
+        symlink = (1, 1, stat.S_IFLNK, foreign_uid)
+        before = {"export": {}}
+        after = {"export": {
+            "specialist": directory,  # provisioning a new seat is not a session export
+            "specialist/2026-11-25/not-a-record.md": regular,
+            "specialist/2026-11-24/2026-11-25T162001Z-wrong-date.md": regular,
+            "specialist/2026-11-25/2026-11-25T162001Z-link.md": symlink,
+        }}
+
+        self.assertEqual(tw.diff(before, after), [
+            "added    export/specialist",
+            "added    export/specialist/2026-11-24/2026-11-25T162001Z-wrong-date.md",
+            "added    export/specialist/2026-11-25/2026-11-25T162001Z-link.md",
+            "added    export/specialist/2026-11-25/not-a-record.md",
+        ])
 
     def test_other_seat_pruner_shaped_file_removals_are_ignored(self) -> None:
         """A concurrent seat timer may unlink only its dated Chronicle record files."""

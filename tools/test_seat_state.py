@@ -672,6 +672,70 @@ def _fake(deep=False, paused=False, maint=False):
     return eff(maintenance=maint)
 
 
+class TestOperatorPauseVetoesRepair(Base):
+    """T-6901: an operator (L1) pause, paused-intake WITHOUT pause_id, vetoes automated repair
+    on the intake/poke axes only; axis=None and every other source are unchanged."""
+
+    AX = "inbox-consumer-timer-present"
+
+    def test_parse_record_marks_operator_pause_only(self):
+        c = ss.parse_record(record(), now=NOW)
+        self.assertTrue(c.operator_paused)
+        self.assertFalse(c.repair_vetoed)
+        self.assertFalse(ss.parse_record(u5_record(), now=NOW).operator_paused)
+        self.assertFalse(ss.parse_record(u5_halted(), now=NOW).operator_paused)
+        self.assertFalse(ss.parse_record(record(state="deep-sleep", phase="asleep"), now=NOW).operator_paused)
+
+    def test_expired_operator_pause_is_empty(self):
+        doc = record(expires=iso(NOW - timedelta(seconds=1)))
+        self.assertFalse(ss.parse_record(doc, now=NOW).operator_paused)
+
+    def test_axis_scoped_veto(self):
+        from tools.seat_state_testkit import eff
+        e = eff("paused-intake", operator_pause=True)
+        self.assertFalse(ss.vetoes_repair(e))  # axis=None: byte-identical to before
+        for axis in sorted(ss.OPERATOR_PAUSE_VETO_AXES):
+            self.assertTrue(ss.vetoes_repair(e, axis), axis)
+        self.assertFalse(ss.vetoes_repair(e, "permissions-allow-populated"))
+        self.assertFalse(ss.vetoes_repair(eff("paused-intake"), self.AX))  # no pause marker
+
+    def test_other_vetoes_apply_on_every_axis(self):
+        from tools.seat_state_testkit import eff
+        for e in (eff("deep-sleep", asleep=True), eff(maintenance=True),
+                  eff("paused-intake", run_state_pause=True), eff("halted")):
+            self.assertTrue(ss.vetoes_repair(e, "permissions-allow-populated"))
+            self.assertTrue(ss.vetoes_repair(e, self.AX))
+
+    def test_halted_not_operator_paused_and_still_pages(self):
+        from tools.test_seat_state_halted import halted
+        self.put(halted())
+        e = self.eff()
+        self.assertFalse(e.operator_paused)
+        self.assertTrue(e.alertable)
+        self.assertIsNone(ss.paused_effective("specialist", now=NOW, state_root=self.root,
+                                              maintenance_registry=self.maint, oom_holds_path=self.oom))
+
+    def test_operator_pause_is_not_paused_effective(self):
+        # paused_effective (parity page silencing) deliberately unchanged
+        self.put(record())
+        kw = {"now": NOW, "state_root": self.root, "maintenance_registry": self.maint,
+              "oom_holds_path": self.oom}
+        with unittest.mock.patch("tools.seat_state.getpass.getuser", return_value="agent-specialist"):
+            self.assertTrue(ss.vetoes_repair(ss.effective_for("specialist", **kw), self.AX))
+            self.assertIsNone(ss.paused_effective("specialist", **kw))
+
+    def test_unknown_reader_fails_open(self):
+        self.assertFalse(ss.vetoes_repair(None, self.AX))
+
+    def test_veto_axes_exist_in_axes_registry(self):
+        import yaml
+        doc = yaml.safe_load((Path(__file__).resolve().parent.parent
+                              / "sop/standard/seat-parity/axes.yaml").read_text())
+        ids = {a["axis_id"] for a in doc["axes"]}
+        self.assertEqual(sorted(ss.OPERATOR_PAUSE_VETO_AXES - ids), [])
+        self.assertEqual(len(ss.OPERATOR_PAUSE_VETO_AXES), 3)
+
+
 class TestPausedEffective(Base):
     """T-6602: the shared 'paused for alert purposes' predicate (parity_audit_runner +
     fleet_clone_currency_check). Reads the seat's own state root, fail-open."""

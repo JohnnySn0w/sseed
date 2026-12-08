@@ -819,6 +819,9 @@ _EXPECTED_FAULT_SITES = {
     "_register_insert_index": 1,        # decision register has no table (T-5015)
     "_validate_register": 1,            # decision register file missing (T-5015)
     "_assert_cascade_write_shape": 1,   # internal: a cascade write is not remove-only (T-4760)
+    "_ticket_agent_remote_refs": 2,     # T-6692: fetch/ref enumeration failed
+    "_branch_nonticket_patch": 3,       # T-6692: merge-base or binary diff failed
+    "_patch_reverse_applies_to_origin_main": 2,  # T-6692: isolated-index verification failed
 }
 _FAMILY = {"TicketError", "TicketRefusal", "AppetiteRequired", "AppetiteOverrunNotResolvable"}
 

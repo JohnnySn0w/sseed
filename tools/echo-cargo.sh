@@ -25,6 +25,10 @@
 #      the lock fd, and ECHO_CARGO_LOCK_HELD stops a nested wrapper from deadlocking.
 #      Same-profile builds already serialize on cargo's own lock; the added cost is
 #      that wrapped builds of different profiles now serialize too.
+#   6. CARGO_INCREMENTAL=0 on the shared target (T-7464, Recovery D15 co-sign). With many lanes
+#      sharing one cache, incremental state is rarely reused and regrew debug/incremental by
+#      about 6G within hours, pushing / past 90% three times on 2026-12-01/02. An inherited
+#      value wins, and a private target keeps cargo's default.
 #
 # Adopt is fail-open (it never blocks the build). Extra adopt scope, if a crate
 # outside the known copiers fails: ECHO_ADOPT_PACKAGES=ring,openssl-sys.
@@ -35,6 +39,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     export CARGO_TARGET_DIR="$SHARED_TARGET"
+fi
+if [[ "$CARGO_TARGET_DIR" == "$SHARED_TARGET" && -z "${CARGO_INCREMENTAL+x}" ]]; then
+    export CARGO_INCREMENTAL=0   # T-7464
 fi
 umask 002
 
@@ -73,13 +80,12 @@ fi
 "$CARGO_BIN" "$@"
 cargo_rc=$?
 
-# T-6637: an hourly fire can skip on Cargo's lock while the build itself pushes
-# root below the floor. Re-check deterministically once cargo releases its locks.
-# Cleanup is fail-open and the caller receives cargo's original status.
+# T-7500: prune superseded units after a build, preserving the artifacts the
+# caller will consume. The scheduled pruner owns whole-profile pressure relief
+# and its ineffective-state record. Return Cargo's original status.
 if [[ "$CARGO_TARGET_DIR" == "$SHARED_TARGET" && -d "$SHARED_TARGET" && "${PANTHEON_ECHO_POST_BUILD_PRUNE:-1}" != "0" ]]; then
     prune_tool="${PANTHEON_ECHO_PRUNE_TOOL:-$HERE/echo_target_prune.py}"
     python3 "$prune_tool" --target "$CARGO_TARGET_DIR" --superseded-hours 6 \
-        --max-gb 16 --min-free-gb 24 --lock-timeout 0.2 \
-        --ineffective-state "${PANTHEON_ECHO_PRUNE_STATE:-$HOME/.local/state/pantheon/echo-target-prune-ineffective.json}" >&2 || true
+        --lock-timeout 0.2 >&2 || true
 fi
 exit "$cargo_rc"

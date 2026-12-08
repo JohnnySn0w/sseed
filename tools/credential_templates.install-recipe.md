@@ -5,7 +5,7 @@ Status: DRAFT r2 for Orchestrator (applies) and Recovery (second-seat review bef
 Two statements that bound the scope:
 
 1. **No credential is imported and no template is defined here.** The first real `ssh-private-key` credential and the first real templates (`templates.json` entries) are T-2870. This recipe installs B3 with an **empty** template set, so every run gets `unknown_template` and every template grant gets `unknown_template`.
-2. **Nothing is enabled before T-6516's cross-UID verification and T-2870.** T-6404's B4 red-team identified the shared-UID path that T-6516 closes. The B2 units and the new runner service/socket units stay `disabled`; they are started once, manually, for verification, then stopped.
+2. **Nothing is enabled before T-6516's cross-UID verification and T-2870.** On the target host, from the reviewed checkout, the required gate is `PANTHEON_CROSS_UID_REQUIRED=1 python3 -m pytest tools/test_credential_template_runner_ipc.py -k test_runner_uid_cannot_read_proxy_approle_or_authority_state`; the environment flag turns an unavailable Podman/subuid lane into a hard failure rather than a skip. T-6404's B4 red-team identified the shared-UID path that T-6516 closes. The B2 units and the new runner service/socket units stay `disabled`; they are started once, manually, for verification, then stopped.
 
 Transcript rules are B2's (orchestrator is a Claude Code seat, so all tool output and argv land in its on-disk transcript): no secret in stdout or argv. This recipe never touches a credential value, a token, a role_id or a secret_id. The one throwaway key in V3 is generated inside a transient sandbox and deleted by it, and is never a fleet credential.
 
@@ -58,8 +58,11 @@ Create the locked runner account, then let the proxy connect to its group-owned 
 groupadd --system pantheon-cred-runner
 useradd --system --gid pantheon-cred-runner --home-dir /nonexistent --shell /usr/sbin/nologin pantheon-cred-runner
 usermod -aG pantheon-cred-runner pantheon-credproxy
+systemctl try-restart pantheon-credential-proxy.service
 SOCKET_PEER_UID=$(id -u root)
 ```
+`try-restart` is deliberately used here: the clean-install preflight requires the proxy service to be inactive, so this does not start it early, while a repair/replay with an already-running proxy restarts that process so it acquires the new supplementary group before it can use the runner's 0660 socket.
+
 Add these keys to `$C/config.json` next to `"credentials"` (write the decimal value printed by `id -u root`, not the shell token):
 ```
   "templates": "/etc/pantheon/credential-proxy/templates.json",
@@ -131,7 +134,11 @@ systemctl is-enabled pantheon-credential-proxy.socket pantheon-credential-proxy-
 ```
 
 ### Enabling (NOT part of this recipe)
-`systemctl enable --now` of the two proxy sockets and the runner socket happens only after the reviewed T-6516 cross-UID lane clears the build **and** T-2870 has a reviewed first `credentials.json` entry (an `ssh-private-key`, value stored in OpenBao by the operator's route) and a reviewed `templates.json`. Until then the install stays stopped and disabled.
+`systemctl enable --now` of the two proxy sockets and the runner socket happens only after the reviewed T-6516 cross-UID lane clears on the target host **and** T-2870 has a reviewed first `credentials.json` entry (an `ssh-private-key`, value stored in OpenBao by the operator's route) and a reviewed `templates.json`. From the exact reviewed checkout, run:
+```
+PANTHEON_CROSS_UID_REQUIRED=1 python3 -m pytest tools/test_credential_template_runner_ipc.py -k test_runner_uid_cannot_read_proxy_approle_or_authority_state
+```
+The command must pass with no skip; if Podman or the subuid/subgid mappings are unavailable, the environment flag makes the test fail. Record the tested commit and result on T-6516 before enabling anything. Until then the install stays stopped and disabled.
 
 **BLOCKING gate: GitHub host-key verification (D11).** Before any non-empty `templates.json` is installed (T-2870 and every later change), and again before enabling, run this on the host that will serve it. The proxy pins these keys and does no trust-on-first-use, so a wrong key either breaks every run or trusts an impostor.
 ```
@@ -154,6 +161,8 @@ D15 live-seat note: this recipe touches no running seat (the daemon is stopped a
 4. Run `systemctl daemon-reload`; the B4 hardening lines in the proxy unit remain in place.
 5. After verifying the unit is stopped: remove `/var/lib/pantheon-credential-template-runner` (only mirrors, run scratch and non-secret replay markers), run `gpasswd -d pantheon-credproxy pantheon-cred-runner`, then `userdel pantheon-cred-runner`. Finally run `if getent group pantheon-cred-runner >/dev/null; then groupdel pantheon-cred-runner; fi`: this handles both `userdel` policies (auto-remove or retain a same-name primary group) without hiding a real `groupdel` failure.
 6. Confirm `systemctl is-enabled` of all three sockets is `disabled`.
+
+The full rollback already stops the proxy before removing its supplementary group. If a partial rollback instead keeps the B2 proxy service running while removing `pantheon-credproxy` from `pantheon-cred-runner`, restart `pantheon-credential-proxy.service` immediately after `gpasswd -d` so the live process drops the removed group.
 
 Dropping only B3 while keeping B2 running is step 2 (config only: delete the `templates` key and restart); that is V4's switch-off.
 

@@ -94,10 +94,10 @@ authoritative where the grep was not.
 
 ## Related patterns
 
-- **`feedback_isolating_test_before_root_cause_claim`** — the reviewer's
+- **The isolating-test rule** (`2026-07-28-name-the-other-hypothesis-before-asserting-a-state.md`): the reviewer's
   live-repro IS the isolating test the fix-implementer would need. Pair the
   two: live-repro during review surfaces the bug + gives the fix-implementer
   a working repro to reason from.
-- **`feedback_verify_claims_in_own_durable_artifacts`** — a fixture's
+- **Verify claims in your own durable artifacts:** a fixture's
   documented claim ("this fixture protects tests X-Y") is not the same as a
   fixture's demonstrated behavior. Verify by running.

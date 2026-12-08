@@ -31,7 +31,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -137,6 +137,11 @@ RUN_STATE_PAUSE_KEY = "pause_id"
 #: T-5918: record states that veto automated unit repair WITHOUT standing the monitors down
 #: (repair_vetoed, not remediation_vetoed). T-5868: 'halted' keeps vetoing repair while it pages.
 REPAIR_ONLY_VETO_STATES: tuple[str, ...] = (STATE_HALTED,)
+#: T-6901: the intake/poke parity axes (sop/standard/seat-parity/axes.yaml axis_id) on which an
+#: operator (L1) pause vetoes automated repair. Other axes stay repairable under such a pause.
+#: A test pins every id against axes.yaml.
+OPERATOR_PAUSE_VETO_AXES: frozenset[str] = frozenset({
+    "inbox-consumer-timer-present", "monitor-keep-going", "monitor-mailbox-wake"})
 
 PHASE_SET = "set"
 PHASE_DRAINING = "draining"
@@ -188,6 +193,9 @@ class Contribution:
     #: T-5918: vetoes automated unit repair only (see vetoes_repair); every other reader
     #: ignores it, so it never stands a monitor down.
     repair_vetoed: bool = False
+    #: T-6901: an operator (L1) `harness pause`: paused-intake WITHOUT pause_id. Vetoes
+    #: automated repair only on OPERATOR_PAUSE_VETO_AXES (see vetoes_repair).
+    operator_paused: bool = False
     #: T-5868: an INCIDENT, never an authorised quiet pause (halted). Readers that suppress
     #: on a valid record must alert instead.
     alertable: bool = False
@@ -218,6 +226,8 @@ class EffectiveSeatState:
     #: held down (a U5 run_state pause; T-5868's halted state). remediation_vetoed keeps its
     #: meaning (maintenance or deep-sleep: monitors stand down). Read through vetoes_repair().
     repair_vetoed: bool = False
+    #: T-6901: an unexpired operator (L1) pause record; see Contribution.operator_paused.
+    operator_paused: bool = False
     #: T-5868: True for a halted record. Default False keeps every other source unchanged.
     alertable: bool = False
     #: T-5868: the exact `python3 -m tools.germinate rollback --run <run_id>` line of a halted record, else None.
@@ -327,7 +337,7 @@ def parse_record(doc: object, *, now: datetime | None = None) -> Contribution:
     state = doc["state"]
     sleeping = state == STATE_DEEP_SLEEP
     halted = state == STATE_HALTED
-    return Contribution(
+    contrib = Contribution(
         source=SRC_SEAT_STATE,
         state=state,
         intake_blocked=True,
@@ -341,6 +351,9 @@ def parse_record(doc: object, *, now: datetime | None = None) -> Contribution:
         reason=doc["reason"],
         expires=expires,
     )
+    # T-6901: an operator (L1) pause is a paused-intake record that is NOT a run_state pause
+    # (for paused-intake, repair_vetoed is exactly is_run_state_pause: one source of truth).
+    return replace(contrib, operator_paused=state == STATE_PAUSED_INTAKE and not contrib.repair_vetoed)
 
 
 def is_run_state_pause(doc: object) -> bool:
@@ -444,6 +457,7 @@ def _combine(record: Contribution, maint: Contribution, oom: Contribution,
         remediation_vetoed=any(c.remediation_vetoed for c in parts),
         expected_down=any(c.expected_down for c in parts),
         repair_vetoed=any(c.repair_vetoed for c in parts),
+        operator_paused=any(c.operator_paused for c in parts),
         alertable=any(c.alertable for c in parts),
         rollback_cmd=record.rollback_cmd,
         sources=tuple(c.source for c in ordered),
@@ -534,12 +548,18 @@ def safe_effective_for(persona: str, **kw: Any) -> EffectiveSeatState | None:
         return None
 
 
-def vetoes_repair(e: EffectiveSeatState | None) -> bool:
+def vetoes_repair(e: EffectiveSeatState | None, axis: str | None = None) -> bool:
     """T-5918: must automated unit repair (re-enabling or starting the seat's units) be
     withheld? True for seat maintenance or deep-sleep (remediation_vetoed) and for a U5
-    run_state pause or a REPAIR_ONLY_VETO_STATES record (repair_vetoed). None (reader
-    unknown) is False: fail-open, a broken reader never vetoes a repair."""
-    return bool(e is not None and (e.remediation_vetoed or e.repair_vetoed))
+    run_state pause or a REPAIR_ONLY_VETO_STATES record (repair_vetoed). T-6901: with an
+    `axis` in OPERATOR_PAUSE_VETO_AXES, also True for an operator (L1) pause; axis=None is the
+    axis-agnostic veto, unchanged. None (reader unknown) is False: fail-open, a broken reader
+    never vetoes a repair."""
+    if e is None:
+        return False
+    if e.remediation_vetoed or e.repair_vetoed:
+        return True
+    return bool(axis in OPERATOR_PAUSE_VETO_AXES and e.operator_paused)
 
 
 def paused_effective(persona: str, **kw: Any) -> EffectiveSeatState | None:

@@ -9,7 +9,7 @@ schema_version: 1
 always_available:
   - repo: pantheon-config
     access: rw
-    agents: [head-engineering-orchestrator, specialist, head-system-orchestrator, engineering-orchestrator-1, engineering-orchestrator-2, head-memory-orchestrator, system-orchestrator-1]
+    agents: [head-engineering-orchestrator, specialist, head-system-orchestrator, engineering-orchestrator-1, engineering-orchestrator-2, head-memory-orchestrator, system-orchestrator-1, bridge]
 auth_refs:
   deploy-key:pantheon-config:
     allowed_hosts: [github.com]
@@ -22,7 +22,7 @@ auth_refs:
 repos:
   - name: pantheon-config
     description: orchestration hub (principles, directives, ADRs, ledger, tickets, tooling)
-    grants: { head-engineering-orchestrator: rw, specialist: rw, head-system-orchestrator: rw, engineering-orchestrator-1: rw, engineering-orchestrator-2: rw, head-memory-orchestrator: rw, system-orchestrator-1: rw }
+    grants: { head-engineering-orchestrator: rw, specialist: rw, head-system-orchestrator: rw, engineering-orchestrator-1: rw, engineering-orchestrator-2: rw, head-memory-orchestrator: rw, system-orchestrator-1: rw, bridge: rw }
     remotes:
       - role: primary
         url: git@github.com:example-org/pantheon-config.git
@@ -82,7 +82,7 @@ repos:
     description: agent_secondhead/archivist memory-substrate skeleton
     grants: { head-engineering-orchestrator: rw }
   - name: pantheon-public
-    description: neutralized public-facing mirror of pantheon-config, orphan-root private (initial publish gated on T-1963/T-1970/T-1989)
+    description: neutralized public seed of pantheon-config; GitHub name example-org/studio (PUBLIC, orphan-root; published 2026-11-30, T-6821)
     grants: { head-engineering-orchestrator: rw }
 
   - name: brand-site

@@ -14,14 +14,14 @@ Applies whenever a direct-to-operator agent is the sender; does not apply to in-
 
 The operator's framing of his Pantheon role (msg_1048): three things — **tickets go in, may be asked on certain specifics, product comes out**. Default-mode messages are about state-change confirmation, not narration. Strip everything that isn't load-bearing for "did the ticket move?"
 
+The table covers **replies inside an exchange the operator started** (a ticket he asked for, his status check). Unsolicited messages follow D3's action-only rule: Telegram to the operator only when he must act or decide (ORG-003 T-4200, TG 3608-3616). An incident handled silently, an auto-resolve, or a ticket a seat closed on its own gets no message (`handling-low-level-errors.md`); it lives in the ticket, ledger or digest.
+
 | Event | Target message shape |
 |---|---|
 | Ticket filed on the operator's request | `Filed T-NNNN — <one-line title>.` |
-| Ticket resolved (you/HO closed it) | `T-NNNN done.` + one-line operational impact if non-obvious |
+| Ticket resolved that the operator asked for | `T-NNNN done.` + one-line operational impact if non-obvious |
 | Multiple tickets filed together | Bulleted list: `T-NNNN — <3-5 word title>` per line |
-| Incident handled silently | `<one-line what happened> → <one-line action taken>.` |
 | Status check (the operator asked "what's up?") | 1-3 lines, user-facing level not implementation tier |
-| Auto-resolve fired | `<one-line what was resolved>.` (post-T-0142 / T-0201) |
 
 ### A reply never describes a ticket action that has not run (T-7249)
 

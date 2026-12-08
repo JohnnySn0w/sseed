@@ -26,6 +26,7 @@ from tools.harness_adapter.hermes_render import (
 )
 from tools.harness_adapter.render_target import HarnessRenderTarget
 from tools.harness_adapter.types import HarnessLaunchConfig
+from tools.deepseek_runtime_contract import RUNTIME_PROVENANCE
 
 _REAL_INSIDE_REPO = hermes_render._inside_repo
 _REAL_INSTALL_ROOT = hermes_render.hermes_install_root
@@ -310,6 +311,28 @@ def test_committed_defaults_are_h0_captured_and_pinned():
     assert defaults["hermes_version"] == "v0.22.2"
     assert defaults["hermes_commit"] == "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
     assert defaults["hermes_tarball_sha256"] == "616649f8ac7e3bb186999d000d77511e733b3930bd2b5921be4a85673320ef8b"
+    assert defaults["python_runtime"] == {
+        "distribution": "astral-sh/python-build-standalone",
+        "release": "20261124",
+        "release_commit": "48d61fcd7d85d7013b95576f62f779008c316a63",
+        "version": "3.14.10",
+        "target": "x86_64-unknown-linux-gnu",
+        "flavor": "install_only",
+        "archive": "cpython-3.14.10+20261124-x86_64-unknown-linux-gnu-install_only.tar.gz",
+        "archive_url": (
+            "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/"
+            "cpython-3.14.10%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz"
+        ),
+        "archive_sha256": "bfa2f9fe1691f14a98c37e206641058ad7116db117ac924fdcab744987107ad8",
+        "minimum_glibc": "2.17",
+    }
+    assert RUNTIME_PROVENANCE == {
+        "hermes_version": defaults["hermes_version"],
+        "hermes_commit": defaults["hermes_commit"],
+        "hermes_archive_sha256": defaults["hermes_tarball_sha256"],
+        "python_runtime": defaults["python_runtime"],
+        "offline": True,
+    }
     assert defaults["auxiliary_slots_complete"] is True
     assert tuple(defaults["auxiliary_slots"]) == H0_AUX_SLOTS and len(H0_AUX_SLOTS) == 19
     assert COMMITTED_DEFAULTS.read_bytes().count(b"HER" + b"MES" + b".md") == 0
@@ -561,9 +584,55 @@ def _editable_install_layout(tmp_path: Path) -> tuple[Path, Path]:
     return executable, root
 
 
+def _standalone_install_layout(tmp_path: Path) -> tuple[Path, Path, Path]:
+    root = tmp_path / "hermes-source"
+    runtime = tmp_path / "runtime"
+    executable = runtime / "bin" / "hermes"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    (runtime / "PROVENANCE.json").write_text(
+        json.dumps(RUNTIME_PROVENANCE, sort_keys=True),
+        encoding="ascii",
+    )
+    metadata = runtime / "lib/python3.14/site-packages/hermes_agent-0.0.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "direct_url.json").write_text(
+        json.dumps({"url": root.as_uri(), "dir_info": {"editable": True}}), encoding="utf-8"
+    )
+    (root / "hermes_cli").mkdir(parents=True)
+    (root / "hermes_cli" / "_startup_fast.py").write_text("", encoding="utf-8")
+    (root / "pyproject.toml").write_text("[project]\nname='hermes-agent'\n", encoding="utf-8")
+    return executable, root, runtime
+
+
 def test_install_root_follows_pinned_editable_package_metadata(tmp_path):
     executable, root = _editable_install_layout(tmp_path)
     assert _REAL_INSTALL_ROOT(executable) == root
+
+
+def test_prepare_launch_follows_provenance_bound_standalone_layout_without_pyvenv(tmp_path):
+    executable, root, runtime = _standalone_install_layout(tmp_path)
+    assert not (runtime / "pyvenv.cfg").exists()
+    result = prepare_hermes_launch(
+        _inputs(tmp_path, defaults=COMMITTED_DEFAULTS),
+        _launch(executable=executable),
+        install_root_resolver=_REAL_INSTALL_ROOT,
+    )
+    assert result.status == "rendered"
+    assert _REAL_INSTALL_ROOT(executable) == root
+
+
+@pytest.mark.parametrize("mutation", ["provenance-drift", "ambiguous-pyvenv"])
+def test_standalone_install_root_refuses_unbound_or_ambiguous_layout(tmp_path, mutation):
+    executable, _root, runtime = _standalone_install_layout(tmp_path)
+    if mutation == "provenance-drift":
+        provenance = json.loads((runtime / "PROVENANCE.json").read_text(encoding="ascii"))
+        provenance["python_runtime"]["archive_sha256"] = "0" * 64
+        (runtime / "PROVENANCE.json").write_text(json.dumps(provenance), encoding="ascii")
+    else:
+        (runtime / "pyvenv.cfg").write_text("version_info = 3.14.10\n", encoding="ascii")
+    with pytest.raises(HermesRenderError, match="install-root-unresolved"):
+        _REAL_INSTALL_ROOT(executable)
 
 
 def test_dotenv_audit_wires_exactly_three_clean_paths(tmp_path):

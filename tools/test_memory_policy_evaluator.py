@@ -115,7 +115,7 @@ def base_receipt(**kw) -> me.TrustAdjudicationReceipt:
 
 def retrieval_request(**kw) -> me.RetrievalRequest:
     d = dict(
-        request_id="rq-1", caller_identity="bridge", persona="bridge", purpose="companionship",
+        request_id="rq-1", caller_identity="agent_herald", persona="agent_herald", purpose="companionship",
         subject_scope=("operator",), memory_classes=(me.MemoryClass.SEMANTIC,), recency="recent",
         depth=3, token_budget=1000, item_budget=10, privacy_ceiling="personal", request_time="t",
     )

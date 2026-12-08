@@ -1,29 +1,45 @@
 # Appetite -> time-in-active budget calibration (ORG-089 §Decision.4).
 #
-# WARM-UP STATE (current): generate-only. The appetite-overrun circuit breaker is
-# SILENT while `mode` != active OR `calibration_version` == 0 -- grooming logs
-# appetite/actual/outcome per bet to ledger/appetite/ but fires no breaker and
-# mutates no ticket. This is the deliberate warm-up (ORG-089 §Decision.4:
-# "generate-only until T-3430 calibration").
+# CALIBRATION v1 (T-3430, 2026-12-05). Fitted from the warm-up store
+# ledger/appetite/ (2026-W36..W49: 3,860 terminal events, 2,557 shipped bets
+# with an appetite). The method and numbers live in
+# knowledge/eval/2026-12-05-appetite-calibration-v1.md.
 #
-# THE SWITCH: T-3430 (not_before 2026-12-05, plus a >=20-bet-outcome precondition)
-# is the WRITER that fits the band->budget mapping from the real warm-up data and
-# flips `mode: active` + `calibration_version: >0`. That single write is what turns
-# the breaker on. T-3430 also owns wiring the grooming overrun check to apply-mode
-# (the mutation + advisory path is built and unit-tested under ORG-089/T-3440 but
-# routed report-only until activation).
+# Spend unit: time in active EXCLUDING awaiting-merge intervals (T-3430 changed
+# tools/ticket_grooming._active_spend_impl). Raw time in active barely tracked
+# appetite: p95 was ~43 h in nearly every band, because 83% of the >24 h tail
+# was merge-queue wait. With the merge wait excluded, work time rises with
+# appetite through score 4.
+#
+# Budgets: per score, about the warm-up p95 of work time, rounded up, made
+# monotone, with headroom where the data is thin (scores 6-10 have 71 bets
+# between them). On the warm-up history these budgets flag 92 of 2,557 shipped
+# bets (3.6%), and none of the tickets active on 2026-12-05. Score 5's own p95
+# is low (4.4 h) because hygiene tickets get stamped with the default 5; its
+# budget follows the monotone line, not that low p95.
+#
+# ROLLOUT: mode active + calibration_version 1 turns the overrun CHECK on. The
+# daily grooming still calls it report-only (apply=False), so overruns appear
+# in the grooming digest and nothing is written or blocked. Wiring apply=True
+# (the in-place substate + claim/resolve refusal) is a separate step, after a
+# soak shows the flags are productive rather than noise (ORG-089 §Build plan,
+# post-calibration check).
 #
 # FAIL-SAFE (ORG-089 §Decision.4): the breaker never blocks legitimate work on
-# missing/corrupt data -- its job is surfacing overrun for judgment. An absent or
-# malformed file reads as silent (generate-only), not as an error.
-mode: generate-only
-calibration_version: 0
+# missing/corrupt data. An absent or malformed file reads as silent.
+mode: active
+calibration_version: 1
 
-# bands: appetite-score -> max active-spend budget (seconds). Filled by T-3430 from
-# ledger/appetite warm-up data. Empty during warm-up (illustrative shape only, NOT
-# active):
-#   bands:
-#     "1-3": 3600      # low appetite -> tight budget
-#     "4-6": 21600
-#     "7-10": 86400    # high appetite -> generous budget
-bands: {}
+# appetite score -> max work-spend budget (seconds). Per-score keys; range keys
+# like "1-3" are also accepted (a per-score key wins).
+bands:
+  "1": 14400     # 4 h   (warm-up p95 3.7 h, n=448)
+  "2": 21600     # 6 h   (p95 5.9 h, n=641)
+  "3": 43200     # 12 h  (p95 11.3 h, n=392)
+  "4": 72000     # 20 h  (p95 18.8 h, n=120)
+  "5": 72000     # 20 h  (p95 4.4 h, n=885, default-stamp heavy; monotone floor)
+  "6": 86400     # 24 h  (p95 13.9 h, n=29)
+  "7": 86400     # 24 h  (p95 6.7 h, n=19)
+  "8": 115200    # 32 h  (p95 11.3 h, n=19)
+  "9": 144000    # 40 h  (n=4)
+  "10": 172800   # 48 h  (no data)

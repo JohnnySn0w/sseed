@@ -15,8 +15,18 @@ whose only variable parts are whole-string `{{param}}` leaves, the 2xx statuses 
 JSON pointer of the value, an optional full-match pattern for it, a timeout and a 24-hour mint cap.
 There is no kind and no field that takes a command, a redirect rule or a header param.
 
-`auth` (optional) names a brokered http-header credential the proxy injects. Using a Reserved credential
-that way is use by reference (A-1), and the loader refuses it unless the recipe says so explicitly with
+An optional provider lifecycle adds one separately validated, non-secret response identifier and one fixed
+DELETE prefix on the same reviewed host. It is all-or-nothing, requires an auth credential whose destination
+admits the DELETE, and exists only to retire the prior key after replace or compensate a definitely unstored
+mint. Its revoke status must include 404 (T-7740): a retry treats an already-absent key as the desired state. The
+minted value is never lifecycle metadata.
+The proxy refuses (and revokes) a mint whose provider id shares a 12-byte window or a whole encoded form with
+the value in any letter case (T-7740). That is a floor: shorter overlaps and partial re-encodings are not caught,
+so a reviewer checks the provider's id format against its key format; a provider whose ids legitimately share
+12 or more bytes with its keys cannot use the lifecycle form.
+
+`auth` (optional) names a brokered HTTP-header credential the proxy injects. Reserved authority must use
+the acquisition-only kind, which the generic data plane refuses, and the recipe must say so explicitly with
 `uses_reserved_auth: true`. The key is accepted ONLY as true, only with a reserved auth, and is refused
 anywhere else as misleading (omit it instead). The target is never reserved.
 
@@ -51,10 +61,12 @@ MAX_TIMEOUT_S = 30
 MAX_PER_24H = 100
 FETCH_STATUS_RANGE = range(200, 300)
 _RECIPE_KEYS = frozenset({"target", "eligible_seats", "auth", "uses_reserved_auth", "request", "params",
-                          "response", "timeout_s", "max_per_24h", "operator_approval"})
+                          "response", "revoke", "timeout_s", "max_per_24h", "operator_approval"})
 _REQUIRED = frozenset({"target", "eligible_seats", "auth", "request", "params", "response", "max_per_24h"})
 _REQUEST_KEYS = frozenset({"method", "host", "port", "path", "headers", "body"})
-_RESPONSE_KEYS = frozenset({"status", "extract", "value_pattern"})
+_RESPONSE_KEYS = frozenset({"status", "extract", "value_pattern", "provider_id_extract",
+                            "provider_id_pattern"})
+_REVOKE_KEYS = frozenset({"method", "path_prefix", "status"})
 _PARAM_KEYS = frozenset({"pattern", "max_len"})
 _LOCAL_NAMES = ("localhost",)
 
@@ -99,6 +111,11 @@ class Recipe:
     timeout_s: int
     max_per_24h: int
     operator_approval: Optional[str]
+    provider_pointer: Optional[tuple] = None
+    provider_id_pattern: Optional[Any] = None
+    revoke_method: Optional[str] = None
+    revoke_path_prefix: Optional[str] = None
+    revoke_status: frozenset = frozenset()
 
     def check_params(self, params: Any) -> None:
         """Exactly the declared names, each a string that full-matches its pattern within max_len."""
@@ -141,6 +158,28 @@ class Recipe:
             else:
                 raise ExtractError("extract_missing")
         if not isinstance(node, str):
+            raise ExtractError("extract_type")
+        return node
+
+    def extract_provider_id(self, doc: Any) -> Optional[str]:
+        """Extract and validate the non-secret provider identifier used for lifecycle calls."""
+        if self.provider_pointer is None:
+            return None
+        node = doc
+        for tok in self.provider_pointer:
+            if isinstance(node, dict):
+                if tok not in node:
+                    raise ExtractError("extract_missing")
+                node = node[tok]
+            elif isinstance(node, list):
+                if not re.fullmatch(r"0|[1-9][0-9]{0,8}", tok) or int(tok) >= len(node):
+                    raise ExtractError("extract_missing")
+                node = node[int(tok)]
+            else:
+                raise ExtractError("extract_missing")
+        if (not isinstance(node, str) or not 1 <= len(node) <= 128
+                or re.fullmatch(r"[A-Za-z0-9_-]+", node) is None
+                or self.provider_id_pattern is None or self.provider_id_pattern.fullmatch(node) is None):
             raise ExtractError("extract_type")
         return node
 
@@ -192,9 +231,10 @@ def _template(where: str, node: Any, used: set, depth: int = 0) -> None:
         raise PolicyError(f"{where}: bad body value")
 
 
-def _http_cred(where: str, credentials, ref: Any, role: str):
+def _http_cred(where: str, credentials, ref: Any, role: str, *, acquisition_auth: bool = False):
     c = credentials.get(ref) if isinstance(ref, str) and cp.canonical_ref(ref) == ref else None
-    if c is None or c.kind != "http-header":
+    allowed = {"http-header", cp.ACQUISITION_AUTH_KIND} if acquisition_auth else {"http-header"}
+    if c is None or c.kind not in allowed:
         raise PolicyError(f"{where}: {role} must be an http-header credential")
     return c
 
@@ -214,7 +254,7 @@ def _recipe(ref: str, e: Any, credentials, forbidden: frozenset) -> Recipe:
         raise PolicyError(f"{where}: eligible_seats must be a non-empty subset of the target's")
     auth_ref, auth = e["auth"], None
     if auth_ref is not None:
-        auth = _http_cred(where, credentials, auth_ref, "auth")
+        auth = _http_cred(where, credentials, auth_ref, "auth", acquisition_auth=True)
         if not set(seats) <= auth.eligible_seats:
             raise PolicyError(f"{where}: eligible_seats must be a subset of the auth credential's")
     flag = e.get("uses_reserved_auth")
@@ -223,6 +263,8 @@ def _recipe(ref: str, e: Any, credentials, forbidden: frozenset) -> Recipe:
     reserved = auth is not None and auth.tier == "reserved"
     if reserved != (flag is True):
         raise PolicyError(f"{where}: a reserved auth credential needs uses_reserved_auth true, and only that")
+    if reserved and auth.kind != cp.ACQUISITION_AUTH_KIND:
+        raise PolicyError(f"{where}: reserved auth must be acquisition-only")
     rq = e["request"]
     if not isinstance(rq, dict) or set(rq) - _REQUEST_KEYS or {"method", "host", "path"} - set(rq):
         raise PolicyError(f"{where}: bad request")
@@ -274,6 +316,41 @@ def _recipe(ref: str, e: Any, credentials, forbidden: frozenset) -> Recipe:
         raise PolicyError(f"{where}: bad value_pattern") from None
     if "value_pattern" in resp and vpat is None:
         raise PolicyError(f"{where}: bad value_pattern")
+    provider_pointer = provider_pattern = revoke_method = revoke_prefix = None
+    revoke_status = frozenset()
+    lifecycle_keys = {"provider_id_extract", "provider_id_pattern"}
+    has_lifecycle = bool(lifecycle_keys & set(resp)) or "revoke" in e
+    if has_lifecycle:
+        if lifecycle_keys - set(resp) or "revoke" not in e or auth is None:
+            raise PolicyError(f"{where}: provider lifecycle must be complete and authenticated")
+        try:
+            provider_pointer = parse_pointer(resp["provider_id_extract"])
+            provider_pattern = re.compile(resp["provider_id_pattern"])
+        except (TypeError, re.error):
+            raise PolicyError(f"{where}: bad provider id rule") from None
+        rv = e["revoke"]
+        if not isinstance(rv, dict) or set(rv) != _REVOKE_KEYS:
+            raise PolicyError(f"{where}: bad revoke")
+        revoke_method, revoke_prefix, rst = rv["method"], rv["path_prefix"], rv["status"]
+        if revoke_method != "DELETE" or not isinstance(revoke_prefix, str) or not revoke_prefix.endswith("/"):
+            raise PolicyError(f"{where}: bad revoke")
+        # Validate the fixed prefix as a destination path, then prove the auth policy admits the actual DELETE leg.
+        cp._validate_destination(ref, {"host": host, "port": port, "methods": ["DELETE"],
+                                       "path_prefixes": [revoke_prefix]})
+        if cp._match_destination(auth, host, port, revoke_prefix + "x", "DELETE") is None:
+            raise PolicyError(f"{where}: revoke does not match a destination of its auth credential")
+        if (not isinstance(rst, list) or not rst
+                or not all(cp._is_int(s) and (s in FETCH_STATUS_RANGE or s == 404) for s in rst)):
+            raise PolicyError(f"{where}: revoke status must list only 2xx codes and 404 (already absent)")
+        if 404 not in rst:
+            # T-7740 MED-1: the proxy re-DELETEs a recorded provider id until it is confirmed gone (replay and
+            # superseded-key retirement). Without 404 as success, one lost confirmation would refuse every later
+            # rotation of the target for good.
+            raise PolicyError(f"{where}: a provider lifecycle's revoke status must include 404 (already absent)")
+        if not any(s in FETCH_STATUS_RANGE for s in rst):
+            # 404 alone would accept every DELETE without the provider ever confirming one (T-7897 item 4).
+            raise PolicyError(f"{where}: a provider lifecycle's revoke status must include at least one 2xx code")
+        revoke_status = frozenset(rst)
     timeout = e.get("timeout_s", MAX_TIMEOUT_S)
     cap = e["max_per_24h"]
     if (not cp._is_int(timeout) or not 1 <= timeout <= MAX_TIMEOUT_S or not cp._is_int(cap)
@@ -286,7 +363,8 @@ def _recipe(ref: str, e: Any, credentials, forbidden: frozenset) -> Recipe:
         raise PolicyError(f"{where}: an above-the-bar recipe needs operator_approval citing the operator's approval")
     return Recipe(ref, target.ref, frozenset(seats), auth.ref if auth else None, flag is True, method, dest.host,
                   dest.port, path, tuple(sorted(hdrs.items())), body, params, frozenset(st),
-                  parse_pointer(resp["extract"]), vpat, timeout, cap, approval.strip() if approval else None)
+                  parse_pointer(resp["extract"]), vpat, timeout, cap, approval.strip() if approval else None,
+                  provider_pointer, provider_pattern, revoke_method, revoke_prefix, revoke_status)
 
 
 def load_recipes(path, credentials, *, forbidden_hosts=()) -> RecipeSet:

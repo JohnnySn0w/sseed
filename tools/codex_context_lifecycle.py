@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 
-PINNED_CODEX_CLI_VERSION = "0.147.0"
+PINNED_CODEX_CLI_VERSION = "0.172.0"
 CODEX_CONTEXT_SCHEMA_VERSION = 1
 CODEX_CONTEXT_NAMESPACE = "codex-context"
 _ATTRIBUTION_TOLERANCE = timedelta(seconds=30)

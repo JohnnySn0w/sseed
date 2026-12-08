@@ -54,6 +54,9 @@ class AuditFixture(unittest.TestCase):
         self.manifest = self.root / "instance.yaml"
         self.managed = self.root / "managed"
         self.managed.mkdir()
+        # T-7518: the fixture host carries the production managed deny policy as a drop-in, so a
+        # test that rewrites managed-settings.json keeps it (drop-ins merge over the base file).
+        self.write_managed_denies()
         self.proc = self.root / "proc"
         self.proc.mkdir()
         self.write_manifest({"r1": ("orchestrator", "fixture", "claude-code")})
@@ -73,6 +76,14 @@ class AuditFixture(unittest.TestCase):
     def repo(self, account: str = "fixture") -> Path:
         path = self.home(account) / "pantheon-config"
         path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def write_managed_denies(self, names=None) -> Path:
+        dropins = self.managed / "managed-settings.d"
+        dropins.mkdir(exist_ok=True)
+        path = dropins / "00-t7518-deny.json"
+        rows = [{"serverName": n} for n in sorted(audit.REQUIRED_MANAGED_DENIED_MCP if names is None else names)]
+        path.write_text(json.dumps({"deniedMcpServers": rows}), encoding="utf-8")
         return path
 
     def write_json(self, relative: str, value, account: str = "fixture") -> Path:
@@ -931,7 +942,7 @@ class ScanTests(AuditFixture):
         data["mcpServers"]["rogue"] = {"command": "npx"}
         (root / ".mcp.json").write_text(json.dumps(data), encoding="utf-8")
         dropins = self.managed / "managed-settings.d"
-        dropins.mkdir()
+        dropins.mkdir(exist_ok=True)  # setUp's T-7518 deny drop-in already created it
         (dropins / "10-enable.json").write_text(
             json.dumps({"enabledPlugins": {"telegram@claude-plugins-official": True}}), encoding="utf-8"
         )
@@ -943,6 +954,72 @@ class ScanTests(AuditFixture):
             json.dumps({"enabledPlugins": {"telegram@claude-plugins-official": True}}), encoding="utf-8"
         )
         self.assertEqual(self.scan().verdict, "DRIFT")
+
+    # ---- T-7518: the managed tier must keep denying the claude.ai Gmail / Google Drive connectors
+    def _deny_findings(self, result):
+        return [f for f in result.findings if f.reason == "MANAGED_DENY_MISSING"]
+
+    def test_t7518_required_denies_present_is_clean(self):
+        self.assertEqual(self.scan().verdict, "CLEAN")
+        self.assertEqual(self._deny_findings(self.scan()), [])
+
+    def test_t7518_dropped_deny_key_is_drift_naming_each_missing_server(self):
+        (self.managed / "managed-settings.d" / "00-t7518-deny.json").unlink()
+        result = self.scan()
+        self.assertEqual(result.verdict, "DRIFT")
+        self.assertEqual(sorted(f.server for f in self._deny_findings(result)),
+                         ["claude.ai_Gmail", "claude.ai_Google_Drive"])
+        self.assertTrue(all(f.seat == "orchestrator" and f.source_id == "settings:managed"
+                            for f in self._deny_findings(result)))
+
+    def test_t7518_partial_deny_is_drift_for_the_missing_one_only(self):
+        self.write_managed_denies({"claude.ai Gmail"})
+        self.assertEqual([f.server for f in self._deny_findings(self.scan())], ["claude.ai_Google_Drive"])
+
+    def test_t7518_denies_in_the_base_file_count_and_extras_are_fine(self):
+        (self.managed / "managed-settings.d" / "00-t7518-deny.json").unlink()
+        (self.managed / "managed-settings.json").write_text(json.dumps({"deniedMcpServers": [
+            {"serverName": "claude.ai Gmail"}, {"serverName": "claude.ai Google Drive"},
+            {"serverName": "something-else"}, "junk-row", {"serverName": 7}]}), encoding="utf-8")
+        self.assertEqual(self.scan().verdict, "CLEAN")
+
+    def test_t7518_missing_managed_root_is_drift(self):
+        """A rebuild that drops /etc/claude-code entirely must not read as clean."""
+        self.assertEqual(self._deny_findings(self.scan(managed_root=self.root / "absent")).__len__(), 2)
+
+    def test_t7518_codex_seats_are_not_judged_on_claude_managed_settings(self):
+        self.write_manifest({"r1": ("codex", "fixture", "codex")})
+        (self.managed / "managed-settings.d" / "00-t7518-deny.json").unlink()
+        self.assertEqual(self._deny_findings(self.scan()), [])
+
+    def test_t7518_missing_deny_survives_the_real_probe_path(self):
+        """Fable r1: the CLI/monitor path runs each seat through run_probe_command, whose envelope
+        validator rejects a non-plain server name (READER_OUTPUT_INVALID). The finding must arrive
+        intact: DRIFT, seat named, server slug, reason MANAGED_DENY_MISSING."""
+        (self.managed / "managed-settings.d" / "00-t7518-deny.json").unlink()
+        account = __import__("pwd").getpwuid(os.getuid()).pw_name
+        seat = audit.Seat("orchestrator", account, "claude-code", self.home(), self.repo())
+        deadlines = audit._probe_deadlines(audit.DEFAULT_TIMEOUT_SECONDS)
+        command, source = audit.build_probe_invocation(
+            seat, authority=audit.load_authority(AUTHORITY), max_bytes=4096,
+            managed_root=self.managed, proc_root=self.proc, child_deadline=deadlines.child)
+        result = audit.run_probe_command(
+            command, seat="orchestrator", account=account, deadlines=deadlines, input_text=source, cwd=Path("/"))
+        self.assertEqual(result.verdict, "DRIFT", result.to_json())
+        self.assertNotIn("READER_OUTPUT_INVALID", result.to_json())
+        self.assertEqual(sorted((f.seat, f.server, f.reason) for f in self._deny_findings(result)),
+                         [("orchestrator", "claude.ai_Gmail", "MANAGED_DENY_MISSING"),
+                          ("orchestrator", "claude.ai_Google_Drive", "MANAGED_DENY_MISSING")])
+
+    def test_t7518_deny_slug_is_a_plain_name(self):
+        for name in sorted(audit.REQUIRED_MANAGED_DENIED_MCP) + ["a b\tc", "  x  ", "..."]:
+            self.assertTrue(audit._plain_name(audit._deny_slug(name)) or audit._deny_slug(name) == "<invalid>")
+
+    def test_t7518_production_default_is_the_policy_set(self):
+        import inspect
+        for fn in (audit.scan_fleet, audit._scan_seat):
+            self.assertEqual(inspect.signature(fn).parameters["required_managed_denies"].default,
+                             frozenset({"claude.ai Gmail", "claude.ai Google Drive"}))
 
     def test_malformed_unreadable_managed_or_runtime_settings_are_unknown(self):
         (self.managed / "managed-settings.json").write_text("{", encoding="utf-8")
@@ -1725,7 +1802,7 @@ class ContractTests(unittest.TestCase):
                 continue
             name = name_match.group(1)
             self.assertNotIn(name, policy, f"duplicate policy row for {name}")
-            seats = set(re.findall(r"\b(orchestrator|specialist|recovery|archivist|mason|artisan|codex|watchman)\b", cells[1]))
+            seats = set(re.findall(r"\b(orchestrator|specialist|recovery|archivist|mason|artisan|codex|watchman|herald)\b", cells[1]))
             if "listed, not admitted" in cells[1]:
                 seats = set()
             policy[name] = frozenset(seats)

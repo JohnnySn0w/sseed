@@ -163,7 +163,12 @@ class HostControlCase(unittest.TestCase):
         self.registry = SeatRegistry.load(self.registry_path, files=self.files, framework_root=self.framework)
         self.policy = HostPolicy.load(self.policy_path, files=self.files)
         self.journal = BrokerJournal.open(self.journal_path)
-        self.handles = iter(character * 64 for character in "123456789abcdef0")
+        # T-7650: the 16 historical handles first (some tests pin them), then more, because the
+        # envelope test plans once per unmapped installer kind and that set now exceeds 16.
+        self.handles = iter(
+            [character * 64 for character in "123456789abcdef0"]
+            + [f"{number:064x}" for number in range(0x100, 0x140)]
+        )
         self.service = self.build_service()
 
     def build_service(

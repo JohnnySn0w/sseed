@@ -282,14 +282,14 @@ invariant_list:
       source: sop/standard/seat-parity/axes.yaml#codex-worker-guard-hook-trusted
       text: "HARD: codex worker-guard hook trusted"
       class: recorded-probe
-      applies_to: {roles: [peer-daemon-codex, head-engineering-orchestrator, specialist, head-system-orchestrator, engineering-orchestrator-1, engineering-orchestrator-2, head-memory-orchestrator, system-orchestrator-1]}
+      applies_to: {roles: [peer-daemon-codex, head-engineering-orchestrator, specialist, head-system-orchestrator, engineering-orchestrator-1, engineering-orchestrator-2, head-memory-orchestrator, system-orchestrator-1, bridge]}
       on_fail: unhealthy
       machine_check: defined
     - id: ORG-099/codex-lifecycle-hooks-trusted
       source: sop/standard/seat-parity/axes.yaml#codex-lifecycle-hooks-trusted
       text: "HARD: Codex lifecycle orientation hooks trusted"
       class: recorded-probe
-      applies_to: {roles: [peer-daemon-codex, head-engineering-orchestrator, specialist, head-system-orchestrator, head-memory-orchestrator, system-orchestrator-1, engineering-orchestrator-1, engineering-orchestrator-2]}
+      applies_to: {roles: [peer-daemon-codex, head-engineering-orchestrator, specialist, head-system-orchestrator, head-memory-orchestrator, system-orchestrator-1, engineering-orchestrator-1, engineering-orchestrator-2, bridge]}
       on_fail: unhealthy
       machine_check: defined
     - id: ORG-099/chronicle-archive-after-last-restart

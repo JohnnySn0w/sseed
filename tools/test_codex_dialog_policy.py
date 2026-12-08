@@ -75,6 +75,18 @@ class PaneGuardTests(unittest.TestCase):
             self.assertEqual(ar.pane_blocks_paste(f"x\n{needle}\ny"), "model-migration dialog")
         self.assertEqual(ar.pane_blocks_paste("Enter to confirm · Esc to cancel"), "confirm dialog")
 
+    def test_codex_0_172_trust_dialog_blocks_paste(self):
+        # T-7391: live capture from codex 0.172.0 (path shortened). The 0.147 footer
+        # "Press enter to continue" is absent here, so only the new needles catch it.
+        cap = ("  Folder access\n  /work/probe\n\n"
+               "  Trust this folder? Codex can read, edit, and run files here, subject to your\n"
+               "  permission settings.\n\n"
+               "\u203a 1. Trust and continue\n  2. Back to Agent Command Center\n\n"
+               "  enter continue \u00b7 esc back\n")
+        self.assertNotIn("Press enter to continue", cap)
+        self.assertEqual(ar.pane_blocks_paste(cap), "trust dialog")
+        self.assertEqual(ar.pane_blocks_paste("  enter continue \u00b7 esc back"), "trust dialog")
+
     def test_idle_remote_tui_and_unreadable_panes_do_not_block(self):
         self.assertIsNone(ar.pane_blocks_paste(IDLE_REMOTE_TUI))
         self.assertIsNone(ar.pane_blocks_paste(""))

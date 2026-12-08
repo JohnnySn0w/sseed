@@ -108,6 +108,10 @@ fields:
   # appetite (ORG-089)
   - {field: appetite, kind: int, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], required: "when an applicable bet (ORG-089 §Decision.4e)", authority: "ORG-021; ORG-089 §Decision.3; T-3440", status: active}
   - {field: bet_ref, kind: scalar, required: never, authority: "ORG-021; ORG-089; T-3440", status: active}
+  - {field: appetite_value, kind: int, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], required: never, authority: "ORG-089 §Decision.3 (sub-score: value-if-it-works); T-7705", status: active}
+  - {field: appetite_alignment, kind: int, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], required: never, authority: "ORG-089 §Decision.3 (sub-score: strategic alignment); T-7705", status: active}
+  - {field: appetite_reversibility, kind: int, values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], required: never, authority: "ORG-089 §Decision.3 (sub-score: reversibility); T-7705", status: active}
+  - {field: appetite_source, kind: enum, values: [scored, default], required: never, authority: "ORG-089; T-7705", status: active}
   # continuation (ORG-109)
   - {field: authorized_by, kind: scalar, required: never, authority: "ORG-109 §1, §5; T-6605", status: active}
   - {field: continuation, kind: scalar, required: never, authority: "ORG-109 §2, §3; T-6605", status: active}

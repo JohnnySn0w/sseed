@@ -791,7 +791,7 @@ class ArgvAllowlist:
         groups = set(fmanifest.section("groups"))
         ids = {str(a["uid"]) for a in fmanifest.section("accounts").values()}
         ids |= {str(g["gid"]) for g in fmanifest.section("groups").values()}
-        units = {posixpath.basename(u["path"]) for u in fmanifest.section("units").values()}
+        units = {posixpath.basename(u["path"]) for u in fmanifest.section("units").values() if "path" in u}
         observe_paths: set[str] = set()
         mutate_paths: set[str] = set()
         for subject in P.manifest_subjects(fmanifest):

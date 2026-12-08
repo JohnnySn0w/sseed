@@ -544,11 +544,20 @@ def file_sweep_ticket(
                     "for triage (ORG-012 §6)",
     ]
     outcome, tid, detail = _invoke_ticket_file(
-        argv, f"file_sweep_ticket {today.isoformat()}", env
+        argv, f"file_sweep_ticket {today.isoformat()}", env,
+        soft_on_lock_contention=True,  # T-7188
     )
     if outcome == "filed":
         print(f"[{today.isoformat()}] filed knowledge sweep dispatch ticket {tid or '(id?)'} ({n} change(s))")
         _append_runner_log(f"[specialist] knowledge-sweep: filed {tid} ({n} change(s))")
+        return 0
+    if outcome == "lock_held":
+        # T-7188: the seat's own live ticket ops held the git mutation lock past the
+        # kernel's bounded wait. State is not advanced, so the next fire re-diffs
+        # and files; exit 0 rather than OnFailure-paging Recovery.
+        print(f"[{today.isoformat()}] git mutation lock held, filing deferred: "
+              f"lock held, next fire retries ({detail})")
+        _append_runner_log(f"[specialist] knowledge-sweep: lock held, next fire retries")
         return 0
     print(
         f"[{today.isoformat()}] FAILED to file knowledge sweep dispatch ticket: {detail}",

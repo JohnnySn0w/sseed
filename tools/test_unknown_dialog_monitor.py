@@ -407,5 +407,13 @@ class TestPermissionPrompt(TestRun):
         self.assertEqual(state["perm_streak"], 0)
 
 
+class TestHeraldSeatT7635(unittest.TestCase):
+    """T-7635: the unknown-dialog scan derives its seats from the reaper, so Herald is scanned."""
+
+    def test_herald_scanned_and_resolves_to_its_pane(self) -> None:
+        self.assertIn("herald", m._fleet_personas())
+        self.assertEqual(m.seat_pane_target("herald"), ("agent_herald", "agent_herald-main:0"))
+
+
 if __name__ == "__main__":
     unittest.main()

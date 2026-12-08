@@ -32,6 +32,8 @@ export LATE_CONFIRM_POLL_S=0.001  # T-5680: the failure-path late-confirm poll
 # unset = 0) unless a test passes --render-wait.
 export RENDER_POLL_S=0.001
 unset RENDER_WAIT_S
+export CODEX_GUARD_CHECK_TIMEOUT_S=30  # T-7503: a loaded host must not turn a guard look into rc 124
+export CODEX_GUARD_BUDGET_S=60  # T-7503: only the budget test uses a small one (a loaded host must not spend 5s)
 
 # ---------------------------------------------------------------------------
 # Sandbox + fake-bin construction.
@@ -112,6 +114,21 @@ case "${1:-}" in
     fi
     ;;
   capture-pane)
+    # T-7503: the codex post-send guard captures with -e. esc_pane_after_<N> is what that
+    # capture shows once N send-keys calls have happened (the Enter count: paste-buffer is
+    # not counted); absent -> fall through to the plain sequence below.
+    if [[ " $* " == *" -e "* ]]; then
+      [[ -f "$SBX_PATH/esc_capture_delay" ]] && sleep "$(cat "$SBX_PATH/esc_capture_delay")"
+      # r2: esc_seq_<k> is the k-th -e capture (the last one repeats); wins over esc_pane_after_<N>.
+      if [[ -f "$SBX_PATH/esc_seq_1" ]]; then
+        k=$(( $(cat "$SBX_PATH/esc_calls" 2>/dev/null || echo 0) + 1 )); echo "$k" > "$SBX_PATH/esc_calls"
+        have=$(ls "$SBX_PATH"/esc_seq_* | wc -l)
+        cat "$SBX_PATH/esc_seq_$(( k < have ? k : have ))"
+        exit 0
+      fi
+      n_keys=$(cat "$SBX_PATH/sendkeys_calls")
+      [[ -f "$SBX_PATH/esc_pane_after_$n_keys" ]] && { cat "$SBX_PATH/esc_pane_after_$n_keys"; exit 0; }
+    fi
     # T-4371 r1: an optional per-capture cost (a loaded host), and an optional state
     # shown until the first Enter (a paste that renders only then), which leaves
     # pane_states' sequence for the captures after it. Both absent by default.
@@ -975,6 +992,112 @@ SUBMIT_VERIFY_PY="$SBX_VERIFY/verify.py" run_test verifier_error_warns_and_proce
 rm -rf "$SBX_VERIFY"
 run_test socket_flag_threads_through 0 "--socket" "disposable-test-sock" "main:0.0" "Hello, agent"
 run_test env_socket_threads_through 0 "main:0.0" "Hello, agent"
+
+# --- T-7503: the codex post-send guard (codex_post_send.py) ------------------
+# The needle check reads the overflow pane as submitted (no glyph row in view); the guard
+# reads the ESCAPED capture and sees our text still in the composer.
+PANES_DIR="$SCRIPT_DIR/fixtures/codex_panes"
+T7503_OVERFLOW="$SCRIPT_DIR/fixtures/codex_post_send/codex172_overflow_no_footer_2026-12-02_synthetic.txt"
+T7503_TEXT="$(python3 - "$T7503_OVERFLOW" <<'PYEOF'
+import re, sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+print(" ".join(re.sub(r"\x1b\[[0-9;]*m", "", raw).replace("\u2191", "").split()))
+PYEOF
+)"
+T7503_DRAFT="$PANES_DIR/codex172_mason_draft_badge_only_row_escaped_2026-12-02.txt"
+T7503_DRAFT_TEXT="$(cd "$SCRIPT_DIR" && python3 -c 'import sys; import codex_composer as c; print(" ".join(c.codex_composer_text(open(sys.argv[1]).read()).split()))' "$T7503_DRAFT")"
+t7503_clean_pane() { printf '%s\n' "clean pane, nothing pending" > "$SBX/pane_states"; }
+preflight_guard_resends_enter_once_then_passes() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_pane_after_1"
+  cp "$PANES_DIR/codex172_mason_idle_badge_split_tag_escaped_2026-12-02.txt" "$SBX/esc_pane_after_2"
+}
+postcheck_guard_resends_enter_once_then_passes() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "2" ]] || { echo "    expected exactly 2 Enters"; return 1; }
+  grep -q "pressing Enter once more" "$SBX/stderr" || { echo "    expected the resend note"; return 1; }
+}
+run_test guard_resends_enter_once_then_passes 0 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+preflight_guard_stuck_after_one_resend_is_rc2() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_pane_after_1"
+  cp "$T7503_OVERFLOW" "$SBX/esc_pane_after_2"
+}
+postcheck_guard_stuck_after_one_resend_is_rc2() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "2" ]] || { echo "    expected exactly 2 Enters, never a third"; return 1; }
+  grep -q "unconfirmed after one extra Enter" "$SBX/stderr" || { echo "    expected the stuck verdict"; return 1; }
+}
+run_test guard_stuck_after_one_resend_is_rc2 2 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+preflight_guard_modal_blocks_the_extra_enter() {
+  t7503_clean_pane
+  { printf '%s\n' "  Press enter to confirm or esc to cancel"; cat "$T7503_DRAFT"; } > "$SBX/esc_pane_after_1"
+}
+postcheck_guard_modal_blocks_the_extra_enter() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    expected NO extra Enter into a modal"; return 1; }
+  grep -q "stuck:modal" "$SBX/stderr" || { echo "    expected stuck:modal"; return 1; }
+}
+run_test guard_modal_blocks_the_extra_enter 2 "--harness" "codex" "main:0.0" "$T7503_DRAFT_TEXT"
+preflight_guard_does_not_touch_other_harnesses() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_pane_after_1"
+}
+postcheck_guard_does_not_touch_other_harnesses() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    claude-code must keep its single Enter"; return 1; }
+}
+run_test guard_does_not_touch_other_harnesses 0 "main:0.0" "$T7503_TEXT"
+preflight_guard_plain_codex_capture_keeps_the_verdict() { t7503_clean_pane; }
+postcheck_guard_plain_codex_capture_keeps_the_verdict() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    no escapes = no vote, no extra Enter"; return 1; }
+}
+run_test guard_plain_codex_capture_keeps_the_verdict 0 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+
+# r2 item 1: a late repaint after Enter1 must NOT cause a second Enter. Look 1 sees the stuck
+# overflow, look 2 (taken just before the keypress) sees the settled pane.
+IDLE_PANE="$PANES_DIR/codex172_mason_idle_badge_split_tag_escaped_2026-12-02.txt"
+preflight_guard_late_render_causes_no_second_enter() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_seq_1"
+  cp "$IDLE_PANE" "$SBX/esc_seq_2"
+}
+postcheck_guard_late_render_causes_no_second_enter() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    a late render pressed a second Enter"; return 1; }
+}
+run_test guard_late_render_causes_no_second_enter 0 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+# a dialog that opens in the gap gets no Enter either
+preflight_guard_dialog_in_the_gap_gets_no_enter() {
+  t7503_clean_pane
+  cp "$T7503_DRAFT" "$SBX/esc_seq_1"
+  { printf '%s\n' "  Press enter to confirm or esc to cancel"; cat "$PANES_DIR/codex172_mason_draft_badge_only_row_escaped_2026-12-02.txt"; } > "$SBX/esc_seq_2"
+}
+postcheck_guard_dialog_in_the_gap_gets_no_enter() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    an Enter went into the dialog"; return 1; }
+}
+run_test guard_dialog_in_the_gap_gets_no_enter 2 "--harness" "codex" "main:0.0" "$T7503_DRAFT_TEXT"
+# two consecutive resend-enter looks do press, once, and the later settled look passes
+preflight_guard_two_looks_press_once() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_seq_1"; cp "$T7503_OVERFLOW" "$SBX/esc_seq_2"; cp "$IDLE_PANE" "$SBX/esc_seq_3"
+}
+postcheck_guard_two_looks_press_once() {
+  [[ "$(cat "$SBX/sendkeys_calls")" == "2" ]] || { echo "    expected exactly one extra Enter"; return 1; }
+}
+run_test guard_two_looks_press_once 0 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+# r2 item 3: the stuck path stays inside the guard budget even when every capture is slow
+preflight_guard_stuck_path_is_budget_bounded() {
+  t7503_clean_pane
+  cp "$T7503_OVERFLOW" "$SBX/esc_seq_1"
+  echo "1.2" > "$SBX/esc_capture_delay"
+}
+postcheck_guard_stuck_path_is_budget_bounded() {
+  grep -q "budget" "$SBX/stderr" || { echo "    expected the budget verdict"; return 1; }
+  [[ "$(cat "$SBX/sendkeys_calls")" == "1" ]] || { echo "    the Enter must not fire past the budget"; return 1; }
+}
+t0=$SECONDS
+CODEX_GUARD_BUDGET_S=1 run_test guard_stuck_path_is_budget_bounded 2 "--harness" "codex" "main:0.0" "$T7503_TEXT"
+if (( SECONDS - t0 > 15 )); then
+  echo "  FAIL: guard_budget_wallclock (took $((SECONDS - t0))s)"; FAIL=$((FAIL+1)); FAILED_TESTS+=("guard_budget_wallclock")
+else
+  echo "  PASS: guard_budget_wallclock"; PASS=$((PASS+1))
+fi
 
 # T-4371 r1: the gate's seconds -> microseconds parse (pure bash, so an ungated call
 # forks nothing). The fraction is padded, not read as an integer: 0.5s is 500000us.

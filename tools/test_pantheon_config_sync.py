@@ -30,6 +30,11 @@ class TestPantheonConfigSync(unittest.TestCase):
         p = patch.object(sync, "_rebase_in_progress", return_value=False)
         p.start()
         self.addCleanup(p.stop)
+        # T-7942: the sha pin shells out to git; identity here keeps the script call-by-call
+        # (the pin itself is tested against real git).
+        pp = patch("tools._git_utils._pin_refspec", side_effect=lambda cwd, spec: spec)
+        pp.start()
+        self.addCleanup(pp.stop)
         # push_main takes the git mutation lock; with subprocess.run scripted, the
         # lockfile must not be resolved through git (pytest's conftest also sets this).
         tmp = tempfile.TemporaryDirectory()
@@ -206,6 +211,11 @@ class TestPantheonConfigSyncAlertState(unittest.TestCase):
         p = patch.object(sync, "_rebase_in_progress", return_value=False)
         p.start()
         self.addCleanup(p.stop)
+        # T-7942: the sha pin shells out to git; identity here keeps the script call-by-call
+        # (the pin itself is tested against real git).
+        pp = patch("tools._git_utils._pin_refspec", side_effect=lambda cwd, spec: spec)
+        pp.start()
+        self.addCleanup(pp.stop)
         # push_main takes the git mutation lock; with subprocess.run scripted, the
         # lockfile must not be resolved through git (pytest's conftest also sets this).
         tmp = tempfile.TemporaryDirectory()
@@ -444,7 +454,30 @@ class TestPushMainNeverStrands(unittest.TestCase):
         self._git(self.repo, "commit", "-q", "-am", "local")
         with patch("tools._git_utils.mirror_push_after_origin", return_value="mirror pushed") as m:
             sync.push_main()
-        m.assert_called_once_with(self.repo, "main")
+        m.assert_called_once_with(self.repo, f"{self._head(self.repo)}:refs/heads/main")
+
+    def test_mirror_gets_the_pushed_sha_when_main_moves_between_legs(self) -> None:
+        """T-7942: local main moves after origin accepted; origin == mirror afterwards."""
+        from tools import _git_utils
+        mirror = Path(self._tmp.name) / "mirror.git"
+        self._git(Path(self._tmp.name), "init", "-q", "--bare", "-b", "main", str(mirror))
+        self._git(self.repo, "push", "-q", str(mirror), "main")
+        (self.repo / "f.txt").write_text("local\n")
+        self._git(self.repo, "commit", "-q", "-am", "local")
+        pushed = self._head(self.repo)
+        real = _git_utils.mirror_push_after_origin
+
+        def mover(cwd, refspec, **kw):
+            (self.repo / "g.txt").write_text("moved\n")
+            self._git(self.repo, "add", "g.txt")
+            self._git(self.repo, "commit", "-q", "-m", "moved")
+            return real(cwd, refspec, mirror_url=str(mirror))
+
+        with patch("tools._git_utils.mirror_push_after_origin", mover):
+            sync.push_main()
+        self.assertNotEqual(self._head(self.repo), pushed)
+        self.assertEqual(self._head(self.bare), pushed)
+        self.assertEqual(self._head(mirror), self._head(self.bare))
 
     def test_failed_push_never_touches_the_mirror(self) -> None:
         real_run = sync.run

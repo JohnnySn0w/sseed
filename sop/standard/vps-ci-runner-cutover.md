@@ -1,5 +1,7 @@
 # VPS pantheon-config runner cutover
 
+**Status:** Adopted 2026-12-01 by Orchestrator (HO) under msg-3733 principles-as-ratification (below-goal HO-practice procedure; ORG-012: HO authors SOPs). Written for the one-off T-5421 cutover (2026-11-16) and moved here from `sop/remediation/` by T-6870, because it is a how-to procedure, not a recurring failure pattern. Kept for re-installing or rolling back the VPS runner. The operator override-available.
+
 Use this only after the T-5421 bundle has merged and its exact commit has passed
 independent review. The installer registers one repository-scoped listener with
 only the custom `vps` canary label and leaves its system service disabled and

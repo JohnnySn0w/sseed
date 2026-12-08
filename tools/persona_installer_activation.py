@@ -528,7 +528,7 @@ QUARANTINE_DIR_PREFIX = ".installer-quarantine-"
 # On a converged/live seat the controller owns runtime.json etc., so the op is a recorded
 # no-op and moves nothing. One predicate per backend: `_bootstrap_fire_pending`.
 _QUARANTINE_CLASSES = ("runtime-controller", "persona-root", "state-root")
-_PERSONA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_PERSONA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
 def _quarantine_desired(operation: "InstallOperation") -> tuple[str, str, str]:
@@ -581,7 +581,7 @@ _RESIDUE_SAFE_ACTIVE_STATES = frozenset({"inactive", "failed"})
 TMUX_SESSION_KEY_PREFIX = "tmux-session:"
 PANE_LIVE = "live"
 PANE_ABSENT = "absent"
-_TMUX_SESSION_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}$")
+_TMUX_SESSION_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\Z")
 _PANE_ABSENT_STDERR = ("no server running", "can't find session")
 PANE_PROBE_TIMEOUT_SECONDS = 10.0
 
@@ -704,7 +704,7 @@ def _quarantine_pairs(before: Mapping[str, str], target: str | None = None) -> l
         moved = json.loads(before.get("moved", "[]"))
     except (KeyError, ValueError) as exc:
         raise OperationFailed(f"residue quarantine receipt is malformed: {exc}") from exc
-    if not _PERSONA_NAME.match(persona) or not re.match(r"^[0-9A-Za-z-]+$", stamp) or not os.path.isabs(root):
+    if not _PERSONA_NAME.match(persona) or not re.match(r"^[0-9A-Za-z-]+\Z", stamp) or not os.path.isabs(root):
         raise OperationFailed("residue quarantine receipt is malformed")
     if target is not None and target != f"{root.rstrip('/')}/{persona}":
         raise OperationFailed("residue quarantine receipt does not match its mutation target")

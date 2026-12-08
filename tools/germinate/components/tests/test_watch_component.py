@@ -38,6 +38,7 @@ from tools.germinate.engine.run_state import RunStore
 from tools.germinate.engine.tests import helpers as H
 from tools.germinate.planner_sandbox.admission import coordinator
 from tools.germinate.registry.contract_digest import compute_contract_digest
+from tools.germinate.registry.tests.open_ticket import assert_open_ticket
 from tools.germinate.components import watch_live_reader as LR
 from tools.germinate.components import watch_identity as WI
 from tools.germinate.engine.run_state import RunTuple, encode_plan, new_ulid
@@ -110,6 +111,12 @@ def _repo(tmp_path: Path) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     for name in FILES:
         shutil.copy(COMPONENTS / name, directory / name)
+    (repo / "tools/systemd/system").mkdir(parents=True)
+    (repo / "tools/dbus/system.d").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "tools/systemd/system/pantheon-watch-health.service",
+                repo / "tools/systemd/system/pantheon-watch-health.service")
+    shutil.copy(REPO_ROOT / "tools/dbus/system.d/org.pantheon.Watch1.conf",
+                repo / "tools/dbus/system.d/org.pantheon.Watch1.conf")
     digest = compute_contract_digest(directory / "watch.yaml")
     H.make_checkout(repo, [H.row(CID, digest, steward="specialist")])
     return repo
@@ -180,15 +187,17 @@ def test_real_contract_loads_and_registry_row_validates():
         "install": "covered", "configure": "covered", "health": "partial",
         "update": "covered", "remove": "covered",
     }
-    assert row["legs"]["health"]["ticket"] == "T-5990"
-    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == "T-5990"
+    owner = assert_open_ticket(REPO_ROOT, row["legs"]["health"]["ticket"])
+    assert row["adoption_gaps"]["adoption_evidence.emitter"]["ticket"] == owner
     assert "plan_repair" not in row["adoption_gaps"]
     body = yaml.safe_load((COMPONENTS / "watch.yaml").read_text(encoding="utf-8"))["component"]
     assert body["steward"] == row["steward"] == "specialist"
     assert body["depends_on"] == [] and body["scopes"] == ["system"]  # D4
     assert body["privilege"] == {"seat": [KIND, P.RETIRE_KIND, P.REINSTALL_KIND]}
     assert set(body["legs"]) == {"install", "configure", "update", "remove", "repair", "verify"}
-    assert "emitter" not in body  # D5: no Health1 emitter exists
+    assert body["emitter"]["invariant_list_ref"] == body["legs"]["verify"]["invariant_list_ref"]
+    assert body["emitter"]["root_resources"]["resource_owner"] == CID
+    assert body["emitter"]["root_resources"]["physical_applier"] == "host-substrate"
     assert [g["id"] for g in body["gates"]] == [GATE, RETIRE_GATE, P.REINSTALL_GATE]
     assert all(g["approval"] == {"class": "operator"} and g["irreversible"] is False for g in body["gates"])
     invariants = yaml.safe_load((COMPONENTS / "watch.invariants.yaml").read_text(encoding="utf-8"))

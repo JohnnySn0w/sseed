@@ -26,7 +26,7 @@ SERVICE = ROOT / "tools" / "systemd" / "system" / "pantheon-config-vps-runner.se
 SLICE = ROOT / "tools" / "systemd" / "system" / "pantheon-config-vps-runner.slice"
 CANARY = ROOT / ".github" / "workflows" / "vps-runner-canary.yml"
 INSTANCE = ROOT / "instance.yaml"
-RUNBOOK = ROOT / "sop" / "remediation" / "vps-ci-runner-cutover.md"
+RUNBOOK = ROOT / "sop" / "standard" / "vps-ci-runner-cutover.md"
 
 EXACT_SURFACE = {
     "/opt/actions-runner-pantheon-config-vps",

@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 from tools.host_control import approval_client as client_module
+from tools.host_control import dbus_service
 from tools.host_control.approval import contracts as approval_contracts
 from tools.host_control.approval import wire as approval_wire
 from tools.host_control.approval_client import (
@@ -340,9 +341,14 @@ class JournalOwnershipTests(unittest.TestCase):
 DBUS_DAEMON = shutil.which("dbus-daemon")
 try:
     import dbus  # noqa: F401
+    import dbus.bus  # noqa: F401
+    import dbus.exceptions  # noqa: F401
+    import dbus.mainloop.glib  # noqa: F401
+    import dbus.service  # noqa: F401
+    from gi.repository import GLib  # noqa: F401
 
-    _DBUS = True
-except ImportError:  # pragma: no cover
+    _DBUS = dbus_service.DBUS_AVAILABLE
+except (AttributeError, ImportError):  # pragma: no cover
     _DBUS = False
 
 _BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC

@@ -288,7 +288,7 @@ def test_live_group_refusal_through_run_install_is_typed_exit_1(live):
 def test_production_launcher_malformed_identities_is_typed(monkeypatch, tmp_path):
     from tools.germinate.components import harness_manager_root as HMR
 
-    def boom(doc):
+    def boom(doc, repo_root=None):
         raise HMR.IdentityRefused("roles.x.identity.uid: not an int")
 
     monkeypatch.setattr(HMR, "load_instance", lambda p: {"roles": {}})
@@ -302,7 +302,7 @@ def test_malformed_identities_through_run_install_maps_to_exit_1(live, monkeypat
     from tools.germinate.components import harness_manager_root as HMR
 
     monkeypatch.setattr(HMR, "load_instance", lambda p: {"roles": {}})
-    monkeypatch.setattr(HMR, "identities", lambda d: (_ for _ in ()).throw(HMR.IdentityRefused("bad")))
+    monkeypatch.setattr(HMR, "identities", lambda d, r=None: (_ for _ in ()).throw(HMR.IdentityRefused("bad")))
 
     def launch(a, d):
         LR.production_launcher(tmp_path)

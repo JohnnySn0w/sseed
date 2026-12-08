@@ -355,6 +355,70 @@ class TestActiveSpendStateMachine(unittest.TestCase):
         self.assertEqual(spend, 7200)
 
 
+class TestAwaitingMergePausesSpend(unittest.TestCase):
+    """T-3430: time spent awaiting an external merge is not work. 83% of the
+    shipped tickets with >24 h active spend in the warm-up store went through
+    awaiting-merge, so counting it made the breaker fire on merge-queue latency."""
+
+    def _t(self, s: str) -> datetime:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+    def test_set_pauses_and_resolve_after_pause_is_clean(self) -> None:
+        T0, T1, T2 = "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z", "2026-12-02T20:00:00Z"
+        body = _spend_body([(T0, "claimed"), (T1, "awaiting-merge set @abc; awaiting merge: x#1"),
+                            (T2, "resolved")])
+        seconds, malformed = tg._active_spend_impl(body, self._t(T2))
+        self.assertEqual(seconds, 3600)   # only claim -> awaiting-merge set
+        self.assertFalse(malformed)       # resolve while paused is not a malformed close
+
+    def test_cleared_resumes_and_repeated_set_is_noop(self) -> None:
+        T = ["2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z", "2026-12-01T05:00:00Z",
+             "2026-12-01T09:00:00Z", "2026-12-01T09:30:00Z", "2026-12-01T12:00:00Z"]
+        body = _spend_body([
+            (T[0], "claimed"),
+            (T[1], "awaiting-merge set @a; awaiting merge: x#1"),
+            (T[2], "awaiting-merge set @b; awaiting merge: x#2"),   # ref update while paused
+            (T[3], "awaiting-merge cleared @c"),                     # rebound: work resumes
+            (T[4], "awaiting-merge set @d; awaiting merge: x#3"),
+            (T[5], "resolved"),
+        ])
+        seconds, malformed = tg._active_spend_impl(body, self._t(T[5]))
+        self.assertEqual(seconds, 3600 + 1800)
+        self.assertFalse(malformed)
+
+    def test_still_awaiting_does_not_accrue_to_now(self) -> None:
+        body = _spend_body([("2026-12-01T00:00:00Z", "claimed"),
+                            ("2026-12-01T00:30:00Z", "awaiting-merge set @a; awaiting merge: x#1")])
+        self.assertEqual(
+            tg.active_spend_from_transition_log(body, now=self._t("2026-12-03T00:00:00Z")), 1800)
+
+
+class TestBandBudgetLookup(unittest.TestCase):
+    """T-3430: the policy file documents range keys ("1-3"); the lookup now honours
+    them as well as per-score keys (a per-score key wins)."""
+
+    def _pol(self, bands):
+        return tg.AppetitePolicy(mode="active", calibration_version=1, bands=bands)
+
+    def test_range_keys(self) -> None:
+        pol = self._pol({"1-3": 3600, "4-6": 7200, "7-10": 86400})
+        self.assertEqual(tg._appetite_band_budget(pol, 2), 3600)
+        self.assertEqual(tg._appetite_band_budget(pol, 6), 7200)
+        self.assertEqual(tg._appetite_band_budget(pol, 10), 86400)
+
+    def test_per_score_key_wins_and_unmapped_is_none(self) -> None:
+        pol = self._pol({"1-3": 3600, 2: 100, "x-y": 5})
+        self.assertEqual(tg._appetite_band_budget(pol, 2), 100)
+        self.assertIsNone(tg._appetite_band_budget(pol, 9))
+
+    def test_shipped_policy_file_is_active_and_maps_every_score(self) -> None:
+        pol = tg.load_appetite_policy(Path(__file__).resolve().parent.parent / "rulebook" / "policies" / "appetite-time-budget.yaml")
+        self.assertIsNotNone(pol)
+        budgets = [tg._appetite_band_budget(pol, a) for a in range(1, 11)]
+        self.assertTrue(all(b and b > 0 for b in budgets), budgets)
+        self.assertEqual(budgets, sorted(budgets))   # monotone: more appetite, more budget
+
+
 # ---------------------------------------------------------------------------
 # Re-decision verbs: drop / reopen / re-earn / adjust-appetite.
 # ---------------------------------------------------------------------------

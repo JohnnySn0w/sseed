@@ -383,7 +383,7 @@ class RoutingTests(StoreCase):
     def _run(self, live, evidence="small\n", **kw):
         spec = make_spec(candidates=(CAND_X, CAND_S), **kw)
         ports = self.ports(liveness=lambda c: c.name in live)
-        for _ in range(3):
+        for _ in range(3 + es.PAGE_CONFIRM_N - 1):  # open (1st page reading), then confirm (T-6789)
             self.obs(spec, es.Broken("f1", evidence), ports)
         fm, _ = ticket.parse_front_matter(self.origin_ticket_text())
         return fm
@@ -409,7 +409,7 @@ class RoutingTests(StoreCase):
         failing = self.ports(liveness=lambda c: c.name in live,
                              filer=lambda argv: es.FileResult(1, "", "fake filer down"))
 
-        for _ in range(3):
+        for _ in range(3 + es.PAGE_CONFIRM_N - 1):  # T-6789: open, then confirm the page route
             self.obs(spec, B(), failing)
         (ep,) = self.episodes(spec)
         self.assertEqual((ep["delivery"]["phase"], ep["delivery"]["route"]["kind"]),
@@ -434,7 +434,7 @@ class RoutingTests(StoreCase):
         spec = make_spec(candidates=(CAND_X, CAND_S))
         failing = self.ports(liveness=lambda _c: False,
                              filer=lambda argv: es.FileResult(1, "", "fake filer down"))
-        for _ in range(3):
+        for _ in range(3 + es.PAGE_CONFIRM_N - 1):  # T-6789: open, then confirm the page route
             self.obs(spec, B(), failing)
 
         # Simulate a page-route record written before route_page_notified existed.
@@ -459,6 +459,7 @@ class RoutingTests(StoreCase):
             raise RuntimeError("page transport down")
 
         first = self.ports(liveness=lambda _c: False, page=page_fails)
+        self.obs(spec, B(), first)  # T-6789: 1st page reading is deferred, nothing paged yet
         with self.assertRaisesRegex(RuntimeError, "page transport down"):
             self.obs(spec, B(), first)
         (ep,) = self.episodes(spec)
@@ -500,7 +501,7 @@ class RoutingTests(StoreCase):
     def test_recovery_subject_deferred_pages_instead_of_routing_to_recovery(self):  # T-5999 Recovery condition
         spec = make_spec(candidates=rev.REPAIR_CANDIDATES, harness="codex", account="agent-recovery")
         ports = self.ports()
-        for _ in range(3):
+        for _ in range(3 + es.PAGE_CONFIRM_N - 1):  # T-6789: confirm the page route before filing
             self.obs(spec, es.Broken("x:recovery", ("z" * 99 + "\n") * 400), ports)
         fm, _ = ticket.parse_front_matter(self.origin_ticket_text())
         self.assertEqual((fm["evidence_deferred"], fm["repair_route"]), ("true", "page"))
@@ -573,6 +574,223 @@ class BT3SeamTests(StoreCase):
         self.assertEqual((ep["state"], ep["delivery"]["phase"]), ("EMITTED", "VERIFIED"))
         self.assertEqual(len(self.fx.origin_ticket_files()), 1)
         self.assertIn(f"episode_id: {eid}", self.origin_ticket_text())
+
+    def test_reemit_orphan_restarts_the_rebase_retry_budget(self):  # T-7529
+        """A re-emit is a fresh delivery: rebase_retries (and the stale last_error) reset with
+        push_failures, so the first RE_ENTER after it is a retry, not an outright failure."""
+        spec, eid = self._delivered()
+        path = es.store_path(spec.domain_key, self.state.name)
+        doc = es._load(path, spec.domain_key)
+        ep = doc["episodes"][eid]
+        ep["delivery"].update(rebase_retries=es.MAX_REBASE_RETRIES + 1, last_error="rebase edge: RE_ENTER: x")
+        es._save(path, doc)
+        seen = {}
+
+        def fake_drive(_doc, ep, *_a, **_k):
+            seen.update(ep["delivery"])
+        with mock.patch.object(es, "_drive", fake_drive):
+            es.reemit_orphan(spec, eid, ports=self.ports(), state_dir=self.state.name)
+        self.assertEqual(seen.get("rebase_retries"), 0)
+        self.assertIsNone(seen.get("last_error"))
+        self.assertEqual(seen.get("push_failures"), 0)
+        (after,) = [e for e in self.episodes(spec) if e["episode_id"] == eid]
+        self.assertEqual(after["delivery"]["rebase_retries"], 0)
+
+    def test_reemit_orphan_drops_leftover_rebase_controller_state(self):  # T-7541
+        """A leftover delivery-rebase state file (reenter_count past the cap) belongs to the old
+        delivery: reemit removes it, so the fresh delivery neither errors nor pages RE-ENTER CAP."""
+        from tools import delivery_rebase_controller as drc
+        spec, eid = self._delivered()
+        sdir = Path(self.state.name) / "delivery-rebase"
+        drc.save_state(eid, "RE_ENTER", "a" * 40, reenter_count=drc.MAX_REENTERS + 1, state_dir=sdir)
+        self.assertIsNotNone(drc.load_state(eid, sdir))
+        with mock.patch.object(es, "_drive", lambda *_a, **_k: None):
+            es.reemit_orphan(spec, eid, ports=self.ports(), state_dir=self.state.name)
+        self.assertIsNone(drc.load_state(eid, sdir))
+
+
+
+class PageDeferralTests(StoreCase):
+    """T-6789 (Recovery-decided option C): a page route is confirmed over PAGE_CONFIRM_N page readings
+    (or capped at PAGE_DEFER_CAP_K readings) BEFORE the ticket is filed to the requester. Unknown
+    (evidence-fault) readings neither count toward the streak nor reset it."""
+    UNK = rev.UNKNOWN
+
+    def setUp(self):
+        super().setUp()
+        self.spec = make_spec(n=1, candidates=(CAND_X, CAND_S))
+        self.read = {"consultant": False, "orchestrator": False}
+
+    tok = 0
+
+    def cycle(self, drives=2, **readings):
+        """One RUNNER cycle: its own cycle_token, driven ``drives`` times off one health snapshot
+        (observe, then reconcile, as run_cycle does in production)."""
+        self.read.update(readings)
+        PageDeferralTests.tok += 1
+        ports = self.ports(liveness=lambda c: self.read[c.name], cycle_token=f"cycle-{self.tok}")
+        r = self.obs(self.spec, B(), ports)
+        for _ in range(drives - 1):
+            es.reconcile([self.spec], ports=ports, state_dir=self.state.name)
+        return r
+
+    def test_two_drives_in_one_cycle_token_count_one_reading(self):  # review blocker 1
+        ports = self.ports(liveness=lambda c: False, cycle_token="same-cycle")
+        self.obs(self.spec, B(), ports)
+        es.reconcile([self.spec], ports=ports, state_dir=self.state.name)
+        es.reconcile([self.spec], ports=ports, state_dir=self.state.name)
+        d = self.ep()["delivery"]
+        self.assertEqual((d["page_streak"], d["deferral_cycles"], self.filed(), self.pages), (1, 1, 0, []))
+        later = self.ports(liveness=lambda c: False, cycle_token="second-cycle")
+        self.obs(self.spec, B(), later)
+        self.assertEqual((self.filed(), len(self.pages)), (1, 1))
+
+    def test_live_reading_files_on_a_drive_in_an_already_counted_cycle(self):
+        ports = self.ports(liveness=lambda c: False, cycle_token="t")
+        self.obs(self.spec, B(), ports)
+        live = self.ports(liveness=lambda c: True, cycle_token="t")  # same token, candidate recovered
+        es.reconcile([self.spec], ports=live, state_dir=self.state.name)
+        self.assertEqual((self.filed(), self.pages), (1, []))
+
+    def test_cap_names_unknown_candidate_seen_before_the_kth_reading(self):  # review item 3
+        for _ in range(es.PAGE_DEFER_CAP_K - 1):
+            self.cycle(consultant=False, orchestrator=rev.Unknown("export heartbeat stale"))
+        self.assertEqual(self.pages, [])
+        self.cycle(consultant=False, orchestrator=False)    # K-th reading: definitively down, so unknown=False
+        self.assertEqual(len(self.pages), 1)
+        self.assertIn("route unconfirmed after 6 readings", self.pages[0][1])
+        self.assertIn("orchestrator (export heartbeat stale)", self.pages[0][1])
+
+    def test_unknown_seen_keeps_latest_reason_per_name_and_at_most_three(self):
+        seen = es._merge_unknown_seen([["a", "1"], ["b", "2"], ["c", "3"]], [["a", "9"], ["d", "4"]])
+        self.assertEqual(seen, [["c", "3"], ["a", "9"], ["d", "4"]])
+
+    def ep(self):
+        (ep,) = self.episodes(self.spec)
+        return ep
+
+    def all_down(self):
+        return dict(consultant=False, orchestrator=False)
+
+    def all_unknown(self):
+        return dict(consultant=rev.Unknown("record stale"), orchestrator=rev.Unknown("export heartbeat missing or invalid"))
+
+    def filed(self):
+        return len(self.fx.origin_ticket_files())
+
+    def test_constants_cite_recovery_decision(self):
+        self.assertEqual((es.PAGE_CONFIRM_N, es.PAGE_DEFER_CAP_K), (2, 6))
+
+    def test_one_page_reading_then_live_files_to_live_without_page(self):  # Recovery 1
+        self.cycle()
+        self.assertEqual((self.ep()["delivery"]["phase"], self.ep()["delivery"]["page_streak"], self.filed()),
+                         (es.NONE, 1, 0))
+        self.cycle(consultant=True)
+        fm, _ = ticket.parse_front_matter(self.origin_ticket_text())
+        self.assertEqual(fm["repair_route"], "consultant@codex")
+        self.assertEqual(self.pages, [])
+
+    def test_two_consecutive_pages_file_to_requester_with_exactly_one_page(self):  # Recovery 2 + N boundary
+        self.cycle()
+        self.assertEqual((self.filed(), len(self.pages)), (0, 0))      # N-1: still deferred
+        self.cycle()
+        fm, _ = ticket.parse_front_matter(self.origin_ticket_text())   # N: confirmed
+        self.assertEqual(fm["repair_route"], "page")
+        self.assertEqual(fm["target"], "role:system_orchestrator")
+        self.assertEqual(len(self.pages), 1)
+        self.assertNotIn("unconfirmed", self.pages[0][1])
+        self.cycle()
+        self.assertEqual(len(self.pages), 1)
+
+    def test_page_unknown_page_confirms_at_second_page(self):  # Recovery 3
+        self.cycle()
+        self.cycle(**self.all_unknown())
+        d = self.ep()["delivery"]
+        self.assertEqual((d["page_streak"], d["deferral_cycles"], self.filed()), (1, 2, 0))  # not reset
+        self.cycle(**self.all_down())
+        self.assertEqual((self.filed(), len(self.pages)), (1, 1))
+
+    def test_mixed_down_and_unknown_candidates_is_an_unknown_reading(self):
+        self.cycle(consultant=False, orchestrator=self.UNK)
+        self.assertEqual(self.ep()["delivery"]["page_streak"], 0)
+
+    def test_live_after_one_page_reading_never_pages(self):  # Recovery 4
+        self.cycle()
+        self.cycle(orchestrator=True)
+        self.assertEqual((self.filed(), self.pages), (1, []))
+
+    def test_all_unknown_files_and_pages_with_cap_reason_at_k(self):  # Recovery 5 + K boundary
+        for i in range(es.PAGE_DEFER_CAP_K - 1):
+            self.cycle(**self.all_unknown())
+            self.assertEqual((self.filed(), self.pages), (0, []), i)       # K-1 readings: deferred
+        self.cycle(**self.all_unknown())                                    # K-th reading
+        self.assertEqual(self.filed(), 1)
+        self.assertEqual(len(self.pages), 1)
+        self.assertIn(f"route unconfirmed after {es.PAGE_DEFER_CAP_K} readings", self.pages[0][1])
+        self.assertTrue(self.ep()["delivery"]["page_reason"].startswith(
+            f"route unconfirmed after {es.PAGE_DEFER_CAP_K} readings"))
+
+    def test_persistently_unknown_candidate_cap_page_names_it_and_its_reason(self):  # Recovery: fixable evidence
+        down_but_one = dict(consultant=False, orchestrator=rev.Unknown("export heartbeat stale"))
+        for _ in range(es.PAGE_DEFER_CAP_K):
+            self.cycle(**down_but_one)
+        self.assertEqual(len(self.pages), 1)
+        body = self.pages[0][1]
+        self.assertIn("route unconfirmed after 6 readings", body)
+        self.assertIn("unknown liveness: orchestrator (export heartbeat stale)", body)
+        self.assertNotIn("consultant", body.split("unknown liveness:")[1])   # a definitively-down seat is not blamed
+
+    def test_unknown_clause_is_bounded(self):
+        many = [[f"seat{i}", "x" * 500] for i in range(7)]
+        clause = es._unknown_clause(many)
+        self.assertEqual(clause.count("seat"), 3)
+        self.assertIn("+4 more", clause)
+        self.assertLess(len(clause), 3 * 100 + 60)
+
+    def test_deferral_counters_survive_a_runner_restart(self):  # Recovery 6
+        self.cycle()
+        self.cycle(**self.all_unknown())
+        self.assertEqual(self.filed(), 0)
+        reloaded = es.load_domain(self.spec.domain_key, self.state.name)   # a fresh runner reads from disk
+        (ep,) = reloaded["episodes"].values()
+        self.assertEqual((ep["delivery"]["page_streak"], ep["delivery"]["deferral_cycles"]), (1, 2))
+        self.cycle(**self.all_down())                                       # new process, same state: 2nd page
+        self.assertEqual((self.filed(), len(self.pages)), (1, 1))
+
+    def test_failed_file_after_confirmation_retries_without_repage_or_recount(self):  # Recovery 9
+        self.cycle()
+        PageDeferralTests.tok += 1
+        failing = self.ports(liveness=lambda c: False, filer=lambda argv: es.FileResult(1, "", "filer down"),
+                             cycle_token=f"cycle-{self.tok}")
+        self.obs(self.spec, B(), failing)                                   # confirm: pages once, file fails
+        d = self.ep()["delivery"]
+        self.assertEqual((d["phase"], len(self.pages), d["page_streak"], d["deferral_cycles"]), (es.NONE, 1, 2, 2))
+        PageDeferralTests.tok += 1
+        failing = self.ports(liveness=lambda c: False, filer=lambda argv: es.FileResult(1, "", "filer down"),
+                             cycle_token=f"cycle-{self.tok}")
+        self.obs(self.spec, B(), failing)
+        self.assertEqual(self.pages and len(self.pages), 1)
+        d = self.ep()["delivery"]
+        self.assertEqual((d["page_streak"], d["deferral_cycles"]), (2, 2))  # retry does not recount
+        self.cycle()                                                        # filer works again
+        self.assertEqual((self.filed(), len(self.pages)), (1, 1))
+
+    def test_no_repage_on_reemit_orphan(self):  # Recovery 7
+        self.cycle()
+        self.cycle()
+        (name,) = self.fx.origin_ticket_files()
+        eid = self.ep()["episode_id"]
+        peer = self.fx.root / "peer-del"
+        git("clone", str(self.fx.origin), str(peer), cwd=self.fx.root)
+        for k, v in (("user.email", "p@p"), ("user.name", "p"), ("commit.gpgsign", "false")):
+            git("config", k, v, cwd=peer)
+        git("rm", "-q", name, cwd=peer)
+        git("commit", "-q", "-m", "groom away", cwd=peer)
+        git("push", "-q", "origin", "HEAD:main", cwd=peer)
+        git("pull", "-q", "--rebase", "origin", "main", cwd=self.fx.repo)
+        self.assertEqual(self.filed(), 0)
+        es.reemit_orphan(self.spec, eid, ports=self.ports(liveness=lambda c: False), state_dir=self.state.name)
+        self.assertEqual((self.filed(), len(self.pages)), (1, 1))          # re-filed, no second page
 
 
 class HeartbeatTests(StoreCase):

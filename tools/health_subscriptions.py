@@ -5,7 +5,7 @@ The fleet health collector (tools/health_collector.py) reads every uniform healt
 (ORG-068 SS92). WHICH emitters it reads used to be code (a tuple of host services plus a
 persona fan-out). It is now derived from the registry's emitter declarations:
 
-  (a) contract ``emitter:`` blocks, scanned over tools/germinate/components/*.yaml
+  (a) collector-ready contract ``emitter:`` blocks, scanned over tools/germinate/components/*.yaml
       (NON_CONTRACT_SUFFIXES files are skipped: invariant lists, manifests, sidecars):
         * ``interface: org.pantheon.PersonaController1`` (session bus): fans out over the
           persona roster as ``persona-controller.<persona>``; registry_component is the
@@ -14,7 +14,7 @@ persona fan-out). It is now derived from the registry's emitter declarations:
           ``{component_id, bus_name, object_path}``; ``endpoints`` is REQUIRED for Health1
           and REJECTED for PersonaController1.
   (b) the sidecar tools/germinate/components/health-collector.subscriptions.yaml: rows for
-      a component that needs a collector input but has no emitter declaration yet: D-Bus
+      a component that needs a collector input but has no collector-ready emitter declaration yet: D-Bus
       Health1 rows and bounded ``file_freshness`` rows. A sidecar row is refused as soon as
       its registry_component's own contract declares an emitter (retire the row).
 
@@ -25,15 +25,20 @@ unless the caller passes ``registry_ids``.
 from __future__ import annotations
 
 import re
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from tools.germinate import health1_root_contract as HRC
+
 HEALTH1_INTERFACE = "org.pantheon.Health1"
 PC_INTERFACE = "org.pantheon.PersonaController1"
 INTERFACE_BUS = {PC_INTERFACE: "session", HEALTH1_INTERFACE: "system"}
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPONENTS_DIR = Path(__file__).resolve().parent / "germinate" / "components"
 SIDECAR_NAME = "health-collector.subscriptions.yaml"
 #: files under components/ that are not component contracts (the ONE list; the handler imports it)
@@ -84,7 +89,7 @@ def _load(path: Path) -> object:
 
 
 def declared_emitters(components_dir: Path | None = None) -> dict[str, dict]:
-    """``{component_id: emitter block}`` for every contract that declares an ``emitter:`` block."""
+    """Collector-ready emitters; declaration-only root resources await T-5990 activation."""
 
     out: dict[str, dict] = {}
     for path in contract_paths(components_dir or COMPONENTS_DIR):
@@ -100,6 +105,14 @@ def declared_emitters(components_dir: Path | None = None) -> dict[str, dict]:
             raise SubscriptionError(f"{path.name}: emitter declared on a contract without a usable id")
         if not isinstance(emitter, dict):
             raise SubscriptionError(f"{cid}: emitter block is not a mapping")
+        if "root_resources" in emitter:
+            try:
+                declaration = HRC.declaration_from_body(body, path)
+            except HRC.RootResourceError as exc:
+                raise SubscriptionError(f"{cid}: invalid declaration-only root_resources: {exc}") from None
+            if declaration is None:
+                raise SubscriptionError(f"{cid}: root_resources declaration disappeared during validation")
+            continue
         out[cid] = emitter
     return out
 
@@ -213,3 +226,54 @@ def derive(personas, components_dir: Path | None = None, *, registry_ids=None) -
             raise SubscriptionError(f"duplicate component_id {row.component_id!r} in the subscription set")
         seen.add(row.component_id)
     return tuple(rows)
+
+
+def _git_state_reader(repo_root: Path):
+    """``() -> (head_sha, index_locked) | None``; None when git state is unreadable.
+
+    The lock path comes from ``git rev-parse --git-path index.lock`` (computed once; a worktree's
+    ``.git`` is a file, so ``<repo>/.git/index.lock`` would never see its lock)."""
+
+    root = Path(repo_root)
+
+    def _git(*args: str) -> str | None:
+        try:
+            out = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                                 timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        text = out.stdout.strip()
+        return text if out.returncode == 0 and text else None
+
+    raw = _git("rev-parse", "--git-path", "index.lock")
+    lock = None if raw is None else (Path(raw) if Path(raw).is_absolute() else root / raw)
+
+    def read():
+        head = _git("rev-parse", "HEAD")
+        if head is None or lock is None:
+            return None
+        return head, lock.exists()
+
+    return read
+
+
+def derive_stable(personas, components_dir: Path | None = None, *, registry_ids=None,
+                  repo_root: Path | None = None, git_state=None, sleep=time.sleep, attempts: int = 3):
+    """``derive`` that survives a torn read while the live clone is mid-checkout (T-7903).
+
+    A ``SubscriptionError`` is retried (up to ``attempts``, ~1s apart) only if the tree was in flux:
+    HEAD differs before/after the attempt, or ``index.lock`` is held at either point. A mismatch at a
+    stable HEAD with no lock, or with unreadable git state, raises at once (real drift)."""
+
+    read = git_state or _git_state_reader(repo_root or REPO_ROOT)
+    for attempt in range(1, attempts + 1):
+        before = read()
+        try:
+            return derive(personas, components_dir, registry_ids=registry_ids)
+        except SubscriptionError:
+            after = read()
+            in_flux = (before is not None and after is not None
+                       and (before[0] != after[0] or before[1] or after[1]))
+            if not in_flux or attempt == attempts:
+                raise
+            sleep(1.0)

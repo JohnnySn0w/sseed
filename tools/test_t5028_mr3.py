@@ -352,13 +352,13 @@ class QuarantineToolTests(_Base):
     def test_land_and_drop_need_an_id_and_a_reason(self) -> None:
         code, _out, err = self._main(["specialist", "quarantine", "land"])
         self.assertEqual(code, 2)
-        self.assertIn("quarantine land requires <entry-id>", err)
+        self.assertIn("quarantine land requires exactly one of <entry-id> or --index N", err)
         code, _out, err = self._main(["specialist", "quarantine", "drop", "x"])
         self.assertEqual(code, 2)
         self.assertIn("--reason is required for 'quarantine drop'", err)
         code, _out, err = self._main(["specialist", "quarantine", "list", "x"])
         self.assertEqual(code, 2)
-        self.assertIn("quarantine list takes no <entry-id>", err)
+        self.assertIn("quarantine list takes neither <entry-id> nor --index", err)
 
     def test_status_counts_open_rows_only(self) -> None:
         first = self._quarantine("a-1")

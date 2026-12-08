@@ -310,14 +310,14 @@ def test_adding_the_codex_persona_changes_only_its_stage_plan_in_the_fleet(tmp_p
         assert "codex-telegram.unit-install" in plans_with[persona], persona  # control: paired seats still plan the bridge
 
 
-def test_the_bridge_set_is_the_four_claude_paired_plus_codex_only(real):
+def test_the_bridge_set_is_the_claude_paired_plus_codex_only(real):
     _src, personas = bridge.parse_bridge_block(real.installer["codex_telegram_bridge"])
-    assert set(personas) == {"orchestrator", "specialist", "recovery", "archivist", "codex"}
+    assert set(personas) == {"orchestrator", "specialist", "recovery", "archivist", "herald", "codex"}  # T-7577: + herald
     assert {p for p, raw in personas.items() if raw.get("topology") == "codex-only"} == {"codex"}
 
 
 def test_every_bridge_binding_resolves_from_the_real_manifest(real):
-    for persona in ("orchestrator", "specialist", "recovery", "archivist", "codex"):
+    for persona in ("orchestrator", "specialist", "recovery", "archivist", "herald", "codex"):
         assert bridge.binding_from_manifest(real, persona).persona == persona
 
 

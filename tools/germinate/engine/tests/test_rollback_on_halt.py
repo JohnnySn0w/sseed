@@ -532,8 +532,8 @@ def test_after_a_completed_auto_rollback_re_entry_is_a_no_op(tmp_path):
     _count_undos(fresh, undos)
     with pytest.raises(EngineRefusal, match="rollback-refused"):
         fresh.rollback(run_id)
-    with pytest.raises(EngineRefusal, match="tampering-signal"):  # no claim to finish
-        fresh.reconcile_run(run_id, executor_dead=True)
+    # T-6790: a ROLLED_BACK run whose claim is already released: an idempotent no-op, not tampering
+    assert fresh.reconcile_run(run_id, executor_dead=True).state == "ROLLED_BACK"
     assert not undos
 
 

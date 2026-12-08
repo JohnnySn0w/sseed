@@ -1,0 +1,11 @@
+[Unit]
+Description=Pantheon standalone-clone self-sweeper — twice-daily per-seat sweep of this account's own /tmp clones (T-6798)
+Documentation=file:///home/%u/pantheon-config/tools/systemd/README.md
+
+[Timer]
+OnCalendar=*-*-* 03,15:25:00
+Persistent=true
+Unit=pantheon-standalone-sweeper.service
+
+[Install]
+WantedBy=timers.target

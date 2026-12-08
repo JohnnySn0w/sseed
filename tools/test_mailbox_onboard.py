@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1070,7 +1072,7 @@ class SecondaryWakeTimerTests(MailboxOnboardTestCase):
         ctx = mo.load_mailbox_context(REPO_ROOT / "instance.yaml", REPO_ROOT)
         self.assertEqual(
             ctx.wake_timer_secondary_personas,
-            frozenset({"artisan", "specialist", "recovery", "mason", "watchman"}),
+            frozenset({"artisan", "specialist", "recovery", "mason", "watchman", "herald"}),  # T-7517
         )
         self.assertFalse(ctx.wake_timer_personas & ctx.wake_timer_secondary_personas)
 
@@ -1387,6 +1389,17 @@ class ParseGetfaclClosedGrammarTests(unittest.TestCase):
         with self.subTest("an unmodelled suffix makes the entry inexact"):
             self.assertFalse(self.exact(_base_acl("user:a:rwx\t#effective:---")))
 
+    def test_t6836_sticky_flag_leaves_parse_output_identical_to_main(self) -> None:
+        # the shared parser feeds germinate's rollback (dict equality vs a desired state with no sticky key), so a
+        # sticky flag must add NOTHING to the entry; the attest derives sticky itself (persona_installer_live_attest)
+        base = mo.parse_getfacl(_base_acl())["/x"]
+        for flags in ("-s-", "--t", "-st", "---"):
+            with self.subTest(flags=flags):
+                entry = mo.parse_getfacl(_base_acl().replace("# flags: -s-", f"# flags: {flags}"))["/x"]
+                self.assertNotIn("sticky", entry)
+                self.assertEqual(entry, base)
+                self.assertTrue(self.exact(_base_acl().replace("# flags: -s-", f"# flags: {flags}")))
+
     def test_parse_getfacl_restricted_mask_effective_form_is_clean(self) -> None:
         # T-6091 compatibility: getfacl prints `#effective:` under a restricted mask; that must stay modelled
         base_keys = {
@@ -1499,6 +1512,55 @@ class VerifyPersonaAclTests(MailboxOnboardTestCase):
         runner.scripted[argv] = mo.CommandResult(0, _acl_text().replace(f"{LIVE_HUB}/artisan", str(hub)), "")
         rc = mo.main(["verify", "--manifest", str(self.manifest_path), "--repo-root", str(REPO_ROOT)], runner=runner, host_identity=identity)
         self.assertEqual(rc, 0)
+
+
+# --- T-6849: linear-time entry split + pinned tag whitelist ---------------------------------------------------
+
+
+class ParseGetfaclLinearAndWhitelistTests(unittest.TestCase):
+    # the pre-T-6849 regex, kept ONLY for the differential comparison below
+    OLD_RE = re.compile(r"^(?P<body>[^#]*?)\s*(?:#effective:(?P<eff>[r-][w-][x-]))?\s*$")
+
+    @staticmethod
+    def _new_split(line: str):
+        head, sep, tail = line.partition("#")
+        m = mo._ACL_EFFECTIVE_TAIL_RE.fullmatch(tail) if sep else None
+        if sep and m is None:
+            return None
+        return head.rstrip(), (m["eff"] if m else None)
+
+    def test_pathological_whitespace_runs_parse_fast_and_are_unmodelled(self) -> None:
+        for label, line in (
+            ("bare", "x" + " " * 20000 + "#x"),  # parse_getfacl strips the line, so the run must be interior
+            ("body", "user:a:rwx" + " " * 20000 + "#bogus"),
+        ):
+            with self.subTest(label):
+                start = time.monotonic()
+                entry = mo.parse_getfacl(f"# file: /x\n# owner: o\n{line}\n")["/x"]
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertEqual(entry["unmodelled"], [line])
+
+    def test_split_matches_old_regex_on_short_corpus(self) -> None:
+        corpus = [
+            "user::rwx", "user:a:rwx", "user:a:rwx\t#effective:r--", "user:a:rwx   #effective:r-x  ",
+            "default:user:a:rwx", "mask::r-x", "other::---", "  user:a:rwx  ", "user:a:rwx\t\t", "",
+            "   ", "\t", "#effective:rwx", " #effective:rwx", "user:a:rwx#effective:rwx", "user:a:rwx ##effective:rwx",
+            "user:a:rwx #effective:rwx #effective:rwx", "user:a:rwx #effective:rwxx", "user:a:rwx # effective:rwx",
+            "user:a:rwx #effective:rw", "user:a:rwx #effective:rwz", "user:a:rwx #effective:rwx junk",
+            "user:a:rwx #", "#", "user:a:rwx # user:mallory:rwx", "user:a:rwx#:r--", "a#b#c",
+        ]
+        for line in corpus:
+            with self.subTest(line=line):
+                m = self.OLD_RE.match(line)
+                old = None if m is None else (m["body"], m["eff"])
+                self.assertEqual(self._new_split(line), old)
+
+    def test_unknown_tag_is_unmodelled(self) -> None:
+        # pins the ("user", "group", "mask", "other") whitelist: perms/qualifier alone would accept these
+        for line in ("foo::---", "default:foo::---"):
+            with self.subTest(line):
+                entry = mo.parse_getfacl(f"# file: /x\n# owner: o\n{line}\n")["/x"]
+                self.assertEqual(entry["unmodelled"], [line])
 
 
 if __name__ == "__main__":

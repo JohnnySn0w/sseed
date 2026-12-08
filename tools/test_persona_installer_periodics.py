@@ -7,7 +7,9 @@ user manager, or a live seat.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import io
 import grp
 import os
 import pwd
@@ -391,7 +393,7 @@ class FleetUsageDirectoryTests(PeriodicCase):
         plan = self.plan("recovery")
         base = Path(str(projection) + self.CONFIG["root"])
         expected = {
-            "fleet-usage.turns": (base / "turns", "root", "3775"),
+            "fleet-usage.turns": (base / "turns", "root", "2755"),
             "fleet-usage.seat": (base / "turns" / "recovery", "agent-recovery", "2755"),
         }
         for operation_id, (target, owner, mode) in expected.items():
@@ -404,7 +406,16 @@ class FleetUsageDirectoryTests(PeriodicCase):
             )
             self.assertEqual(operation.privilege, "privileged-helper")
             self.assertEqual(operation.inverse, {"state": "remove-if-created-and-empty"})
+        # T-6810: the top level is root:<group> 3775 (setgid + sticky), retained, never removed.
+        root_op = self.op(plan, "fleet-usage.root")
+        self.assertEqual(root_op.kind, "mkdir")
+        self.assertEqual(root_op.target, str(base))
+        self.assertEqual(dict(root_op.desired), {"mode": "3775", "owner": "root", "group": self.CONFIG["group"]})
+        self.assertEqual(root_op.privilege, "privileged-helper")
+        self.assertEqual(root_op.inverse, {"state": "retain"})
+        self.assertEqual(plan.provenance[_pim.FLEET_USAGE_ROOT_PIN_KEY], f"{base}|root|{self.CONFIG['group']}|3775")
         ids = self.ids(plan)
+        self.assertLess(ids.index("fleet-usage.root"), ids.index("fleet-usage.turns"))
         self.assertLess(ids.index("fleet-usage.turns"), ids.index("fleet-usage.seat"))
         self.assertLess(ids.index("fleet-usage.seat"), ids.index("periodic.fleet-usage-prune.timer-enable"))
         self.assertIn(str(base / "turns"), plan.provenance[_pim.ALLOWED_TARGET_ROOTS_KEY].split(","))
@@ -482,7 +493,7 @@ class _FleetUsageDiskCase(PeriodicCase):
 class FleetUsageRealBackendTests(_FleetUsageDiskCase):
     def test_create_sets_expected_mode_and_ownership(self) -> None:
         turns, seat = self.ops()
-        for operation, mode in ((turns, 0o3775), (seat, 0o2755)):
+        for operation, mode in ((turns, 0o2755), (seat, 0o2755)):
             self.assertTrue(_pim._owned_mkdir_preflight(operation).ok)
             self.assertTrue(self.apply(operation).changed)
             st = os.lstat(operation.target)
@@ -522,6 +533,28 @@ class FleetUsageRealBackendTests(_FleetUsageDiskCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(stat.S_IMODE(os.lstat(seat.target).st_mode), 0o2775)
 
+    def test_drifted_live_root_reports_drift_and_is_never_mutated(self) -> None:
+        """T-6810 (orchestrator): an unprivileged apply against today's live drift (claude-style 2775, wrong
+        owner/mode) refuses and leaves the root untouched; only a root apply can create it."""
+        swapped = self.own("fleet-usage.root")
+        planned = self.op(self.plan_, "fleet-usage.root")
+        os.chmod(self.fleet_root, 0o2775)
+        before = os.lstat(self.fleet_root)
+        for label, operation in (("mode-drift", swapped), ("owner-drift", planned)):
+            self.calls.clear()
+            with self.subTest(label):
+                result = _pim._owned_mkdir_preflight(operation)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.classification, "conflicting")
+                with self.assertRaises(OperationFailed):
+                    self.apply(operation)
+                self.assertEqual(self.calls, [])
+                after = os.lstat(self.fleet_root)
+                self.assertEqual(
+                    (stat.S_IMODE(after.st_mode), after.st_uid, after.st_gid),
+                    (0o2775, before.st_uid, before.st_gid),
+                )
+
     def test_symlinked_seat_dir_refused_nothing_changed_through_it(self) -> None:
         turns, seat = self.ops()
         self.apply(turns)
@@ -555,12 +588,106 @@ class FleetUsageExactRootTests(_FleetUsageDiskCase):
         self.assertIn(str(self.fleet_root / "turns"), self.roots)
         self.assertNotIn(str(self.fleet_root), self.roots)
 
+    @property
+    def pins(self) -> tuple[str, ...]:
+        return _pim._manifest_pinned_entries(self.manifest, Path(self.plan_.root))
+
     def test_planned_ops_accepted(self) -> None:
         for operation_id in ("fleet-usage.turns", "fleet-usage.seat"):
             self.assertIsNone(
                 _pim._realpath_containment_refusal(self.op(self.plan_, operation_id), self.roots),
                 operation_id,
             )
+
+    def test_real_root_row_accepted_only_with_the_pin(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        self.assertEqual(len(self.pins), 1)
+        self.assertIsNone(_pim._realpath_containment_refusal(root_op, self.roots, self.pins))
+        self.assertIn("outside allowed roots", _pim._realpath_containment_refusal(root_op, self.roots) or "")
+        self.assertEqual(_pim._target_path_violations([root_op], self.roots, self.pins), [])
+        self.assertTrue(_pim._target_path_violations([root_op], self.roots))
+        self.assertIsNone(_pim._target_path_refusal(self.plan_, self.manifest))
+        # fail closed: no manifest, no pin, so the root op is refused at the lexical gate
+        self.assertIn("outside allowed roots", _pim._target_path_refusal(self.plan_) or "")
+        self.assertEqual(_pim._manifest_pinned_entries(None, Path(self.plan_.root)), ())
+        self.assertIsNone(_pim._pinned_roots_refusal(self.plan_, self.manifest))
+
+    def test_forged_desired_at_the_root_refused(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        group = self.CONFIG["group"]
+        forged = [
+            {"mode": "0777", "owner": "nobody", "group": "nogroup"},
+            {"mode": "2775", "owner": "claude", "group": group},
+            {"mode": "3775", "owner": "root", "group": "nogroup"},
+            {"mode": "3775", "owner": "root", "group": group, "extra": "x"},
+            {"mode": "3775", "owner": "root"},
+        ]
+        for desired in forged:
+            bad = dataclasses.replace(root_op, desired=desired)
+            with self.subTest(desired=desired):
+                self.assertIn(
+                    "outside allowed roots", _pim._realpath_containment_refusal(bad, self.roots, self.pins) or "")
+                self.assertTrue(_pim._target_path_violations([bad], self.roots, self.pins))
+
+    def test_non_mkdir_op_at_the_root_refused(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        bad = dataclasses.replace(root_op, kind="atomic-write")
+        self.assertIn("outside allowed roots", _pim._realpath_containment_refusal(bad, self.roots, self.pins) or "")
+        self.assertTrue(_pim._target_path_violations([bad], self.roots, self.pins))
+
+    def test_pin_never_reaches_a_sibling_path(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        for target in (str(self.fleet_root.parent), str(self.fleet_root.parent / "other")):
+            bad = dataclasses.replace(root_op, target=target)
+            self.assertTrue(_pim._realpath_containment_refusal(bad, self.roots, self.pins), target)
+
+    def test_tampered_or_missing_pin_refused_by_the_manifest_pin(self) -> None:
+        key = _pim.FLEET_USAGE_ROOT_PIN_KEY
+        for value in (None, "", f"{self.fleet_root}|claude|{self.CONFIG['group']}|2775", "/etc|root|x|3775"):
+            prov = {k: v for k, v in self.plan_.provenance.items() if k != key}
+            if value is not None:
+                prov[key] = value
+            forged = dataclasses.replace(self.plan_, provenance=prov)
+            with self.subTest(value=value):
+                self.assertIn("differ", _pim._pinned_roots_refusal(forged, self.manifest) or "")
+
+    def test_forged_provenance_pin_is_refused_and_gates_use_the_manifest_value(self) -> None:
+        """T-6810 (orchestrator): the gates derive the pin from the manifest, never from plan provenance."""
+        key = _pim.FLEET_USAGE_ROOT_PIN_KEY
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        forged_pin = f"{self.fleet_root}|nobody|nogroup|0777"
+        forged_op = dataclasses.replace(root_op, desired={"mode": "0777", "owner": "nobody", "group": "nogroup"})
+        forged = dataclasses.replace(
+            self.plan_,
+            operations=tuple(forged_op if o.operation_id == "fleet-usage.root" else o for o in self.plan_.operations),
+            provenance={**self.plan_.provenance, key: forged_pin},
+        )
+        self.assertIn("differ", _pim._pinned_roots_refusal(forged, self.manifest) or "")
+        # the lexical gate ignores the forged provenance pin: the forged desired is not the manifest value
+        self.assertIn("outside allowed roots", _pim._target_path_refusal(forged, self.manifest) or "")
+        # and the context pins come from the manifest, whatever the plan carries
+        ctx = _pim._context_with_roots(_pim.EXECUTION_CONTEXT_STAGE_PREFIX, forged, self.manifest)
+        self.assertEqual(ctx.pinned_entries, self.pins)
+        self.assertNotIn(forged_pin, ctx.pinned_entries)
+        self.assertTrue(_pim._realpath_containment_refusal(forged_op, self.roots, ctx.pinned_entries))
+        # no manifest at a call site: fail closed
+        self.assertEqual(_pim._context_with_roots(_pim.EXECUTION_CONTEXT_STAGE_PREFIX, self.plan_).pinned_entries, ())
+
+    def test_planned_retain_is_determined_from_the_plan_op(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        before = {"state": "absent", "nofollow_root": "/"}
+        receipt = MutationRecord("fleet-usage.root", "mkdir", root_op.target, "installer", True, before, None)
+        self.assertTrue(_pim._planned_retain(receipt, self.plan_.operations))
+        # a forged receipt (other id / target / kind) or a plan without the retain op is not retained
+        for forged in (
+            dataclasses.replace(receipt, operation_id="fleet-usage.turns"),
+            dataclasses.replace(receipt, target=str(self.fleet_root.parent)),
+            dataclasses.replace(receipt, kind="atomic-write"),
+        ):
+            self.assertFalse(_pim._planned_retain(forged, self.plan_.operations))
+        no_retain = tuple(o for o in self.plan_.operations if o.operation_id != "fleet-usage.root")
+        self.assertFalse(_pim._planned_retain(receipt, no_retain))
+        self.assertIn("outside allowed roots", _pim._rollback_containment_refusal(receipt, self.roots) or "")
 
     def test_owned_mkdir_at_fleet_usage_root_refused(self) -> None:
         turns = self.op(self.plan_, "fleet-usage.turns")
@@ -584,6 +711,131 @@ class FleetUsageExactRootTests(_FleetUsageDiskCase):
             self.assertNotIn(root, exact)
 
 
+class FleetUsageRootRetainRollbackTests(PeriodicCase):
+    """T-6810: the planned-retain fleet-usage root is skipped by rollback with a clean outcome,
+    decided from the digest-bound PLAN op, never from the receipt."""
+
+    CONFIG = FleetUsageDirectoryTests.CONFIG
+
+    def setUp(self) -> None:
+        super().setUp()
+        data = _manifest_dict(second_persona=True)
+        data["persona_installer"]["fleet_usage"] = dict(self.CONFIG)
+        self.set_manifest(data)
+        self.plan_ = self.plan("recovery")
+        self.actor_ = self.actor(self.plan_)
+
+    def applied(self):
+        backend = _pim.SimulatedHostBackend()
+        report = self.installer.apply(self.plan_, self.plan_.digest, backend, self.actor_)
+        self.assertEqual(report.status, "applied", report.errors)
+        return backend, report.receipt
+
+    def test_user_rollback_retains_the_root_cleanly(self) -> None:
+        backend, receipt = self.applied()
+        root_target = self.op(self.plan_, "fleet-usage.root").target
+        self.assertTrue(any(m.target == root_target and m.changed for m in receipt.mutations))
+        report = self.installer.rollback(receipt, backend, self.actor_, plan=self.plan_, manifest=self.manifest)
+        self.assertEqual(report.status, "rolled-back", report)
+        self.assertEqual(report.errors, ())
+
+    def test_forged_receipt_at_root_without_planned_retain_is_refused(self) -> None:
+        backend, receipt = self.applied()
+        root_target = self.op(self.plan_, "fleet-usage.root").target
+        roots = _pim._plan_allowed_roots(self.plan_)
+        for operation_id in ("fleet-usage.turns", "fleet-usage.seat", "fleet-usage.bogus"):
+            forged = dataclasses.replace(
+                next(m for m in receipt.mutations if m.target == root_target), operation_id=operation_id)
+            with self.subTest(operation_id=operation_id):
+                self.assertFalse(_pim._planned_retain(forged, self.plan_.operations))
+                with self.assertRaisesRegex(_pim.OperationFailed, "outside allowed roots"):
+                    _pim.LocalHostBackend().rollback_mutation(forged, allowed_roots=roots)
+
+    def test_break_glass_rollback_of_a_fleet_usage_plan_retains_the_root(self) -> None:
+        """T-6810 review: manifest=None rollback must not refuse every live plan because of the root op."""
+        backend, receipt = self.applied()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            report = self.installer.rollback(
+                receipt, backend, self.actor_, plan=self.plan_, manifest=None, break_glass=True)
+        self.assertEqual(report.status, "rolled-back", report)
+        self.assertTrue(report.break_glass)
+        root_target = self.op(self.plan_, "fleet-usage.root").target
+        self.assertIn(root_target, backend.entries)  # retained, untouched
+
+    def test_rollback_lexical_exemption_needs_mkdir_and_exact_retain_inverse(self) -> None:
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        def forged(op):
+            return dataclasses.replace(
+                self.plan_, operations=tuple(op if o.operation_id == "fleet-usage.root" else o
+                                              for o in self.plan_.operations))
+        self.assertIsNone(_pim._target_path_refusal(forged(root_op), None, rollback=True))
+        for bad in (
+            dataclasses.replace(root_op, inverse={"state": "remove-if-created-and-empty"}),
+            dataclasses.replace(root_op, inverse=None),
+            dataclasses.replace(root_op, kind="atomic-write"),
+        ):
+            with self.subTest(inverse=bad.inverse, kind=bad.kind):
+                self.assertIn("outside allowed roots",
+                              _pim._target_path_refusal(forged(bad), None, rollback=True) or "")
+
+    def test_retain_exemption_is_limited_to_the_by_design_op_id(self) -> None:
+        """T-7900: the retain-mkdir gate exemption is structural (op id allowlist), not inverse-shape only."""
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        self.assertEqual(_pim.RETAINED_BY_DESIGN_MKDIR_OPS, frozenset({"fleet-usage.root"}))
+
+        def gate(op):
+            plan = dataclasses.replace(
+                self.plan_, operations=tuple(op if o.operation_id == "fleet-usage.root" else o
+                                              for o in self.plan_.operations))
+            return _pim._target_path_refusal(plan, None, rollback=True)
+        # (a) the real op in its real location stays exempt
+        self.assertIsNone(gate(root_op))
+        # (b) a forged retain mkdir under another id, outside the roots, is reported
+        evil = dataclasses.replace(root_op, operation_id="evil.root", target="/etc/evil-dir")
+        self.assertIn("outside allowed roots", gate(evil) or "")
+        # (c) allowlisted id but wrong kind is not exempt
+        self.assertIn("outside allowed roots", gate(dataclasses.replace(root_op, kind="atomic-write")) or "")
+
+    def test_planned_retain_requires_allowlisted_id_and_mkdir(self) -> None:
+        """T-7900 (d): a forged plan op with inverse retain under another id is not skipped by rollback."""
+        root_op = self.op(self.plan_, "fleet-usage.root")
+        forged_op = dataclasses.replace(root_op, operation_id="evil.root", target="/etc/evil-dir")
+        receipt = MutationRecord("evil.root", "mkdir", "/etc/evil-dir", "installer", True,
+                                 {"state": "absent", "nofollow_root": "/"}, None)
+        self.assertFalse(_pim._planned_retain(receipt, (forged_op,)))
+        # allowlisted id with a non-mkdir kind in both plan and receipt is not retained either
+        wk = dataclasses.replace(root_op, kind="atomic-write")
+        wr = dataclasses.replace(receipt, operation_id="fleet-usage.root", kind="atomic-write", target=wk.target)
+        self.assertFalse(_pim._planned_retain(wr, (wk,)))
+
+    def test_planner_emits_retain_for_fleet_usage_root_only(self) -> None:
+        retained = {o.operation_id for o in self.plan_.operations if dict(o.inverse or {}) == {"state": "retain"}}
+        self.assertEqual(retained, {"fleet-usage.root"})
+        self.assertEqual(retained, set(_pim.RETAINED_BY_DESIGN_MKDIR_OPS))
+
+    def test_apply_and_plan_gating_without_a_manifest_still_refuse_the_root_op(self) -> None:
+        self.assertIn("outside allowed roots", _pim._target_path_refusal(self.plan_, None) or "")
+        backend = _pim.SimulatedHostBackend()
+        report = _pim.PersonaInstaller().apply(
+            self.plan_, self.plan_.digest, backend, self.actor_, manifest=None)
+        self.assertEqual(report.status, "refused", report)
+        self.assertFalse(backend.entries)
+
+    def test_failed_apply_after_root_created_notes_retained_not_failed(self) -> None:
+        class Failing(_pim.SimulatedHostBackend):
+            def execute(self, operation, *a, **k):
+                if operation.operation_id == "fleet-usage.seat":
+                    raise _pim.OperationFailed("boom")
+                return super().execute(operation, *a, **k)
+
+        report = self.installer.apply(self.plan_, self.plan_.digest, Failing(), self.actor_)
+        self.assertEqual(report.status, "failed", report)
+        root_notes = [n for n in report.rollback if n.startswith("fleet-usage.root:")]
+        self.assertEqual(root_notes, ["fleet-usage.root: retained by design"])
+        self.assertFalse([n for n in report.rollback if "failed" in n or "refused" in n], report.rollback)
+
+
 class CodexSeatTimerTests(PeriodicCase):
     """T-6125: recovery (owner_persona) installs the codex checkpoint + rotate timers, instanced on
     each listed codex seat's ACCOUNT; default off; no other seat gets them."""
@@ -603,21 +855,52 @@ class CodexSeatTimerTests(PeriodicCase):
             "persona": "watchman", "account": "codex-fallback", "harness": "codex"}
         data["persona_installer"]["codex_seat_timers"] = {"owner_persona": owner, "personas": personas}
         self.set_manifest(data)
+        # T-7553: the fixture's consultant stands in for a BESPOKE seat (the only kind that keeps the
+        # rotate timer); watchman is never bespoke.
+        patcher = mock.patch.object(_pim, "_codex_seat_is_bespoke", lambda p: p == "consultant")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return self.manifest
 
     def codex_timers(self, periodics):
         return {n: t for n, t, _s in periodics.timers if n.startswith("codex-")}
 
-    def test_live_manifest_gates_consultant_only_on_recovery(self) -> None:
+    def test_live_manifest_gates_checkpoints_for_consultant_specialist_watchman_on_recovery(self) -> None:
+        """T-7553: all three listed seats are controller-owned, so recovery plans the checkpoint
+        timer for each account and no rotate unit at all (orchestrator ruling 2026-12-04)."""
         live = self.live()
         cfg = live.installer["codex_seat_timers"]
-        self.assertEqual(cfg, {"owner_persona": "recovery", "personas": ["codex"]})
+        self.assertEqual(cfg, {"owner_persona": "recovery", "personas": ["codex", "specialist", "watchman"]})
         self.assertEqual(live.binding("recovery").role, "head-system-orchestrator")
-        timers = self.codex_timers(self.periodics(live, "recovery"))
-        self.assertEqual(timers, {
-            "codex-handoff-checkpoint@codex": "pantheon-codex-handoff-checkpoint@codex.timer",
-            "codex-thread-rotate@codex": "pantheon-codex-thread-rotate@codex.timer",
-        })
+        self.assertEqual(live.binding("specialist").configured_harness, "claude")
+        p = self.periodics(live, "recovery")
+        self.assertEqual(self.codex_timers(p), {
+            f"codex-handoff-checkpoint@{a}": f"pantheon-codex-handoff-checkpoint@{a}.timer"
+            for a in ("codex", "agent-specialist", "codex-fallback")})
+        self.assertFalse([f for _i, f, _c in p.installs if "codex-thread-rotate" in f])
+
+    def test_only_a_bespoke_seat_is_bespoke(self) -> None:
+        for persona in ("codex", "specialist", "watchman"):
+            self.assertFalse(_pim._codex_seat_is_bespoke(persona), persona)
+        bespoke = {"account": "codex"}
+        with mock.patch("tools.agent_role_map.instance_binding", lambda p: bespoke):
+            self.assertTrue(_pim._codex_seat_is_bespoke("codex"))
+            self.assertFalse(_pim._codex_seat_is_bespoke("watchman"))
+        with mock.patch("tools.agent_role_map.instance_binding", side_effect=KeyError("x")):
+            self.assertFalse(_pim._codex_seat_is_bespoke("codex"))
+
+    def test_claude_primary_seat_needs_a_codex_fallback(self) -> None:
+        """T-7553: specialist is accepted only through its codex fallback; strip it and it is refused."""
+        data = yaml.safe_load((REPO_ROOT / "instance.yaml").read_text(encoding="utf-8"))
+        data["persona_installer"]["codex_seat_timers"] = {"owner_persona": "recovery", "personas": ["specialist"]}
+        self.set_manifest(data)
+        self.assertEqual(sorted(self.codex_timers(self.periodics(self.manifest, "recovery"))), [
+            "codex-handoff-checkpoint@agent-specialist"])  # controller-owned: checkpoint only
+        role = self.manifest.binding("specialist").role
+        data["harness_runtime"]["roles"][role]["fallbacks"] = []
+        self.set_manifest(data)
+        with self.assertRaisesRegex(_pim.ManifestError, "no codex runtime"):
+            self.periodics(self.manifest, "recovery")
 
     def test_absent_on_every_other_seat(self) -> None:
         live = self.live()
@@ -641,8 +924,7 @@ class CodexSeatTimerTests(PeriodicCase):
         self.assertEqual(sorted(self.codex_timers(self.periodics(m, "recovery")).values()), [
             "pantheon-codex-handoff-checkpoint@codex-fallback.timer",
             "pantheon-codex-handoff-checkpoint@codex.timer",
-            "pantheon-codex-thread-rotate@codex-fallback.timer",
-            "pantheon-codex-thread-rotate@codex.timer"])
+            "pantheon-codex-thread-rotate@codex.timer"])  # T-7553: watchman gets no rotate timer
 
     def test_templates_installed_once_verbatim_with_banner(self) -> None:
         m = self.gated(["consultant", "watchman"])
@@ -697,7 +979,10 @@ class CodexSeatTimerTests(PeriodicCase):
                 self.assertEqual(ids.count(f"periodic.{name}.{op}"), 1)
             for account in ("codex", "codex-fallback"):
                 for op in ("timer-enable", "timer-observe"):
-                    self.assertIn(f"periodic.{name}@{account}.{op}", ids)
+                    if name == "codex-thread-rotate" and account == "codex-fallback":
+                        self.assertNotIn(f"periodic.{name}@{account}.{op}", ids)  # T-7553
+                    else:
+                        self.assertIn(f"periodic.{name}@{account}.{op}", ids)
 
     def test_the_hand_installed_recovery_units_are_a_different_stem(self) -> None:
         for _n, filename, _c in self.periodics(self.live(), "recovery").installs:
@@ -1219,10 +1504,13 @@ class ChroniclePruneTimerTests(PeriodicCase):
             "pantheon-restart-drain.timer",
             "pantheon-mailbox-wake@recovery.timer",
             "pantheon-fleet-usage-prune@recovery.timer",
+            # T-7553: checkpoint only for the controller-owned seats consultant, specialist and watchman
             "pantheon-codex-handoff-checkpoint@codex.timer",
-            "pantheon-codex-thread-rotate@codex.timer",
+            "pantheon-codex-handoff-checkpoint@agent-specialist.timer",
+            "pantheon-codex-handoff-checkpoint@codex-fallback.timer",
             "pantheon-chronicle-prune@recovery.timer",
             "pantheon-checkout-sync@recovery.timer",  # T-6356
+            "pantheon-temp-override-reap@recovery.timer",  # T-7696
         },
         "orchestrator": {
             "pantheon-persona-quota@orchestrator.timer",
@@ -1235,6 +1523,7 @@ class ChroniclePruneTimerTests(PeriodicCase):
             "pantheon-tmp-session-prune@orchestrator.timer",
             "pantheon-chronicle-prune@orchestrator.timer",
             "pantheon-checkout-sync@orchestrator.timer",  # T-6356
+            "pantheon-temp-override-reap@orchestrator.timer",  # T-7696
         },
     }
 

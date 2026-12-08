@@ -12,6 +12,6 @@ from __future__ import annotations
 import re
 
 #: A component id (the contract loader's grammar).
-COMPONENT_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+COMPONENT_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
 #: An operation id (the WAL's op_id alphabet).
-OP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+OP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")

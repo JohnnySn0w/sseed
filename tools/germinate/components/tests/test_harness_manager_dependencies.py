@@ -2,7 +2,7 @@
 against the REAL registry rows and component files once its dependencies are SATISFIED.
 
 The checkout is a tmp copy of this repo's component files, instance.yaml, checkouts/,
-tools/systemd/ and registry/systems.yaml, unmodified. Every dependency is the real
+tools/systemd/, tools/dbus/ and registry/systems.yaml, unmodified. Every dependency is the real
 component over its simulated handler: host-substrate (real install), and mailbox,
 credential-broker and action-broker (observe-and-attest over a healthy legacy setup
 seeded by the labelled TEST HELPERs below; T-5948 replaced the former action-broker
@@ -54,6 +54,7 @@ def _repo(tmp_path: Path) -> Path:
     shutil.copy(REPO_ROOT / "instance.yaml", repo / "instance.yaml")
     shutil.copytree(REPO_ROOT / "checkouts", repo / "checkouts")
     shutil.copytree(REPO_ROOT / "tools" / "systemd", repo / "tools" / "systemd")
+    shutil.copytree(REPO_ROOT / "tools" / "dbus", repo / "tools" / "dbus")
     H.make_checkout(repo, _registry(repo)["systems"])
     return repo
 

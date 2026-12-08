@@ -38,6 +38,7 @@ from tools.host_control.envelope import (
     LAUNCH_DEPENDENT_KINDS,
     LAUNCH_KINDS,
     MUST_RUN_BEFORE_LAUNCH_KINDS,
+    SEAT_BOOTSTRAP_KINDS,
     LaunchBeforeContainment,
     OutOfEnvelopeKinds,
     launch_order_violation,
@@ -50,6 +51,7 @@ from tools.host_control.registry import SeatRegistry
 from tools.host_control.runtime_table import DaemonRuntime, load_daemon_runtime
 from tools.host_control.self_amendment import default_protected_roots, refuse_self_amendment
 from tools.persona_installer_contracts import (
+    CLAUDE_CONFIG_MAX_ENV_KEYS,
     InstallOperation,
     InstallPlan,
     OperatorAction,
@@ -66,7 +68,11 @@ SEAT_LOCAL_RESIDUE_LIMIT: Final = 32
 # observe; was 12 = 3 pairs before T-6125), so the general residue cap above stays 32. A Claude
 # seat uses 4 (prune), a codex seat 8 (prune + codex-export), recovery 12 (T-6125: + consultant's
 # checkpoint and rotate pairs). Anything else of these kinds counts as general residue.
-# T-6125 (orchestrator ruling 2026-11-04): +4 headroom for watchman's codex seat timers; a seat past 16 needs a fresh ruling, not an automatic bump.
+# T-6125 (orchestrator ruling 2026-11-04): +4 headroom for watchman's codex seat timers.
+# T-7553 (orchestrator ruling 2026-12-04): controller-owned codex seats get the checkpoint pair only
+# (their rotate timer exits 0, rotation runs at launch per T-7432). Every listed seat (consultant, specialist,
+# watchman) is controller-owned, so recovery = 8 + checkpoint units 2 + 3 accounts x 2 = 16: the ruled
+# 20 is not needed and the cap stays 16. Past 16 needs a fresh ruling.
 SEAT_PERIODIC_TIMER_LIMIT: Final = 16
 SEAT_PERIODIC_TIMER_KINDS: Final = frozenset(
     {"seat-periodic-unit-install", "seat-periodic-timer-enable", "seat-periodic-timer-observe"}
@@ -87,6 +93,40 @@ SEAT_PERIODIC_TIMER_INSTANCE_RE: Final = re.compile(
 CHECKOUT_SYNC_LIMIT: Final = 4
 CHECKOUT_SYNC_TEMPLATE_RE: Final = re.compile(r"pantheon-checkout-sync@\.(?:service|timer)\Z")
 CHECKOUT_SYNC_INSTANCE_RE: Final = re.compile(r"pantheon-checkout-sync@[a-z0-9][a-z0-9_-]{0,63}\.timer\Z")
+# T-7696: the per-seat pantheon-temp-override-reap@<seat> pair (the seat-owned reaper of expired
+# temporary fleet overrides) has its OWN exact-match bucket, 4 ops = 1 timer pair per seat, the
+# checkout-sync precedent: recovery and orchestrator are full at SEAT_PERIODIC_TIMER_LIMIT, so the cap is
+# not raised. Needs an orchestrator ack of the new bucket (same authority as T-6356's ruling on B8).
+TEMP_OVERRIDE_REAP_LIMIT: Final = 4
+TEMP_OVERRIDE_REAP_TEMPLATE_RE: Final = re.compile(r"pantheon-temp-override-reap@\.(?:service|timer)\Z")
+TEMP_OVERRIDE_REAP_INSTANCE_RE: Final = re.compile(
+    r"pantheon-temp-override-reap@[a-z0-9][a-z0-9_-]{0,63}\.timer\Z")
+# T-7736 (recovery ruling on B8, 2026-12-06): the persona_installer.seat_bootstrap kinds (T-7650/T-7741) have
+# their OWN bucket (exact-shape for the 6 fixed-tail kinds; the 2 free-tail kinds, npm prefix and venv dir,
+# accept any non-empty relative tail under home/<account>/), so an opted-in seat is not refused by
+# SEAT_LOCAL_RESIDUE_LIMIT (39 > 32), which stays 32. The cap is the most ops a VALID declaration can produce, one per declared item:
+# 8 fixed ops (claude npm, profile line, bun npm, git identity, onboarding, mcp pip, portal mask, manifest
+# pin) + one per venv, with venvs bounded by persona_installer_bootstrap.MAX_SEAT_VENVS = 2, so 8 + 2 = 10.
+# (seat-claude-workspace-trust is not a bootstrap kind and stays general.) A test derives the maximal
+# declaration's count and asserts it equals this constant. Needs an orchestrator ack of the new bucket (same
+# authority as T-6356/T-7696 on B8). Past 10 needs a fresh ruling.
+SEAT_BOOTSTRAP_LIMIT: Final = 10
+# T-7783 / T-7651 S2 (B8 bucket, orchestrator-acked; S2 re-ack): the persona_installer claude config kinds have their OWN
+# exact-shape bucket. S1 (T-7651, #2613) put an opted-in herald plan at 32/32 and an orchestrator-shaped one at 34/32 of
+# the general bucket. The bucket holds every seat-claude-settings-env op (the T-5454 shell-box op,
+# harness.claude-shell-box, is the same kind on the same file, so it is counted here too: a COUNTING change only,
+# its order, launch routing and envelope class are untouched), the seat-claude-settings-merge op (all four target
+# exactly <home>/.claude/settings.json) and the single seat-claude-hook-install op (target exactly
+# <home>/.claude/hooks; one op carries the whole hook file list).
+# FINAL DERIVATION: LIMIT = 1 shell-box + CLAUDE_CONFIG_MAX_ENV_KEYS declared env ops + 1 settings-merge
+# + 1 hook-install. No reserved slot remains. A test derives the maximal count from
+# persona_installer_claude_config.MAX_ENV_KEYS and asserts equality.
+CLAUDE_CONFIG_LIMIT: Final = 1 + CLAUDE_CONFIG_MAX_ENV_KEYS + 1 + 1
+_CLAUDE_CONFIG_TAILS: Final = {
+    "seat-claude-settings-env": (".claude", "settings.json"),
+    "seat-claude-settings-merge": (".claude", "settings.json"),
+    "seat-claude-hook-install": (".claude", "hooks"),
+}
 # a seat's user unit dir is (<root>)/home/<account>/.config/systemd/user (persona_installer)
 SEAT_PERIODIC_USER_UNIT_DIR_TAIL: Final = (".config", "systemd", "user")
 SEAT_LOCAL_STATUS: Final = "pending-seat-local"
@@ -122,12 +162,76 @@ def is_checkout_sync_op(kind: str, target: str) -> bool:
     return _is_exact_seat_timer_op(kind, target, CHECKOUT_SYNC_TEMPLATE_RE, CHECKOUT_SYNC_INSTANCE_RE)
 
 
+def is_temp_override_reap_op(kind: str, target: str) -> bool:
+    """T-7696: True for an op of the pantheon-temp-override-reap@<seat> bucket, exact shapes only."""
+    return _is_exact_seat_timer_op(
+        kind, target, TEMP_OVERRIDE_REAP_TEMPLATE_RE, TEMP_OVERRIDE_REAP_INSTANCE_RE)
+
+
+def _home_anchored(target: str) -> list[str] | None:
+    """The path components after .../home/<account>/ of an absolute, normalized, single-line path, else None.
+    T-7771: anchors on the LAST `home` component that leaves an account and a tail (like the T-5961 periodic
+    matcher, which anchors from the end), so a staged root that itself sits under /home
+    (/home/x/stage/home/<seat>/...) classifies as it does under /. No fixed tail contains `home`; the
+    free-tail kinds accept any non-empty tail, and a first-home match is also a last-home match, so
+    their classification is the same either way."""
+    if not isinstance(target, str) or "\n" in target or not target.startswith("/"):
+        return None
+    parts = target.split("/")[1:]
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    for i in range(len(parts) - 3, -1, -1):
+        if parts[i] == "home":
+            return parts[i + 2:]
+    return None
+
+
+# the exact fixed tail (under the seat home) each fixed-target bootstrap kind is emitted with
+_BOOTSTRAP_FIXED_TAILS: Final = {
+    "seat-profile-line": (".profile",),
+    "seat-git-identity": (".gitconfig",),
+    "seat-claude-onboarding": (".claude.json",),
+    "seat-pip-user-install": (".local",),
+    "seat-user-unit-mask": (".config", "systemd", "user"),
+    "seat-manifest-pin-bootstrap": (".local", "state", "pantheon", "repos.yaml.pin"),
+}
+# npm prefix and venv dir are manifest-chosen relative paths under the home: any non-empty tail
+_BOOTSTRAP_FREE_TAIL_KINDS: Final = frozenset({"seat-npm-global-install", "seat-venv"})
+# T-7770: the bucket tables and envelope.SEAT_BOOTSTRAP_KINDS (a must-run-before-launch set) cannot drift
+assert frozenset(_BOOTSTRAP_FIXED_TAILS) | _BOOTSTRAP_FREE_TAIL_KINDS == SEAT_BOOTSTRAP_KINDS
+
+
+def is_seat_bootstrap_op(kind: str, target: str) -> bool:
+    """T-7736: True for an op of the seat_bootstrap bucket: a bootstrap kind whose target has exactly the
+    shape the installer emits (absolute, normalized, under .../home/<account>/). A look-alike is general."""
+    if kind not in _BOOTSTRAP_FIXED_TAILS and kind not in _BOOTSTRAP_FREE_TAIL_KINDS:
+        return False
+    tail = _home_anchored(target)
+    if tail is None:
+        return False
+    if kind in _BOOTSTRAP_FIXED_TAILS:
+        return tuple(tail) == _BOOTSTRAP_FIXED_TAILS[kind]
+    return len(tail) >= 1
+
+
+def is_claude_config_op(kind: str, target: str) -> bool:
+    """True for an op of the claude-config bucket: a settings kind whose target is exactly
+    .../home/<account>/.claude/settings.json, or the hook-install kind targeting exactly
+    .../home/<account>/.claude/hooks (absolute, normalized). A look-alike is general residue."""
+    tail_wanted = _CLAUDE_CONFIG_TAILS.get(kind)
+    if tail_wanted is None:
+        return False
+    tail = _home_anchored(target)
+    return tail is not None and tuple(tail) == tail_wanted
+
+
 def residue_bucket_counts(kind_targets: Iterable[tuple[str, str]]) -> tuple[int, int]:
     """(general, periodic-timer) counts of out-of-envelope residue (kind, target) pairs.
     Checkout-sync ops (T-6356) are in neither: see `checkout_sync_count`."""
     periodic = general = 0
     for kind, target in kind_targets:
-        if is_checkout_sync_op(kind, target):
+        if (is_checkout_sync_op(kind, target) or is_temp_override_reap_op(kind, target)
+                or is_seat_bootstrap_op(kind, target) or is_claude_config_op(kind, target)):
             continue
         if is_seat_periodic_timer_op(kind, target):
             periodic += 1
@@ -141,11 +245,29 @@ def checkout_sync_count(kind_targets: Iterable[tuple[str, str]]) -> int:
     return sum(1 for kind, target in kind_targets if is_checkout_sync_op(kind, target))
 
 
+def temp_override_reap_count(kind_targets: Iterable[tuple[str, str]]) -> int:
+    """T-7696: how many residue ops fall in the temp-override-reap bucket."""
+    return sum(1 for kind, target in kind_targets if is_temp_override_reap_op(kind, target))
+
+
+def seat_bootstrap_count(kind_targets: Iterable[tuple[str, str]]) -> int:
+    """T-7736: how many residue ops fall in the seat_bootstrap bucket."""
+    return sum(1 for kind, target in kind_targets if is_seat_bootstrap_op(kind, target))
+
+
+def claude_config_count(kind_targets: Iterable[tuple[str, str]]) -> int:
+    """T-7783: how many residue ops fall in the claude-config bucket."""
+    return sum(1 for kind, target in kind_targets if is_claude_config_op(kind, target))
+
+
 def require_residue_bounds(kind_targets: Iterable[tuple[str, str]], error: Callable[[], Exception]) -> None:
     pairs = list(kind_targets)
     general, periodic = residue_bucket_counts(pairs)
     if (general > SEAT_LOCAL_RESIDUE_LIMIT or periodic > SEAT_PERIODIC_TIMER_LIMIT
-            or checkout_sync_count(pairs) > CHECKOUT_SYNC_LIMIT):
+            or checkout_sync_count(pairs) > CHECKOUT_SYNC_LIMIT
+            or temp_override_reap_count(pairs) > TEMP_OVERRIDE_REAP_LIMIT
+            or seat_bootstrap_count(pairs) > SEAT_BOOTSTRAP_LIMIT
+            or claude_config_count(pairs) > CLAUDE_CONFIG_LIMIT):
         raise error()
 
 

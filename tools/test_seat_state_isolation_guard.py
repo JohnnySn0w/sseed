@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -136,6 +137,46 @@ class SeatStateIsolationGuard(unittest.TestCase):
             for root in (inner_root, outer_root):
                 if root is not None:
                     self.assertFalse(Path(root).exists())
+
+    def test_start_isolates_oom_holds_when_modules_not_yet_loaded_t6775(self) -> None:
+        """T-6775: under plain unittest seat_state/harness are not imported at setUpModule
+        time. start() must still point their OOM-holds paths at the isolation dir, or a
+        low-memory host (real holds.json naming `recovery`) leaks launch_attempt_oom_held /
+        launch_breach into every recovery-persona controller test. Fresh interpreter, so the
+        modules are genuinely unloaded when start() runs."""
+        import json
+        import subprocess
+
+        code = textwrap.dedent("""
+            import sys, json
+            from pathlib import Path
+            sys.path.insert(0, sys.argv[1])
+            from tools import _seat_state_isolation as iso
+            pre = [m for m in ("tools.seat_state", "tools.harness") if m in sys.modules]
+            root = iso.start()
+            from tools import harness, seat_state, seat_sleep
+            out = {
+                "preloaded": pre,
+                "state": str(seat_state.DEFAULT_OOM_HOLDS),
+                "harness": str(harness._OOM_HOLDS_PATH),
+                "root": root,
+                "oom_held": seat_sleep.launch_block("recovery").oom_held,
+            }
+            iso.stop()
+            out["restored"] = str(seat_state.DEFAULT_OOM_HOLDS)
+            out["harness_restored"] = str(harness._OOM_HOLDS_PATH)
+            print(json.dumps(out))
+        """)
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(TOOLS.parent)],
+            capture_output=True, text=True, timeout=120, check=True)
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["preloaded"], [], "premise: modules unloaded before start()")
+        self.assertEqual(Path(out["state"]).parent, Path(out["root"]))
+        self.assertEqual(Path(out["harness"]).parent, Path(out["root"]))
+        self.assertFalse(out["oom_held"])
+        self.assertEqual(out["restored"], "/var/lib/pantheon/oom/holds.json")
+        self.assertEqual(out["harness_restored"], "/var/lib/pantheon/oom/holds.json")
 
     def test_t5028_status_modules_use_seat_state_isolation_t5576(self) -> None:
         modules = (

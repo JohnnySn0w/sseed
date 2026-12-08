@@ -107,6 +107,9 @@ AGENT_PANE = {
     # TUI, so it MUST carry harness: codex (same T-1106 reason as codex above).
     # Pane = instance.yaml harness_runtime.roles.system-orchestrator-1.tmux.session.
     "watchman": {"pane_target": "codex-fallback-main:0", "home": "/home/codex-fallback", "harness": "codex"},
+    # herald (T-7517): Claude-Code seat (the Bridge) on the `agent_herald` account, control-plane,
+    # mailbox + own Telegram bot (T-7577). Pane = instance.yaml harness_runtime.roles.bridge.tmux.session.
+    "herald": {"pane_target": "agent_herald-main:0", "home": "/home/agent_herald"},
 }
 # Default harness for agents that don't specify one (the Claude-Code personas).
 _DEFAULT_HARNESS = "claude-code"
@@ -155,6 +158,9 @@ STUCK_ALERT_VOCAB = "wake-stuck"
 _STUCK_ENTER_SETTLE_S = 1.0
 # The last composer glyph must sit this close to the pane bottom (non-blank lines).
 _STUCK_COMPOSER_MAX_LINES = 40
+# T-7069: senders named in a compact (codex) notice before "+N more".
+COMPACT_MAX_SENDERS = 3
+COMPACT_SENDER_MAX_CHARS = 32
 _COMPOSER_GLYPH = {"codex": "\u203a", "claude-code": "\u276f"}  # codex U+203A, claude U+276F
 
 # Path A (2026-06-09): inboxes live in the neutral group-accessible hub under
@@ -702,23 +708,26 @@ def composer_text(pane_text: str, glyph: str) -> str | None:
 
 def _footer_only(rest: list[str]) -> bool:
     """T-5047 anchor-at-end: after the composer paragraph there may be nothing, or one
-    status-footer-shaped line (codex: "model effort · cwd"). Anything else could be text
+    status-footer-shaped line (codex: "model effort · cwd"), optionally followed by codex
+    0.172's idle hint row (T-7393). Anything else could be text
     the user typed after our notice."""
     if not rest:
         return True
-    if len(rest) != 1:
-        return False
-    # Reuse health_export's codex footer recognizer ("model[ effort] \u00b7 cwd"), and
-    # additionally require the cwd to be path-shaped, so user text like `rm -rf x \u00b7 y`
-    # or `echo a \u00b7 b` is never taken for a footer. Any failure to import is False.
+    # T-7393: codex 0.172 draws one idle hint row under the status footer.
+    if len(rest) >= 2 and re.match(r"^\s*(?:(?:\u2190 for agents \u00b7 )?\? for shortcuts(?:\s+\u26a0 \d+ warnings? \u00b7 f2 to view)?|\u26a0 \d+ warnings? \u00b7 f2 to view)\s*$", rest[-1]):
+        rest = rest[:-1]
+    # Reuse health_export's codex footer recognizer ("model[ effort] \u00b7 <path>", path-shaped
+    # so user text like `rm -rf x \u00b7 y` is never taken for a footer). T-7467: the footer may be
+    # a titled one wrapped onto continuation rows; it must be the WHOLE of what is left. Any
+    # failure to import is False.
     try:
         here = str(Path(__file__).resolve().parent)
         if here not in sys.path:
             sys.path.insert(0, here)
-        from health_export import _CODEX_FOOTER_RE  # noqa: PLC0415
-        line = rest[0]
-        return (_CODEX_FOOTER_RE.match(line) is not None
-                and line.split(" \u00b7 ", 1)[1].lstrip().startswith(("~", "/")))
+        from health_export import _codex_footer_start  # noqa: PLC0415
+        # composer_parts strips each row's indentation, which the block recognizer keys on for
+        # continuation rows; restore a uniform indent (the other structural anchors still apply).
+        return _codex_footer_start(["  " + ln for ln in rest]) == 0
     except Exception:
         return False
 
@@ -1155,8 +1164,16 @@ def build_persona_kick(
     inbox: Path,
     tools_dir: Path,
     bare_group: bool = False,
+    compact: bool = False,
 ) -> str:
     """Build a wake prompt from a resolved persona runtime binding.
+
+    T-7069: ``compact`` (codex seats) returns a short notice: count, senders (at most
+    COMPACT_MAX_SENDERS), the drain pointer and the FIFO/correction rule in one clause.
+    The full notice wraps to ~15 rows at codex's 80-column composer, overflows its
+    viewport and pushes the footer off-screen, so submit_verify finds no frame and the
+    notice sits unsubmitted. The marker and WAKE_NOTICE_TAIL stay, so stuck-notice
+    recovery still recognises it.
 
     Unlike the legacy wrapper below, this surface does not consult the static
     ``AGENT_PANE`` table.  Runtime-controller callers already have the durable
@@ -1172,6 +1189,25 @@ def build_persona_kick(
     who = ", ".join(senders) if senders else "another agent"
     n = len(names)
     plural = "s" if n != 1 else ""
+    if compact:
+        # Peer-authored: collapse whitespace (a newline would break the one line) and
+        # cap each name, so one long sender cannot re-overflow the composer.
+        uniq = list(dict.fromkeys(
+            (" ".join(str(x).split())[:COMPACT_SENDER_MAX_CHARS] or "?") for x in (senders or [])))
+        if len(uniq) > COMPACT_MAX_SENDERS:
+            who = (", ".join(uniq[:COMPACT_MAX_SENDERS])
+                   + f" +{len(uniq) - COMPACT_MAX_SENDERS} more")
+        elif uniq:
+            who = ", ".join(uniq)
+        return (
+            f"{WAKE_NOTICE_MARKER}"
+            f"You have {n} unread inter-agent message{plural} in your mailbox (from {who}). "
+            f"Drain {inbox} oldest first via consume() in {tools_dir}/mailbox.py; "
+            f"a later correction wins. "
+            # Keep the codex hint (T-4929): sg is blocked in its sandbox and not needed.
+            f"{'Run it bare (no sg). ' if bare_group else ''}"
+            f"{WAKE_NOTICE_TAIL}"
+        )
     drain_cmd = (
         f"python3 -c \"import sys; sys.path.insert(0,'{tools_dir}'); import mailbox; "
         f"print(mailbox.consume('{inbox}', lambda m: print(m['sender'], m['subject'], m['payload'])))\""
@@ -1215,8 +1251,15 @@ def build_persona_kick(
 
 
 def build_kick(agent: str, names: list[str], senders: list[str],
-               subjects: list[str] | None = None) -> str:
-    """Compatibility wrapper for the legacy static pane map."""
+               subjects: list[str] | None = None, *, harness: str | None = None) -> str:
+    """Compatibility wrapper for the legacy static pane map.
+
+    T-7069: ``harness`` is the LIVE harness (live_harness.resolve) when the caller has
+    it: a seat whose static entry is Claude may run codex under the controller (Mason
+    on codex fallback) and must get the compact notice. Defaults to the static entry.
+    """
+    if harness is None:
+        harness = AGENT_PANE[agent].get("harness", _DEFAULT_HARNESS)
 
     return build_persona_kick(
         agent,
@@ -1226,6 +1269,7 @@ def build_kick(agent: str, names: list[str], senders: list[str],
         inbox=MAILBOX_HUB / agent,
         tools_dir=Path(AGENT_PANE[agent]["home"]) / "pantheon-config" / "tools",
         bare_group=agent == "codex",
+        compact=harness == "codex",
     )
 
 
@@ -1529,7 +1573,7 @@ def _run_locked(agent: str, *, inbox: Path | None = None, do_inject=inject,
     # of the pane-idle logic below applies. Route down -> alerted, then the pane path.
     if harness == "codex" and action == "wake":
         prompt = build_kick(agent, names, _senders(new_dir, names),
-                            _queued_subjects(new_dir, names))
+                            _queued_subjects(new_dir, names), harness=harness)
         # T-5660: the live route carries wakes for the seat's real hub inbox only. A
         # wake for any other inbox (a test's tmp dir) took the default route_fn, and run
         # as codex it enqueued into the LIVE spool (consultant 2026-10-27 03:33Z, 17 wakes).
@@ -1635,7 +1679,7 @@ def _run_locked(agent: str, *, inbox: Path | None = None, do_inject=inject,
         return 0
 
     prompt = build_kick(agent, names, _senders(new_dir, names),
-                        _queued_subjects(new_dir, names))
+                        _queued_subjects(new_dir, names), harness=harness)
     injected_ok = bool(do_inject(cfg["pane_target"], prompt, harness))
     # T-5047: record the attempt either way; confirmed only when the verified submit
     # succeeded. An unconfirmed one is the positive evidence for a collapsed placeholder.

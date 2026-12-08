@@ -211,6 +211,54 @@ def _starts_composer(line: str, glyph: str, prefixes: tuple[str, ...] = ()) -> b
     )
 
 
+#: T-7868: the composer's top rule once Claude Code COLLAPSES a long paste: "─── ↑ 2 more ───".
+_COLLAPSED_TOP = re.compile(r"^\s*─+ ↑ \d+ more ─+\s*$")
+#: T-7868: non-blank footer rows tolerated below the bottom border for a collapsed composer.
+_COLLAPSED_MAX_FOOTER_ROWS = 6
+
+
+def _collapsed_composer_start(lines: list[str], after: int) -> int | None:
+    """T-7868: index of the LAST collapsed top rule that is the live composer, else None.
+
+    A long paste wraps past the composer's visible rows and Claude Code collapses it: the
+    top rule carries "↑ N more" and the glyph line (with the head of the text) scrolls
+    out of view, leaving only tail lines then the bottom border. Anchored to the live
+    composer, so a "↑ N more" rule in scrollback cannot start the region: it must lie
+    after the last glyph line (``after``), be followed by text and then a bottom border,
+    and only a short footer may sit below that border."""
+    for i in range(len(lines) - 1, after, -1):
+        if not _COLLAPSED_TOP.match(lines[i]):
+            continue
+        end = next((j for j in range(i + 1, len(lines))
+                    if _COMPOSER_BORDER.search(lines[j])), None)
+        if end is None or end == i + 1 or not any(ln.strip() for ln in lines[i + 1:end]):
+            return None
+        if sum(1 for ln in lines[end + 1:] if ln.strip()) > _COLLAPSED_MAX_FOOTER_ROWS:
+            return None
+        return i
+    return None
+
+
+def _composer_span(
+    lines: list[str], glyph: str, prefixes: tuple[str, ...] = (),
+) -> tuple[int, int] | None:
+    """(start, end) of the live composer in ``lines`` (end exclusive), or None."""
+    last_glyph = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if _starts_composer(lines[i], glyph, prefixes):
+            last_glyph = i
+            break
+    start = last_glyph
+    collapsed = _collapsed_composer_start(lines, last_glyph)
+    if collapsed is not None:
+        start = collapsed
+    if start < 0:
+        return None
+    end = next((j for j in range(start + 1, len(lines))
+                if _COMPOSER_BORDER.search(lines[j])), len(lines))
+    return start, end
+
+
 def _composer_region(
     lines: list[str], glyph: str, prefixes: tuple[str, ...] = (),
 ) -> list[str] | None:
@@ -218,20 +266,17 @@ def _composer_region(
 
     A match begins with ``glyph`` after whitespace, or with one explicitly
     profile-scoped prefix followed by ``glyph``. None means no composer is visible.
+    T-7868: a collapsed composer (no glyph line in view) starts at its "↑ N more" rule.
     """
-    for i in range(len(lines) - 1, -1, -1):
-        if _starts_composer(lines[i], glyph, prefixes):
-            end = next((j for j in range(i + 1, len(lines))
-                        if _COMPOSER_BORDER.search(lines[j])), len(lines))
-            return lines[i:end]
-    return None
+    span = _composer_span(lines, glyph, prefixes)
+    return None if span is None else lines[span[0]:span[1]]
 
 
 #: codex's composer glyph (U+203A). The duplicate-render rule below is codex-only.
 CODEX_COMPOSER_GLYPH = "›"
 #: T-4987: codex's status footer ("model[ effort] · cwd"). A stdlib copy of
-#: health_export._CODEX_FOOTER_RE; a test pins the two equal.
-_CODEX_FOOTER_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+\S")
+#: health_export._CODEX_FOOTER_RE; test_codex172_dialogs pins the pattern equal (health_export, submit_verify, codex_composer._FOOTER_RE, _CODEX_STATUS_ROW_RE). T-7467: path-shaped cwd.
+_CODEX_FOOTER_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+[~/]")
 #: T-4987: a below-footer block shorter than this (whitespace-stripped) is no evidence.
 DUPLICATE_MIN_CHARS = 16
 
@@ -340,6 +385,41 @@ def _composer_holds_text(pane_text: str, injected_text: str, glyph: str,
             above = "".join("".join(lines[dup[0]:dup[1]]).split())
             return needle in above or tail_needle in above
     return False
+
+
+def composer_ends_with_prompt(pane_text: str, injected_text: str,
+                              profile: dict | None = None) -> bool:
+    """T-7868: STRICT "the live composer holds exactly OUR text, as its last thing".
+
+    Stricter than submit_pending, which is built to keep retrying: it also reads any
+    paste sentinel as pending, and matches our head OR tail anywhere in the region. An
+    Enter is safe only when all of these hold (mirrors T-5408 _vouched_pending_prompt):
+      - our TAIL needle is the very END of the composer region (whitespace-stripped), so
+        nothing was typed after our nudge;
+      - the region holds no paste placeholder (a foreign paste is never ours);
+      - below the bottom border sit only composer-footer rows, and a border exists.
+    Any doubt is False (no Enter)."""
+    profile = profile or PROFILES["claude-code"]
+    glyph = profile["composer_glyph"]
+    compact = "".join(_normalize_ws(injected_text).split())
+    needle = "".join(_normalize_ws(injected_text)[:int(profile.get("needle_len", 48))].split())
+    if not needle:
+        return False
+    tail = compact[-len(needle):]
+    lines = pane_text.splitlines()
+    span = _composer_span(lines, glyph, tuple(profile.get("composer_prefixes", ())))
+    if span is None or span[1] >= len(lines):
+        return False
+    start, end = span
+    held = "".join("".join(lines[start:end]).split())
+    sentinel = profile.get("paste_sentinel")
+    if sentinel and "".join(sentinel.split()) in held:
+        return False
+    if not held.endswith(tail):
+        return False
+    below = [ln for ln in lines[end + 1:] if ln.strip()]
+    return len(below) <= _COLLAPSED_MAX_FOOTER_ROWS and all(
+        _CLAUDE_COMPOSER_FOOTER_RE.search(ln) for ln in below)
 
 
 def submit_pending(profile: dict, pane_text: str, injected_text: str) -> bool:
@@ -496,13 +576,72 @@ def should_repress(profile: dict, pane_text: str, injected_text: str) -> bool:
 # the LAST byte only and silently never matches — the documented CI-red trap
 # from the head orchestrator's boot-kick script:48-51. Grouping is identical under UTF-8 here.
 _READY_FRAME_PATTERN = re.compile(r"(╭(─)+╮|(─){20,})")
+# T-7393: codex 0.172 draws its composer with no border glyphs at all; the frame
+# witness there is its status footer row ("model[ effort] · <path>", the line
+# codex_composer._FOOTER_RE keys on) as the LAST non-blank line, or directly above
+# the idle hint row. Overlays that keep the status row drawn above their own row
+# (transcript Browsing "… ↵ rewind · esc back", search, popups) are not a frame:
+# an Enter there acts on the overlay, not the composer.
+_CODEX_STATUS_ROW_RE = re.compile(r"^\s*[\w.\-]+(?:\s+\w+)?\s+\u00b7\s+[~/]")
+# T-7459: an optional trailing warnings badge ("N warning(s) . f2 to view") rides on the same row.
+# T-7468: with text typed the hint disappears and the badge stands ALONE on its row; skipped alike.
+_CODEX_HINT_ROW_RE = re.compile(r"^\s*(?:(?:\u2190 for agents \u00b7 )?\? for shortcuts(?:\s+\u26a0 \d+ warnings? \u00b7 f2 to view)?|\u26a0 \d+ warnings? \u00b7 f2 to view)\s*$")
+
+
+# T-7467: a codex 0.172 status footer may carry a thread title that wraps onto up to _FOOTER_MAX_CONT
+# indented continuation rows. Structural anchor: path-shaped first row, indented continuation rows,
+# and the mode tag (searched on the space-joined block rows, so it may itself wrap) ends the LAST row "\u00b7 Main [default]". The pattern text is identical in
+# health_export, submit_verify, codex_composer and appserver_supervise (test_codex172_dialogs pins the regex + constant; it pins the helper body only across the three tools/ copies).
+_FOOTER_MODE_TAG_RE = re.compile(r"(?:^|\s)(?:\u00b7\s+)?[\w.\-]+\s+\[[^\]\s]+\]\s*$")
+_FOOTER_MAX_CONT = 3
+
+
+def _codex_footer_start(rows: list[str]) -> int | None:
+    """Index of the first row of the codex status footer that ENDS the plain rows, else None.
+
+    One row: _CODEX_STATUS_ROW_RE. Wrapped title: a path-shaped first row plus 1..3 indented continuation
+    rows (never composer- or footer-shaped) whose last row ends in the mode tag. The longest
+    block wins, so the composer must sit above its first row."""
+    n = len(rows)
+    for k in range(min(_FOOTER_MAX_CONT, n - 1), 0, -1):
+        first, cont = rows[n - 1 - k], rows[n - k:]
+        if (_CODEX_STATUS_ROW_RE.match(first)
+                and all(c[:1].isspace() and not c.lstrip().startswith("\u203a")
+                        and not _CODEX_STATUS_ROW_RE.match(c) for c in cont)
+                and _FOOTER_MODE_TAG_RE.search(" ".join(r.strip() for r in rows[n - 1 - k:]))):
+            return n - 1 - k
+    return n - 1 if n and _CODEX_STATUS_ROW_RE.match(rows[-1]) else None
+
+
+def _codex_status_frame(pane_text: str) -> bool:
+    """T-7393: the codex 0.172 frame witness (see _CODEX_STATUS_ROW_RE); T-7467: also a titled
+    footer that wrapped onto indented continuation rows ending in the mode tag."""
+    rows = [ln for ln in pane_text.splitlines() if ln.strip()]
+    if len(rows) >= 2 and _CODEX_HINT_ROW_RE.match(rows[-1]):
+        rows = rows[:-1]
+    return bool(rows) and _codex_footer_start(rows) is not None
 # T-4646: Claude Code 2.1.289's startup nudge "Make auto mode your default permission
 # mode?" has NO confirm footer, and its option cursor ❯ passes the composer-glyph check.
 # Its first option line is the positive witness. On 2026-10-05 a restart kick's Enter
 # accepted it and switched an agent to auto mode. Shell copies of this marker live in the
 # DIALOG_EXCLUDE of handoff_and_restart.sh, verify_startup.sh and the boot-kick script.
 AUTO_MODE_NUDGE_MARKER = "Yes, set auto mode as my default permission mode"
-_READY_DIALOG_PATTERN = re.compile(r"Enter to confirm|Esc to cancel|" + re.escape(AUTO_MODE_NUDGE_MARKER))
+# T-7393: codex footers, line-anchored so a transcript quoting one does not read as
+# a dialog: the exec-approval modal ("Press enter to confirm or esc to cancel") and
+# 0.172's runtime-composed key hints (trust "enter continue · esc back", update
+# "enter continue · esc skip", migration "enter/esc confirm|continue · ...",
+# startup hooks review "enter confirm · esc skip").
+# T-7422: the mention popups sit ABOVE the composer and leave the status row last, so only
+# their footer marks them (an Enter inserts the highlighted mention): the legacy $/skill popup
+# ("enter insert · esc close") and the default-on MentionsV2 @ popup ("enter/tab insert · esc
+# close · ↑/↓ select · ..."), unterminated so its narrow truncation still matches.
+_CODEX_DIALOG_FOOTERS = (r"^\s*(?:Press enter to confirm or esc to cancel\s*$"
+                         r"|enter (?:continue|confirm) · esc (?:back|skip)\s*$"
+                         r"|enter insert · esc close\s*$"
+                         r"|enter/tab insert · esc close"
+                         r"|enter/esc (?:confirm|continue) · )")
+_READY_DIALOG_PATTERN = re.compile(r"Enter to confirm|Esc to cancel|" + re.escape(AUTO_MODE_NUDGE_MARKER)
+                                   + "|" + _CODEX_DIALOG_FOOTERS, re.M)
 _READY_COMPOSER_GLYPHS = ("❯", "›")  # claude U+276F, codex U+203A
 # T-4646: the footer row a Claude Code composer always draws (the permission-mode
 # indicator or a focus hint) or the generating line. After a full render wait, its
@@ -617,7 +756,7 @@ def not_ready_reason(pane_text: str) -> str | None:
     """
     if not pane_text:
         return "empty"
-    if not _READY_FRAME_PATTERN.search(pane_text):
+    if not (_READY_FRAME_PATTERN.search(pane_text) or _codex_status_frame(pane_text)):
         return "no_frame"
     if not any(glyph in pane_text for glyph in _READY_COMPOSER_GLYPHS):
         return "no_composer_glyph"

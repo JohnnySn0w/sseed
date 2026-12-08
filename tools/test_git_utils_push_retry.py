@@ -814,8 +814,8 @@ class TestPushWithRetryNoCheckoutNoProbe(unittest.TestCase):
                 ok, msg = push_with_retry(Path(tmp))
         self.assertFalse(ok)
         self.assertIn("non-retryable", msg)
-        # T-3600's read-only branch-safety probe (symbolic-ref/log) is not ours.
-        probes = [a for a in seen if a[0] not in ("symbolic-ref", "log")]
+        # T-3600's branch-safety probe (symbolic-ref/log) and T-7936's read-only sha pin (rev-parse) are not ours.
+        probes = [a for a in seen if a[0] not in ("symbolic-ref", "log", "rev-parse")]
         self.assertEqual([a[0] for a in probes], ["push"], f"unexpected git calls: {probes!r}")
 
 

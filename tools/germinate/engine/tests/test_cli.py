@@ -206,7 +206,7 @@ def test_simulated_host_root_is_required(capsys):
     assert info.value.code == 2
 
 
-@pytest.mark.parametrize("root", ["/var/lib/pantheon/germinate", "/run/pantheon/germinate", "/etc/sim"])
+@pytest.mark.parametrize("root", ["/var/lib/pantheon/germinate", "/var/lib/pantheon-germinate/standing", "/run/pantheon/germinate", "/etc/sim"])
 def test_production_roots_are_refused(root, capsys):
     assert main(["status", "--simulated-host-root", root]) == 1
     assert "production prefix" in capsys.readouterr().err

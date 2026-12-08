@@ -37,7 +37,9 @@ PKG = Path(__file__).resolve().parents[1]
 REPO = PKG.parents[2]
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "host_observe.json").read_text(encoding="utf-8"))
 CASES = FIXTURE["cases"]
-M = F.load_manifest(MANIFEST)
+# T-7730: this file's alice is a no-checked-home account (no declared home path), so its useradd argv is the legacy one;
+# the declared-home useradd argv is pinned in test_root_helper / the seat_gid tests.
+M = F.load_manifest({**MANIFEST, "paths": {p: v for p, v in MANIFEST["paths"].items() if p != "/home/alice"}})
 FRAG = TEMPLATE["path"]
 FRAG_SHA = F.sha256_text(F.sudoers_text(TEMPLATE))
 
@@ -470,14 +472,21 @@ def test_put_argv_from_absent_is_exactly_apply_argv(family, params):
     r = _r(family, params)
     current = {"owner": "root", "group": "root", "mode": "0755"} if family == "owner_mode.set" else None
     staged = STAGED.get((r.after or {}).get("sha256", "")) if isinstance(r.after, dict) else None
-    assert P.put_argv(r.subject, current, r.after, M, STAGED) == P.apply_argv(r, staged_source=staged)
+    assert P.put_argv(r.subject, current, r.after, M, STAGED) == P.apply_argv(r, staged_source=staged, **_home(family))
+
+
+def _home(family):
+    """T-7730: account.ensure's argv pins the manifest-declared home mode (the composer passes it from paths)."""
+
+    declared = M.section("paths").get("/home/alice")
+    return {"home_mode": declared["mode"]} if family == "account.ensure" and declared else {}
 
 
 def test_put_argv_account_transitions():
     ensure = _r("account.ensure", {"account": "alice"})
     retire = _r("account.retire", {"account": "alice"})
     s = ensure.subject
-    assert P.put_argv(s, None, retire.after, M, {}) == P.apply_argv(ensure) + P.apply_argv(retire)
+    assert P.put_argv(s, None, retire.after, M, {}) == P.apply_argv(ensure, **_home("account.ensure")) + P.apply_argv(retire)
     assert P.put_argv(s, ensure.after, retire.after, M, {}) == P.apply_argv(retire)
     assert P.put_argv(s, retire.after, ensure.after, M, {}) == P.rollback_argv(retire, ensure.after)
     assert P.put_argv(s, ensure.after, None, M, {}) == P.rollback_argv(ensure, None)
@@ -567,6 +576,7 @@ class FakeHost:
                            for p, d in staged.items()})
         self.linger: set[str] = set()
         self.enabled: set[str] = set()
+        self.static_units: set[str] = set()
         self.visudo: dict[str, tuple[int, str]] = {}
         self.log: list[tuple[str, ...]] = []
         self.fail: set[tuple[str, ...]] = set()
@@ -606,6 +616,10 @@ class FakeHost:
             return res(0, "".join(e + "\n" for e in entries) + "\n")
         if b == P.SYSTEMCTL and a[:4] == ["show", P.UNIT_FILE_STATE, "--value", "--"]:
             unit = a[4]
+            if "@." in unit:  # a real systemd refuses a template name (T-7742: observed on systemd 255)
+                return res(1, "", f"Failed to show unit file state: {unit} is neither a valid invocation ID nor unit name.\n")
+            if unit in self.static_units:  # no [Install] section: the real answer is ``static``
+                return res(0, "static\n")
             if unit in self.enabled:
                 return res(0, "enabled\n")
             return res(0, "disabled\n" if f"/etc/systemd/system/{unit}" in self.files else "\n")
@@ -653,6 +667,14 @@ class FakeHost:
             return res(0, "".join(r + "\n" for r in rows.values()))
         return res(0, rows[key] + "\n") if key in rows else res(2)
 
+    def _set_mode(self, f, mode):
+        f["mode"] = mode
+        if f.get("acl"):  # POSIX (T-5653 + T-5658): chmod rewrites the ACCESS base entries
+            user, group, other = (e.rsplit(":", 1)[1] for e in self._base_acl(f["mode"]))
+            has_mask = any(e.startswith("mask::") for e in f["acl"])
+            new = {"user::": user, "other::": other, ("mask::" if has_mask else "group::"): group}
+            f["acl"] = [next((k + v for k, v in new.items() if e.startswith(k)), e) for e in f["acl"]]
+
     def _mutate(self, b, a):  # noqa: C901 - one branch per approved binary
         ok = res(0)
         if b == P.GROUPADD:
@@ -666,7 +688,9 @@ class FakeHost:
             self.passwd[name] = {"uid": int(opt("--uid")), "gid": int(opt("--gid")), "home": opt("--home-dir"),
                                  "shell": opt("--shell")}
             self.expiry[name] = ""
-            self.files[opt("--home-dir")] = self._dir(name, name, "750")
+            keys = {a[i + 1].split("=")[0]: a[i + 1].split("=")[1] for i, x in enumerate(a) if x == "-K"}
+            mode = keys["HOME_MODE"].lstrip("0") if "HOME_MODE" in keys else "750"  # T-7730: the host's useradd honours -K
+            self.files[opt("--home-dir")] = self._dir(name, name, mode)
         elif b == P.USERMOD:
             self.expiry[a[-1]] = "1" if a[0] == "--lock" else ""
         elif b == P.USERDEL:
@@ -701,14 +725,16 @@ class FakeHost:
             self._no_follow(a[2]).update(owner=owner, group=group)
         elif b == P.CHMOD:
             f = self.files[a[1]]  # chmod FOLLOWS a symlink (no no-follow on Linux)
-            f["mode"] = oct(int(a[0], 8))[2:]
-            if f.get("acl"):  # POSIX (T-5653 + T-5658): chmod rewrites the ACCESS base entries
-                user, group, other = (e.rsplit(":", 1)[1] for e in self._base_acl(f["mode"]))
-                has_mask = any(e.startswith("mask::") for e in f["acl"])
-                new = {"user::": user, "other::": other, ("mask::" if has_mask else "group::"): group}
-                f["acl"] = [next((k + v for k, v in new.items() if e.startswith(k)), e) for e in f["acl"]]
+            self._set_mode(f, oct(int(a[0], 8))[2:])
         elif b == P.INSTALL and a[0] == "-d":
-            self.files[a[-1]] = self._dir(a[2], a[4], oct(int(a[6], 8))[2:])
+            existing = self.files.get(a[-1])
+            if existing is not None and existing["type"] == "directory":
+                # T-7693 (verified on GNU coreutils 9.4): install -d -m on an EXISTING dir chowns and chmods it
+                # exactly (the leading setgid digit included) and KEEPS its ACL; the chmod rewrites the base entries.
+                existing.update(owner=a[2], group=a[4])
+                self._set_mode(existing, oct(int(a[6], 8))[2:])
+            else:
+                self.files[a[-1]] = self._dir(a[2], a[4], oct(int(a[6], 8))[2:])
         elif b == P.INSTALL:
             src, dest = a[-2], a[-1]
             self.files[dest] = {"type": "regular file", "owner": a[1], "group": a[3], "mode": oct(int(a[5], 8))[2:],
@@ -780,7 +806,19 @@ class FakeBackedPort:
         return P.parse_visudo(self._runner.run(argv))
 
     def snapshot(self) -> dict[str, Any]:
-        return P.parse_snapshot([self._runner.run(argv) for argv in P.snapshot_argv()])
+        out = P.parse_snapshot([self._runner.run(argv) for argv in P.snapshot_argv()])
+        for subject in sorted(self._subjects):
+            if not subject.startswith(("passwd:", "linger:", "member:")):
+                continue
+            value = P.observe(self._runner, subject)
+            if subject.startswith("passwd:"):
+                listed = out.get(subject)
+                seen = None if value is None else {k: v for k, v in value.items() if k != "locked"}
+                if seen != listed:
+                    raise P.ObservationError(f"{subject}: the keyed read disagrees with the enumeration")
+            if value is not None or subject.startswith("member:"):  # member: None = observed not a member (drift), not could-not-ask
+                out[subject] = value
+        return out
 
     def path_type(self, path: str) -> str | None:
         (argv,) = P.path_type_argv(path)
@@ -1372,7 +1410,8 @@ def test_the_walk_stats_every_ancestor_top_down_then_the_subject_with_the_row4_s
     host, _fake, h = _walk_pair()
     mark = len(host.log)
     assert h.preflight(h.admit(family, params, Hp.ACTIVATE)).ok
-    stats = [argv for argv in host.log[mark:] if argv[0] == P.STAT]
+    # T-7731: preflight's snapshot now also stats each managed account's linger file; this pins the PATH walk only
+    stats = [argv for argv in host.log[mark:] if argv[0] == P.STAT and not argv[3].startswith(P.LINGER_DIR)]
     assert stats == [(P.STAT, P.STAT_FORMAT, "--", p) for p in ("/", "/srv", "/srv/pantheon", path)]
 
 

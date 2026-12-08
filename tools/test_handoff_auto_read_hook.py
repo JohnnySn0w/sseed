@@ -65,6 +65,49 @@ class TestReadInstruction(HookHarness):
         self.assertNotIn("HANDOFF.md and follow it", out)
 
 
+class TestHeldTickets(HookHarness):
+    def write_ticket_tool(self, body):
+        tool = self.home / "pantheon-config" / "tools" / "ticket.py"
+        tool.parent.mkdir(parents=True)
+        tool.write_text(
+            "import pwd, os, sys\n"
+            "assert sys.argv[1:] == ['held', '--actor', pwd.getpwuid(os.getuid()).pw_name]\n"
+            + body,
+            encoding="utf-8",
+        )
+
+    def test_held_tickets_are_injected_without_a_fresh_handoff(self):
+        rows = "T-6687 awaiting-merge pantheon-config:agent/T-6687\nT-6688 awaiting-merge echo-prismatic#610"
+        self.write_ticket_tool(f"print({rows!r})\n")
+        for age in (None, 0, 7200):
+            with self.subTest(age=age):
+                if age is not None:
+                    self.write_handoff(1000, age_seconds=age)
+                out = self.run_hook()
+                self.assertIn(f"Awaiting-merge tickets held:\n{rows}", out)
+
+    def test_lookup_failure_keeps_the_handoff_available(self):
+        self.write_ticket_tool("sys.exit(3)\n")
+        self.write_handoff(1000)
+        out = self.run_hook()
+        self.assertIn("Held-ticket lookup unavailable", out)
+        self.assertIn("HANDOFF.md and follow it", out)
+
+    def test_lookup_timeout_keeps_the_handoff_available(self):
+        self.write_ticket_tool("import time\ntime.sleep(8)\nprint('T-6687')\n")
+        self.write_handoff(1000)
+        out = self.run_hook()
+        self.assertIn("Held-ticket lookup unavailable", out)
+        self.assertIn("HANDOFF.md and follow it", out)
+        self.assertNotIn("T-6687", out)
+
+    def test_over_budget_inventory_points_to_the_complete_lookup(self):
+        self.write_ticket_tool("print('T-6687\\n' * 200)\n")
+        out = self.run_hook(HOOK_OUTPUT_CAP=1000)
+        self.assertIn("complete list", out)
+        self.assertNotIn("T-6687", out)
+
+
 class TestOversizeGuard(HookHarness):
     def test_small_handoff_gets_no_warning(self):
         self.write_handoff(1000)

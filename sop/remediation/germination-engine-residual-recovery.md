@@ -9,7 +9,7 @@ Two germination-engine runs can strand the engine's claim in a state the executo
 - **R1:** an `install --bootstrap` run halted before it wrote the postboot marker. The run is HALTED and still holds the engine claim. There is no marker.
 - **E5:** a `remove` run was killed after it unlinked the postboot marker and before it wrote its record. The run is ACTIVE and still holds the engine claim.
 
-In both cases `rollback` and `reconcile` refuse with `postboot-unmet`, because both need the marker (engine/executor.py:1586, :1864). Every other leg refuses first with `postboot-unmet` (executor.py:458) or `claim-held` (:494-504). So the engine has no native path out, and `repair` cannot reach either state.
+In both cases `rollback` and `reconcile` refuse with `postboot-unmet`, because both need the marker: `Engine.rollback` and `Engine.reconcile_run` (tools/germinate/engine/executor.py) each call `Engine.require_postboot()` first, and that method is the only place that raises `postboot-unmet`. Every other leg refuses first with `postboot-unmet` (the same `require_postboot()` precondition, ORG-080 C3: the first act of every verb) or `claim-held` (the claim checks in `Engine._plan`). Symbols verified against pantheon-config 3e9c27a5aa. So the engine has no native path out, and `repair` cannot reach either state.
 
 ## Precedent cases
 

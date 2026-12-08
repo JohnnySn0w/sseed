@@ -22,8 +22,9 @@ so the approved plan digest binds the evidence and the op receipt records it.
   the supervised tool).
 * not attested, healthy: every present item engine-installed -> ``[]``;
   otherwise one attest op (adopting the legacy items).
-* not attested, unhealthy: provisionable gaps only (a persona maildir, a
-  sole-path wake unit: the tool's ``provision`` legs) on a GREENFIELD organ
+* not attested, unhealthy: provisionable gaps only (a persona maildir: the
+  tool's hub ``provision`` leg; a sole-wake unit gap is the seat leg's, the
+  mailbox-wake component, T-6743) on a GREENFIELD organ
   (no legacy item present) -> provision ops; gaps beside legacy items (a
   partial legacy organ) -> REFUSE "configure first, then install", so one
   install run never closes SATISFIED over a half-legacy organ with no
@@ -67,6 +68,19 @@ ACL_SNAPSHOT_MAX_BYTES = 256 * 1024
 
 class PlanRefused(RuntimeError):
     """The observed mailbox organ cannot be planned for."""
+
+
+def _evidence(obs, keys=EVIDENCE_KEYS):
+    """The observed evidence for ``keys``, or PlanRefused: a backend may supply only part of it (T-6763)."""
+
+    evidence = obs.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    missing = sorted(k for k in keys if k not in evidence)
+    if missing:
+        raise PlanRefused(
+            f"mailbox evidence is incomplete: missing {', '.join(missing)}; present {', '.join(sorted(evidence)) or 'none'}"
+        )
+    return {k: evidence[k] for k in keys}
 
 
 def _observed(request):
@@ -237,7 +251,7 @@ def _op(op_id, kind, target, owner, precondition, desired, inverse, provenance, 
 
 
 def _provenance(obs):
-    return {"verify_rc": str(obs["verify"]["rc"]), "verify_report_sha256": obs["evidence"]["report_sha256"]}
+    return {"verify_rc": str(obs["verify"]["rc"]), "verify_report_sha256": _evidence(obs, ("report_sha256",))["report_sha256"]}
 
 
 def _provision_ops(obs, maildirs, units):
@@ -288,7 +302,7 @@ def _legacy_present(obs):
 
 def _attest_op(obs):
     _require_maildir_modes(obs)
-    evidence = {k: obs["evidence"][k] for k in EVIDENCE_KEYS}
+    evidence = _evidence(obs)
     prior = obs["attestation"]
     return _op(
         "adopt-attest-mailbox", "mailbox.adopt-attest", ATTEST_TARGET, obs["context"]["hub_owner"],
@@ -312,7 +326,8 @@ def plan_install(request):
     _require_substrate(obs)
     healthy = obs["verify"]["rc"] == 0
     attested = obs["attestation"]
-    maildirs, units, hard = _classify(obs)
+    maildirs, _seat_units, hard = _classify(obs)
+    units = []  # T-6743: the sole-wake unit is the seat account's act (mailbox-wake, seat scope), never this hub leg's
     acl_ops = _acl_ops(obs, _acl_personas(obs))
     if attested is not None:
         if hard or maildirs or units:
@@ -331,7 +346,8 @@ def plan_install(request):
                 f"the attested mailbox is UNHEALTHY now; unhealthy evidence is never re-attested: "
                 f"converge it first (the configure leg, or {SUPERVISED}), then re-plan"
             )
-        if all(attested.get(k) == obs["evidence"][k] for k in EVIDENCE_KEYS):
+        evidence = _evidence(obs)
+        if all(attested.get(k) == evidence[k] for k in EVIDENCE_KEYS):
             return []
         return [_attest_op(obs)]
     if hard:
@@ -354,14 +370,15 @@ def plan_install(request):
 
 
 def plan_configure(request):
-    """Converge provisionable drift (a new persona's maildir, a sole-path wake unit)."""
+    """Converge provisionable drift (a new persona's maildir) and maildir ACLs. A sole-path wake unit gap is the seat
+    account's act (mailbox-wake, seat scope, T-6743) and is not planned here."""
 
     obs = _observed(request)
     _require_substrate(obs)
-    maildirs, units, hard = _classify(obs)
+    maildirs, _seat_units, hard = _classify(obs)  # T-6743: unit gaps belong to mailbox-wake (seat scope)
     if hard:
         raise PlanRefused(f"mailbox drift the engine does not converge: {'; '.join(hard)}; supervised path: {SUPERVISED}")
-    return _provision_ops(obs, maildirs, units) + _acl_ops(obs, _acl_personas(obs))
+    return _provision_ops(obs, maildirs, []) + _acl_ops(obs, _acl_personas(obs))
 
 
 def plan_repair(request):
@@ -444,10 +461,10 @@ def plan_update(request):
     if obs.get("verify", {}).get("rc") != 0:
         raise PlanRefused("mailbox hub update needs a healthy current organ; converge it before update")
     attested = obs.get("attestation")
-    evidence = obs.get("evidence")
     if not isinstance(attested, dict):
         raise PlanRefused("mailbox hub update needs an attested current organ; run install first")
-    if not isinstance(evidence, dict) or any(attested.get(key) != evidence.get(key) for key in EVIDENCE_KEYS):
+    evidence = _evidence(obs)
+    if any(attested.get(key) != evidence[key] for key in EVIDENCE_KEYS):
         raise PlanRefused("mailbox hub update refuses drift from the current attestation; converge and re-attest first")
     projection = obs.get("hub_update")
     if not isinstance(projection, dict):
@@ -485,19 +502,12 @@ def plan_update(request):
 
 
 def plan_remove(request):
-    """Retire the sole-path wake units and the engine's attestation. Never a maildir or the
-    hub (ORG-052 gate 34; mailbox_onboard teardown's purge stays an opt-in operator act)."""
+    """Retire the engine's attestation only. A seat's sole-path wake unit is mailbox-wake's to retire (T-6743); never
+    a maildir or the hub (ORG-052 gate 34; mailbox_onboard teardown's purge stays an opt-in operator act)."""
 
     obs = _observed(request)
     ctx = obs["context"]
-    ops = []
-    for persona, unit in sorted(obs["units"].items()):
-        if unit.get("enabled") and unit.get("managed") and ctx["personas"].get(persona, {}).get("wake") == "sole":
-            ops.append(_op(
-                f"wake-retire-{persona}", "mailbox.wake-unit-retire", f"wake-unit:{persona}", ctx["personas"][persona]["account"],
-                {"enabled": "true"}, {"persona": persona, "enabled": "false"}, {"enabled": "true"},
-                {"legacy_leg": "teardown unit leg (as the persona's account)"}, gate="mailbox-retire",
-            ))
+    ops = []  # T-6743: a seat's wake unit is retired only by mailbox-wake (seat scope), never by this hub leg
     if obs["attestation"] is not None:
         ops.append(_op(
             "attest-retire-mailbox", "mailbox.attest-retire", ATTEST_TARGET, ctx["hub_owner"],

@@ -22,7 +22,7 @@ Skip-reason vocab:
   off_switch / cap_hit / seat_maintenance / recent_telegram / dispatch_locked /
   stamp_write_failed / empty_inbox / dependency_blocked / interactive_required /
   not_before_unmet / tmux_unreachable / inject_pending_paste / mailbox_unreachable
-  / composer_draft / composer_unknown / not_injectable
+  / composer_draft / composer_unknown / not_injectable / pane_dialog
 
 Step 8's delivery is per-agent switchable (T-1828 R2, mirrors keep_going.py's
 T-1827 R1 DELIVERY_MODE shape): "send-keys" (default, unchanged tmux inject) or
@@ -37,11 +37,13 @@ from __future__ import annotations
 import argparse
 import enum
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import getpass
 import urllib.request
@@ -88,6 +90,8 @@ CONSECUTIVE_SKIP_ALERT_THRESHOLD = 6
 #
 # Remaining vocabs that DO trigger the alert (genuinely stuck / real problems):
 #   off_switch / cap_hit / tmux_unreachable / inject_pending_paste /
+#   pane_dialog (T-7899: send_keys_submit.sh rc=3 REFUSED, a dialog/modal
+#   holds the pane; a real stuck condition, so it alerts) /
 #   stamp_write_failed (T-0717: persistent write failure warrants surfacing) /
 #   mailbox_unreachable (T-1828 R2: a persistent mailbox-send failure for the
 #   "mailbox" DELIVERY_MODE agents is the same class of real infra problem as
@@ -110,6 +114,7 @@ NEVER_ALERT_SKIP_VOCABS: frozenset[str] = frozenset({
     "seat_maintenance",         # T-4362: seat deliberately in maintenance; auto-expires (240m cap)
     "seat_paused",              # ORG-106 L2: paused-intake record; TTL-bounded, own pre-expiry notice
     "seat_sleep",               # ORG-106 L2: deep-sleep record; TTL-bounded
+    "working_not_injectable",   # T-7334: shared log proves active work; pane is intentionally unsafe
     # stamp_write_failed is intentionally NOT here — persistent write failure
     # is a real infra problem (disk full? permissions?) worth the 6-skip alert.
 })
@@ -317,6 +322,10 @@ DELIVERY_MODE = {
     # path here verifies against Claude Code sentinels, so ticket pokes go to its
     # mailbox, and the control-plane consume runtime (harness-aware submit) wakes it.
     "watchman": "mailbox",
+    # T-7517: Herald (the Bridge) is a claude seat (ticket pokes by mailbox) with no inbox-consumer timer and no
+    # TMUX_TARGET_BY_AGENT entry, so ticket pokes go to its mailbox and the control-plane
+    # consume runtime wakes it (same delivery as watchman/codex). Self-named Herald.
+    "herald": "mailbox",
 }
 
 
@@ -360,7 +369,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools import _security_gate  # noqa: E402  (T-5678)
-from tools.ticket import TICKETS_ROOT, parse_ticket, ticket_holder  # noqa: E402
+from tools.ticket import TICKETS_ROOT, is_watch_dispatch, parse_ticket, ticket_holder  # noqa: E402
 from tools.ticket_grooming import (  # noqa: E402  (T-6079: one pre-pull module snapshot)
     GROOMING_ACTOR as _TG_GROOMING_ACTOR,
     _iter_transition_log_lines as _tg_iter_transition_log_lines,
@@ -374,12 +383,15 @@ from tools.agent_role_map import (  # noqa: E402
     functional_roles,
     role_members,
     resolve_instance_role,
+    instance_binding,
+    live_session_projects_dir,
     PersonaRoleMembershipError,
     mailbox_hub,
 )
 from tools._git_utils import REPO_ROOT, pull_repo_or_warn  # noqa: E402
 from tools.repo_registry import load_repo_registry  # noqa: E402  (T-5342)
 from tools import live_harness  # noqa: E402  (T-4792)
+from tools import harness_idle  # noqa: E402  (T-7334)
 from tools import tmux_target as tmux_exact  # noqa: E402  (T-5804)
 from tools.notify_policy import is_muted as _persona_is_muted  # noqa: E402  (ORG-076 §7 / T-2978)
 from tools import seat_state as _seat_state  # noqa: E402  (ORG-106 L2 / T-5525: the one seat-state reader)
@@ -1080,6 +1092,17 @@ def _seat_holds(fields: dict, agent: str, audit_role: str, functional: frozenset
     return _target_addresses_seat(target, agent, audit_role, functional)
 
 
+def _watch_dispatch_bypass_tickets(agent: str) -> list[TicketInfo]:
+    """T-7182: the eligible (unstamped, ungated, addressed-to-*agent*) watch-dispatch
+    tickets, for delivery while the dispatch mutex is held. [] when there are none.
+    Reuses list_eligible_tickets, so every ordinary gate still applies."""
+    try:
+        eligible = list_eligible_tickets(agent)
+    except SkipCycle:
+        return []
+    return [t for t in eligible if is_watch_dispatch(t.labels)]
+
+
 def _list_inflight_for_agent(agent: str) -> list[TicketInfo]:
     """T-4695: the tickets that make *agent* BUSY (hold the dispatch mutex).
 
@@ -1350,15 +1373,21 @@ class StampResult(enum.Enum):
                        stamp is MOOT, not a provenance gap. A benign race (sibling
                        to the concurrent_state_flip guard in main()), so the caller
                        exits 0 with a WARNING, NOT an OnFailure page.
+      LOCK_TIMEOUT   — (T-7188) the pantheon git_mutation_lock timed out: a live
+                       ticket op on this checkout held it. Local stamp persisted;
+                       published by the ticket's own claim commit. Exit 0 + WARNING.
       FAILED         — any other failure (a non-ENOENT local write error, a
-                       non-lock add/commit error, push, or the pantheon
-                       mutation-lock timeout): a genuine provenance gap for other
+                       non-lock add/commit error, push): a genuine provenance gap for other
                        readers, so the caller surfaces it loudly (non-zero exit →
                        OnFailure), unchanged from the T-3325 fail-loud contract.
     """
 
     OK = "ok"
     LOCK_CONTENDED = "lock_contended"
+    # T-7188: the pantheon git_mutation_lock TIMED OUT (held by this seat's own
+    # live ticket.py ops). Same transient class as LOCK_CONTENDED; see the
+    # T-3325 note at the except sites in _stamp_auto_delivered.
+    LOCK_TIMEOUT = "lock_timeout"
     TICKET_GONE = "ticket_gone"
     FAILED = "failed"
     # T-4760: the ORG-021 frontmatter registry REFUSED the stamp's fields
@@ -1650,6 +1679,17 @@ def _send_superseded_urgent(agent: str, notice: str) -> bool:
         return False
 
 
+_LOCK_CONTENTION_MSG = "could not acquire"  # _git_utils.git_mutation_lock contention text
+
+
+def _is_lock_contention(exc: BaseException) -> bool:
+    """T-7188: True only for the mutation-lock CONTENTION timeout. The same
+    GitMutationLockTimeout class is also raised by the T-2140 alarm ("lockfile
+    was unlinked/replaced ... DESTROYS mutual exclusion"): an integrity alarm
+    that must stay FAILED/loud."""
+    return _LOCK_CONTENTION_MSG in str(exc)
+
+
 def _stamp_auto_delivered(ticket: TicketInfo, agent: str | None = None) -> StampResult:
     """Write auto_delivered: true + auto_delivered_at: <ISO-ts> (+ T-4695
     delivered_to: <agent> when *agent* is given: the seat that took the ticket,
@@ -1688,7 +1728,10 @@ def _stamp_auto_delivered(ticket: TicketInfo, agent: str | None = None) -> Stamp
        silent and is now equally loud — an operator who only ever saw the
        "lock timeout (stamp written locally; commit deferred)" log line
        should now also expect the unit's OnFailure= alert to fire if the
-       mutex genuinely times out.
+       mutex genuinely times out. (T-7188 amends this: a mutation-lock
+       CONTENTION timeout ("could not acquire") is now StampResult.LOCK_TIMEOUT,
+       exit 0 + WARNING, no OnFailure. The T-2140 replaced/unlinked-lockfile
+       alarm, also a GitMutationLockTimeout, stays FAILED and loud.)
 
     EXCEPTION (T-3631): a git add/commit failure that is specifically a
     transient .git/index.lock race — a concurrent git process on the clone
@@ -1756,7 +1799,8 @@ def _stamp_auto_delivered(ticket: TicketInfo, agent: str | None = None) -> Stamp
 
     # Commit + push, direct when possible, via sg pantheon-shared as the
     # T-0514 fallback (see _git_direct_writable + T-3325). Commit/add/push
-    # failures — and a lock timeout — are now FAIL-LOUD (T-3325): the local
+    # failures — and a lock timeout, EXCEPT mutation-lock contention, which T-7188
+    # makes soft (exit 0, WARNING, see the except sites below) — are FAIL-LOUD (T-3325): the local
     # write already established the mutex for this agent's own reads, but an
     # unpublished stamp is a real audit-provenance gap for every other
     # reader, so it must not be reported as success. See the docstring above.
@@ -1784,10 +1828,12 @@ def _stamp_auto_delivered(ticket: TicketInfo, agent: str | None = None) -> Stamp
                   f"(nothing published): {exc}", file=sys.stderr)
             return StampResult.REGISTRY_REFUSED
         except GitMutationLockTimeout as exc:
+            # T-7188: contention is soft (same reasoning as the direct-path site
+            # below); the T-2140 replaced-lockfile alarm stays FAILED.
             print(f"[inbox_consumer] _stamp_auto_delivered lock timeout (stamp written locally;"
                   f" NOT published — mutex not visible to other readers): {exc}",
                   file=sys.stderr)
-            return StampResult.FAILED
+            return StampResult.LOCK_TIMEOUT if _is_lock_contention(exc) else StampResult.FAILED
         except Exception as exc:  # e.g. UnicodeDecodeError from mutate on origin's blob
             print(f"[inbox_consumer] _stamp_auto_delivered publish ERROR (stamp written"
                   f" locally; NOT published — mutex not visible to other readers): {exc!r}",
@@ -1871,10 +1917,26 @@ def _stamp_auto_delivered(ticket: TicketInfo, agent: str | None = None) -> Stamp
                       f" {detail}", file=sys.stderr)
                 return StampResult.FAILED
     except GitMutationLockTimeout as exc:
+        # T-7188 — NOT a reversal of T-3325's fail-loud intent. T-3325 was about
+        # never HIDING an unpublished stamp (an unpersisted stamp is a provenance
+        # gap for other readers). A lock timeout stays surfaced: loud stderr
+        # WARNING here + in main(), a distinct `stamp-deferred-lock` outcome token,
+        # and the local stamp persists, so it is not lost: it is published by this
+        # ticket's own `ticket.py claim` commit (path-scoped commit of the moved
+        # file carries the dirty frontmatter; evidence: T-7162 claim 43307212c0).
+        # If it is never claimed, checkout_sync reports "dirty" (page after 3
+        # fires) and the stale-stamp backstop clears it. What is dropped is only
+        # the unit-failure page: the lock was held by this seat's own live ticket
+        # ops (the same transient class as LOCK_CONTENDED, T-3631), and the
+        # next timer fire is the retry (D1). Note there is NO dedicated
+        # re-stamp retry: the next cycle skips on dispatch_locked.
+        # ONLY contention ("could not acquire") is soft: the same exception class
+        # carries the T-2140 "lockfile unlinked/replaced ... DESTROYS mutual
+        # exclusion" alarm, an integrity failure that stays FAILED (loud).
         print(f"[inbox_consumer] _stamp_auto_delivered lock timeout (stamp written locally;"
               f" NOT committed/pushed — mutex not visible to other readers): {exc}",
               file=sys.stderr)
-        return StampResult.FAILED
+        return StampResult.LOCK_TIMEOUT if _is_lock_contention(exc) else StampResult.FAILED
     return StampResult.OK  # frontmatter write + add + commit + push all succeeded
 
 
@@ -2075,12 +2137,61 @@ def _ask_body(body: str) -> str:
     return body.strip()
 
 
-def format_prompt(ticket: TicketInfo, agent: str) -> str:
+#: T-7503: a codex composer shows ~7-8 rows. A long ticket prompt pasted whole wrapped past the
+#: viewport (glyph row and footer scrolled off), submit could not confirm and the text sat unsent
+#: (T-6102, twice). Codex seats get a COMPACT prompt (T-7069's compact wake notice, 5-6 rows, submits
+#: fine): the WHOLE text (header, serves, instructions, ask) fits CODEX_PROMPT_MAX_ROWS rows at
+#: CODEX_PROMPT_COLS columns. The ask is cut to fit and ends with a state-free file pointer
+#: (the ticket moves inbox -> active once claimed); claude seats keep the full prompt.
+CODEX_PROMPT_MAX_ROWS = 8
+CODEX_PROMPT_COLS = 76
+CODEX_TITLE_MAX_CHARS = 80
+#: The policy gate stays in the codex prompt in compressed form (CODEX_AUTONOMY_GATE, test-pinned);
+#: only the ask is trimmed to fit, never this sentence.
+CODEX_AUTONOMY_GATE = ("Autonomy bar: rulebook/policies/trust-posture.md; outside auto-approve scope,"
+                       " surface to the operator and halt.")
+CODEX_INJECT_PROMPT = (
+    "[inbox-auto-consumer] T-NNNN ('<title>') is in your inbox; target=<agent>."
+    " Autonomy bar: rulebook/policies/trust-posture.md; outside auto-approve scope, surface to"
+    " the operator and halt. Otherwise claim via ticket.py, work the Ask, resolve."
+    " Body follows: <body>."
+)
+
+
+def _codex_rows(text: str) -> int:
+    """Rows `text` takes in a CODEX_PROMPT_COLS-wide composer (each newline starts a row)."""
+    return sum(len(textwrap.wrap(ln, CODEX_PROMPT_COLS)) or 1 for ln in text.split("\n"))
+
+
+def _cap_title_for_codex(title: str) -> str:
+    return title if len(title) <= CODEX_TITLE_MAX_CHARS else title[:CODEX_TITLE_MAX_CHARS - 1].rstrip() + "\u2026"
+
+
+def _fit_codex_prompt(build: Callable[[str], str], ask: str, ticket_id: str) -> str:
+    """build(ask) with the ask cut to the longest word prefix that keeps the WHOLE prompt within
+    CODEX_PROMPT_MAX_ROWS rows, plus '(full ask: tickets/*/T-NNNN.md)' when anything was cut. An ask
+    that already fits is unchanged."""
+    full = build(ask)
+    if _codex_rows(full) <= CODEX_PROMPT_MAX_ROWS:
+        return full
+    pointer = f"(full ask: tickets/*/{ticket_id}.md)"
+    words = ask.split()
+    for n in range(len(words), -1, -1):
+        cand = build((" ".join(words[:n]) + " ... " if n else "") + pointer)
+        if _codex_rows(cand) <= CODEX_PROMPT_MAX_ROWS:
+            return cand
+    return build(pointer)
+
+
+def format_prompt(ticket: TicketInfo, agent: str, harness: str = "claude-code") -> str:
     # T-4382: title, Ask and serves are filer-authored free text (an automated filer
     # can carry web/watch text into them), and this prompt is pasted into a live
     # composer, where an '@<path>' token loads the file pre-model with no tool call.
     # Neutralize those fields only; the locked INJECT_PROMPT text stays byte-exact.
-    ask = neutralize_at_mentions(_ask_body(ticket.body))
+    ask = _ask_body(ticket.body)
+    if harness == "codex":
+        return _format_codex_prompt(CODEX_INJECT_PROMPT, ticket, agent, ask, ticket.serves)
+    ask = neutralize_at_mentions(ask)
     base = (
         INJECT_PROMPT
         .replace("T-NNNN", ticket.id)
@@ -2097,6 +2208,25 @@ def format_prompt(ticket: TicketInfo, agent: str) -> str:
     return base
 
 
+def _format_codex_prompt(template: str, ticket: TicketInfo, agent: str, ask: str,
+                         serves: str | None = None) -> str:
+    """T-7503: the codex-sized prompt (see CODEX_PROMPT_MAX_ROWS). The first row carries the ticket
+    id and (capped) title; serves, when present, follows as one trimmed row; the ask is fitted last.
+    Title, ask and serves are neutralised like the full prompt's (T-4382)."""
+    head = (template.replace("T-NNNN", ticket.id)
+            .replace("<title>", neutralize_at_mentions(_cap_title_for_codex(ticket.title)))
+            .replace("<agent>", agent))
+    tail = ""
+    if serves:
+        tail = "\nServes: " + neutralize_at_mentions(str(serves))[:CODEX_PROMPT_COLS - 10]
+    return _fit_codex_prompt(
+        lambda a: head.replace("<body>", neutralize_at_mentions(a)) + tail, ask, ticket.id)
+
+
+#: T-7899: send_keys_submit.sh documents exit 3 = REFUSED (pane not at a composer).
+_SEND_KEYS_REFUSED_RC = 3
+
+
 def inject(tmux_target: str, prompt: str, harness: str = "claude-code") -> None:
     """Inject prompt into tmux target and verify submission.
 
@@ -2104,9 +2234,10 @@ def inject(tmux_target: str, prompt: str, harness: str = "claude-code") -> None:
     submit-verify tmux injection). The helper handles text send, paste-mode
     settle delay, Enter send, and submit verification with retry. Any failure
     — including unconfirmed submit after retries — maps to SkipCycle("tmux_unreachable").
-    A distinct skip vocab for pending-paste is a possible future enhancement
-    (out of scope for this DRY refactor; would require registering across skip-vocab
-    handling / NEVER_ALERT sets / consecutive-skip logic).
+    T-7899: the helper's exit 3 (REFUSED: pane shows a dialog/modal, Enter NOT
+    pressed) maps to SkipCycle("pane_dialog") instead, so the alert points at the
+    pane and not at tmux plumbing. A distinct vocab for pending-paste remains
+    a possible future enhancement.
 
     T-4792: ``harness`` picks the submit-verify profile. The claude-code profile
     false-passes on a codex pane (the paste sits unsubmitted), so deliver() passes
@@ -2126,6 +2257,8 @@ def inject(tmux_target: str, prompt: str, harness: str = "claude-code") -> None:
     if err or result.returncode != 0:
         print(f"[inbox_consumer] inject {tmux_target} rc={result.returncode}: "
               f"{err[-400:] or '(no stderr)'}", file=sys.stderr)
+    if result.returncode == _SEND_KEYS_REFUSED_RC:
+        raise SkipCycle("pane_dialog")
     if result.returncode != 0:
         raise SkipCycle("tmux_unreachable")
 
@@ -2156,6 +2289,26 @@ def _capture_for_guard(tmux_target: str, harness: str = "claude-code") -> str:
         return r.stdout if r.returncode == 0 and isinstance(r.stdout, str) else ""
     except Exception:  # noqa: BLE001 - fail open: no capture, no guard
         return ""
+
+
+def _working_not_injectable(agent: str, harness: str) -> bool:
+    """Whether the shared session-log classifier positively proves WORKING."""
+    try:
+        account = instance_binding(agent).get("account")
+        if not isinstance(account, str) or account != getpass.getuser():
+            return False
+        home = Path.home()
+        reading = harness_idle.read_idle(
+            agent,
+            account=account,
+            home=home,
+            cwd=home / "pantheon-config",
+            default_harness=harness,
+            claude_projects_dir=live_session_projects_dir(account),
+        )
+        return reading.verdict is harness_idle.Verdict.WORKING
+    except Exception:  # noqa: BLE001 - classifier/config faults must remain alert-worthy
+        return False
 
 
 def check_no_pending_delivery(tmux_target: str, harness: str, *,
@@ -2218,6 +2371,14 @@ def check_no_pending_delivery(tmux_target: str, harness: str, *,
         except Exception:  # noqa: BLE001 - unreadable authority fails closed
             safe, reason = False, "composer_unknown"
         if not safe:
+            # T-7334: an explicitly busy pane can be unsafe to inject because the
+            # seat is doing legitimate work. Pane evidence only excludes modal,
+            # draft and unreadable ambiguity; the shared log classifier is the
+            # sole authority allowed to prove WORKING.
+            if (reason == "not_injectable" and agent
+                    and hi.pane_idle_probe(pane, harness) is False
+                    and _working_not_injectable(agent, harness)):
+                raise SkipCycle("working_not_injectable")
             raise SkipCycle(reason)
     if not region:
         return
@@ -2566,8 +2727,11 @@ def _list_active_tickets_for_agent(agent: str) -> list[TicketInfo]:
     return tickets
 
 
-def _format_active_surface_prompt(ticket: TicketInfo, agent: str) -> str:
+def _format_active_surface_prompt(ticket: TicketInfo, agent: str, harness: str = "claude-code") -> str:
     """Format the check-in nudge prompt for an already-active ticket."""
+    # T-7503 r2: a codex composer gets the same whole-prompt row cap as format_prompt.
+    if harness == "codex":
+        return _format_codex_prompt(ACTIVE_SURFACE_PROMPT, ticket, agent, _ask_body(ticket.body))
     # T-4382: same untrusted fields as format_prompt, same pane destination.
     ask = neutralize_at_mentions(_ask_body(ticket.body))
     return (
@@ -2649,7 +2813,8 @@ def surface_active_ticket(
             continue  # transitioned recently; not yet stale
 
         # This ticket is eligible — surface it.
-        prompt = _format_active_surface_prompt(ticket, agent)
+        prompt = _format_active_surface_prompt(
+            ticket, agent, live_harness.resolve(agent, "claude-code"))
         try:
             deliver(agent, tmux_target, prompt)
         except SkipCycle as exc:
@@ -3049,6 +3214,9 @@ def check_consecutive_skips(agent: str, skip_vocab: str) -> None:
             f" such as dispatch_locked are not counted)."
             f" Check ~/.local/log/pantheon/inbox_consumer.log for details."
         )
+        if skip_vocab == "pane_dialog":
+            msg += (" pane_dialog = the pane shows a dialog/modal and the consumer"
+                    " refused to press Enter: inspect the pane before touching tmux.")
         # T-0364: route via Recovery's pane first, audit-Telegram on success,
         # fallback-Telegram on recovery-pane failure.
         route_failure_alert(agent, msg, vocab=f"consecutive-skip ({agent})")  # T-0722
@@ -3216,6 +3384,9 @@ _MANAGE_VIEW_TRUNCATED = "↓ to…"
 _BACKGROUND_AGENT_ROW_RE = re.compile(r"↓\s*[\d.,]+\s*[kKmM]?\s+tokens")
 _WAITING_FOR_AGENTS_RE = re.compile(r"Waiting for \d+ background agents?\b")
 _EMPTY_COMPOSER_RE = re.compile(r"^\s*❯\s*$", re.MULTILINE)
+# T-7470: codex's composer row ("\u203a" at column 0). pane_idle_state is Claude's classifier; a
+# codex pane is a foreign substrate and must read UNKNOWN, never idle/busy-by-sentinel.
+_CODEX_COMPOSER_ROW_RE = re.compile(r"^\u203a(?:\s|$)")
 # T-4284: the agent list ("● main", then one "◯ <name> …" row per agent) renders
 # BELOW the footer, one line per agent. With enough agents the fixed bottom region
 # held only rows, so the footer — and its "esc to interrupt" — fell out of view
@@ -3497,6 +3668,17 @@ def pane_idle_state(pane: str, *, background_agents_busy: bool = False) -> bool 
     # otherwise pre-empt the sentinel and mode routes, find no footer, and latch an
     # idle pane BUSY until busy-stale (rev-t4323a r1 R1). Without a rule on screen,
     # _below_composer is the fixed bottom region, as before.
+    # T-7470: a codex screen (its "\u203a" composer row in the bottom region and no Claude
+    # "\u276f" composer there) is a foreign substrate: UNKNOWN, as this docstring promises.
+    # Codex 0.172's hint row carries "? for shortcuts", one of the idle sentinels below,
+    # which read every idle codex pane BUSY (no Claude empty composer) and left codex seats
+    # on the tmux wake path mail-deaf (Mason on its codex fallback, 2026-12-02). Generating
+    # evidence above still wins: a busy codex turn stays False.
+    _bottom_rows = core[-_WEDGE_BOTTOM_REGION_LINES:]
+    if (any(_CODEX_COMPOSER_ROW_RE.match(_ESCAPE_RE.sub("", r)) for r in _bottom_rows)
+            and not any(_ESCAPE_RE.sub("", r).lstrip().startswith("\u276f") for r in _bottom_rows)):
+        return None
+
     def _is_manage(ln: str) -> bool:
         return _MANAGE_VIEW_SENTINEL in ln or _MANAGE_VIEW_TRUNCATED in ln
 
@@ -3702,6 +3884,13 @@ _RECOVERY_SELF_BACKOFF_STATE_PATH_DEFAULT = _PANTHEON_STATE_DIR / "recovery_self
 RECOVERY_SELF_BACKOFF_STATE_PATH = _RECOVERY_SELF_BACKOFF_STATE_PATH_DEFAULT
 
 
+def _finite_ts(v) -> bool:
+    """T-6830: a usable stored timestamp: a real number that is finite. json.loads
+    accepts NaN/Infinity; a NaN makes every comparison False (an alert silenced
+    forever), so non-finite counts as absent and the decision fails toward sending."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _load_recovery_self_backoff(path: Path) -> dict:
     """{vocab: {"sent": n, "last_sent": epoch, "last_seen": epoch}}. Anything
     unreadable degrades to empty: this gates a NOTIFICATION, so fail toward sending.
@@ -3729,9 +3918,9 @@ def _prune_recovery_self_backoff(state: dict, vocab: str, now: float) -> dict:
             kept[key] = entry
             continue
         seen = entry.get("last_seen")
-        if not isinstance(seen, (int, float)):
+        if not _finite_ts(seen):
             seen = entry.get("last_sent")
-        if isinstance(seen, (int, float)) and seen > cutoff:
+        if _finite_ts(seen) and seen > cutoff:
             kept[key] = entry
     return kept
 
@@ -3764,8 +3953,8 @@ def _recovery_self_alert_decision(vocab: str, now: float, path: Path | None = No
     state = _load_recovery_self_backoff(p)
     entry = state.get(vocab) or {}
     sent = entry.get("sent") if isinstance(entry.get("sent"), int) else 0
-    last_sent = entry.get("last_sent") if isinstance(entry.get("last_sent"), (int, float)) else None
-    last_seen = entry.get("last_seen") if isinstance(entry.get("last_seen"), (int, float)) else None
+    last_sent = entry.get("last_sent") if _finite_ts(entry.get("last_sent")) else None
+    last_seen = entry.get("last_seen") if _finite_ts(entry.get("last_seen")) else None
     if last_seen is None or now - last_seen >= RECOVERY_SELF_ALERT_EPISODE_GAP_SECONDS:
         sent, last_sent = 0, None
     if sent == 0 or last_sent is None:
@@ -4004,6 +4193,10 @@ def _record_skill_refresh_head(path: Path, head: str, agent: str) -> None:
                 pass
 
 
+# T-7448: intake-skip vocabs whose clone keeps moving, so skills must still refresh.
+_SKILL_REFRESH_ON_SKIP_VOCABS = frozenset({"seat_sleep", "seat_paused"})
+
+
 def _refresh_skills_if_needed(agent: str) -> None:
     """T-6446: run the costly all-harness check once per successfully checked HEAD."""
     head = _repo_head()
@@ -4065,11 +4258,21 @@ def main(agent: str) -> int:
         # T-0717: check_mid_turn (per-turn pane sentinel) REMOVED; dispatch gating is
         # the auto_delivered-stamp mutex (state-derived, session-independent). The
         # HEALTH_PANE_WEDGE wedge-detection path is separate and unchanged.
-        check_dispatch_locked(agent)
+        watch_bypass: list[TicketInfo] = []
+        try:
+            check_dispatch_locked(agent)
+        except SkipCycle as locked_exc:
+            # T-7182: the ORG-025 watch-dispatch ticket is time-critical; it is
+            # deliverable while the seat holds the mutex. Ordinary tickets stay locked.
+            if locked_exc.vocab != "dispatch_locked":
+                raise
+            watch_bypass = _watch_dispatch_bypass_tickets(agent)
+            if not watch_bypass:
+                raise
         check_recent_inbound(agent)
-        tickets = list_eligible_tickets(agent)
+        tickets = watch_bypass or list_eligible_tickets(agent)
         ticket = pick_ticket(tickets)
-        prompt = format_prompt(ticket, agent)
+        prompt = format_prompt(ticket, agent, live_harness.resolve(agent, "claude-code"))
         # T-2152: DELIVER FIRST, THEN STAMP. This reverses T-0717's order, which
         # stamped first to guarantee "never deliver twice" — but that traded a benign
         # failure for a sticky one, and the sticky one fired on 2026-07-28 (archivist,
@@ -4143,6 +4346,18 @@ def main(agent: str) -> int:
                 f"reconciles (self-healing; payload is a durable state-pointer)",
                 file=sys.stderr,
             )
+        elif stamp_result is StampResult.LOCK_TIMEOUT:
+            # T-7188: delivered; the stamp could not take the git mutation lock
+            # (held by this seat's own live ticket ops). Exit 0, but loud: the
+            # stamp is local-only until the ticket's claim commit publishes it.
+            print(
+                f"[inbox_consumer] {agent}: WARNING delivered {ticket.id} but "
+                f"auto_delivered stamp DEFERRED — git mutation lock held "
+                f"(timeout); stamp is local-only, published by the ticket's "
+                f"claim commit (payload is a durable state-pointer; T-3325 gap "
+                f"surfaced here, not paged)",
+                file=sys.stderr,
+            )
         elif stamp_result is StampResult.TICKET_GONE:
             # T-3925: delivery succeeded, but the ticket file vanished before the
             # stamp's read — it was claimed/resolved OUT of inbox/ in the same
@@ -4214,6 +4429,8 @@ def main(agent: str) -> int:
                 file=sys.stderr,
             )
         outcome = f"pulled {ticket.id}"
+        if stamp_result is StampResult.LOCK_TIMEOUT:
+            outcome += " stamp-deferred-lock"  # T-7188: keeps the gap queryable
         if stamp_result is StampResult.LOST_TO_PEER:
             outcome += f" superseded-by {lost_taker or 'unknown'}"
         log_outcome(agent, outcome)
@@ -4221,14 +4438,28 @@ def main(agent: str) -> int:
         # T-3631: LOCK_CONTENDED is a self-healing transient → exit 0 (no page);
         # T-3925: TICKET_GONE is a benign claim-race (stamp moot) → exit 0 (no page);
         # only a genuine FAILED stamp keeps the non-zero exit / OnFailure page.
-        return 0 if stamp_result in (StampResult.OK, StampResult.LOCK_CONTENDED, StampResult.TICKET_GONE,
-                                     StampResult.LOST_TO_PEER, StampResult.ALREADY_HELD) else 1
+        # T-7188: LOCK_TIMEOUT likewise exit 0 (WARNING + outcome token above).
+        return 0 if stamp_result in (StampResult.OK, StampResult.LOCK_CONTENDED, StampResult.LOCK_TIMEOUT,
+                                     StampResult.TICKET_GONE, StampResult.LOST_TO_PEER,
+                                     StampResult.ALREADY_HELD) else 1
     except SkipCycle as exc:
         skip_vocab = exc.vocab
         outcome = f"skip:{skip_vocab}"
         log_outcome(agent, outcome)
         print(f"[inbox_consumer] {agent}: {outcome}")
         check_consecutive_skips(agent, skip_vocab)
+        # T-7448: a sleeping or intake-paused seat's clone keeps moving (checkout-sync
+        # still ff-pulls it), but the intake skip fires before the post-pull skill
+        # refresh, so its rendered skills drifted and it woke on stale skills. Refresh
+        # here for those two vocabs only. It touches only ~/.claude/skills and
+        # $CODEX_HOME/skills, never the session, and is fail-open. seat_maintenance is
+        # deliberately excluded: a seat mid-move keeps everything where the move left it.
+        if skip_vocab in _SKILL_REFRESH_ON_SKIP_VOCABS:
+            try:
+                _refresh_skills_if_needed(agent)
+            except Exception as refresh_exc:  # noqa: BLE001 - never change the skip outcome
+                print(f"[inbox_consumer] {agent}: skill refresh during {skip_vocab} failed "
+                      f"(fail-open): {refresh_exc!r}", file=sys.stderr)
 
         # T-0383: active-queue tail-surface when inbox is genuinely empty.
         # Triggered only for vocabs that indicate the inbox slot is truly idle:
@@ -4246,7 +4477,7 @@ def main(agent: str) -> int:
         #     else the busy-means-any-active rule would silence it for exactly the
         #     tickets it exists to nudge.
         #   - All other gating vocabs (off_switch, cap_hit, recent_telegram,
-        #     tmux_unreachable, inject_pending_paste): not idle states.
+        #     tmux_unreachable, inject_pending_paste, pane_dialog): not idle states.
         if skip_vocab in {"empty_inbox", "not_before_unmet"} or (
             skip_vocab == "dispatch_locked" and getattr(exc, "active_only", False)
         ):
@@ -4274,7 +4505,7 @@ if __name__ == "__main__":
         # T-2144: this string is the surface that would have made the codex and
         # archivist gaps visible, and it was stale for as long as the gaps existed.
         # Keep it in sync with DELIVERY_MODE — the coverage test enforces that.
-        help=("Agent name (orchestrator, specialist, recovery, mason, artisan, archivist, codex, watchman). "
+        help=("Agent name (orchestrator, specialist, recovery, mason, artisan, archivist, codex, watchman, herald). "
               "codex is mailbox-delivery (its own supervisor/sandbox); "
               "see DELIVERY_MODE."),
     )

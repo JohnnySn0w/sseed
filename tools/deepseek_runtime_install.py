@@ -19,21 +19,29 @@ import secrets
 import stat
 from pathlib import Path, PurePosixPath
 
+from tools.deepseek_runtime_contract import (
+    HERMES_ARCHIVE_SHA256,
+    HERMES_COMMIT,
+    HERMES_LAUNCHER,
+    HERMES_VERSION,
+    PYTHON_RUNTIME,
+    RUNTIME_PROVENANCE,
+)
 
-MANIFEST_SCHEMA = "pantheon-deepseek-runtime-bundle/v1"
-RECEIPT_SCHEMA = "pantheon-deepseek-runtime-install/v1"
+
+MANIFEST_SCHEMA = "pantheon-deepseek-runtime-bundle/v2"
+RECEIPT_SCHEMA = "pantheon-deepseek-runtime-install/v2"
 RECEIPT_PATH = "var/lib/pantheon-deepseek-runtime/install-receipt.json"
-HERMES_VERSION = "v0.22.2"
-HERMES_COMMIT = "d923a5eb487a17c0a68801bba9ef0f56c81040a8"
-HERMES_ARCHIVE_SHA256 = "616649f8ac7e3bb186999d000d77511e733b3930bd2b5921be4a85673320ef8b"
 # Recomputed from the committed defaults after locking external-login adoption.
-OVERLAY_SHA256 = "70aa43cb0289060b2705f382d8ea61144cacd7c90b74f8809f00abc6559b1afd"
+OVERLAY_SHA256 = "c6cf08a46976db7f173ab2a2ab429e4feefc8696dacc4e91df1c19d12698190f"
 NEUTRAL_BOOTSTRAP_SHA256 = "f1dd46dc6f15363251b37a960d28d9b285c2288b67d729712fe08e4c98f61f57"
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MAX_MANIFEST = 8 * 1024 * 1024
-_MAX_FILE = 64 * 1024 * 1024
-_MAX_TOTAL = 512 * 1024 * 1024
+# The pinned non-stripped standalone interpreter carries a 132 MiB libpython.
+# Keep a bounded per-file ceiling while admitting that exact reviewed artifact.
+_MAX_FILE = 192 * 1024 * 1024
+_MAX_TOTAL = 768 * 1024 * 1024
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
@@ -93,6 +101,14 @@ def _read_fd(fd: int, cap: int, label: str) -> bytes:
     if total > cap:
         raise InstallError(f"{label} oversize")
     return b"".join(chunks)
+
+
+def _enforce_total_capacity(current: int, payload_size: int) -> int:
+    """Return the accepted aggregate payload size or refuse over-cap input."""
+    total = current + payload_size
+    if total > _MAX_TOTAL:
+        raise InstallError("bundle total oversize")
+    return total
 
 
 class RuntimeInstaller:
@@ -200,13 +216,13 @@ class RuntimeInstaller:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise InstallError("manifest malformed") from None
         keys = {"schema", "hermes_version", "hermes_commit", "hermes_archive_sha256",
-                "python_version", "source_commit", "skills_digest", "files"}
+                "python_runtime", "source_commit", "skills_digest", "files"}
         if not isinstance(doc, dict) or set(doc) != keys or doc.get("schema") != MANIFEST_SCHEMA:
             raise InstallError("manifest shape mismatch")
         if (doc["hermes_version"] != HERMES_VERSION or doc["hermes_commit"] != HERMES_COMMIT
                 or doc["hermes_archive_sha256"] != HERMES_ARCHIVE_SHA256):
             raise InstallError("Hermes pin mismatch")
-        if not isinstance(doc["python_version"], str) or not re.fullmatch(r"3\.12\.\d+", doc["python_version"]):
+        if doc["python_runtime"] != PYTHON_RUNTIME:
             raise InstallError("interpreter pin mismatch")
         if not isinstance(doc["source_commit"], str) or not _HEX40.fullmatch(doc["source_commit"]):
             raise InstallError("source pin mismatch")
@@ -215,7 +231,7 @@ class RuntimeInstaller:
         files = doc["files"]
         if not isinstance(files, list) or not files or len(files) > 100000:
             raise InstallError("manifest files invalid")
-        fixed = {"python", "python-config", "hermes", "lock", "provenance", "source-marker", "overlay",
+        fixed = {"python", "hermes", "lock", "provenance", "source-marker", "overlay",
                  "skills-index", "neutral-bootstrap", "secret-helper"}
         roles: set[str] = set()
         sources: set[str] = set()
@@ -241,8 +257,8 @@ class RuntimeInstaller:
                 raise InstallError("manifest file metadata invalid")
             self._validate_target(role, target, doc)
             data = self._read_bundle(source, _MAX_FILE, role)
-            total += len(data)
-            if total > _MAX_TOTAL or hashlib.sha256(data).hexdigest() != digest:
+            total = _enforce_total_capacity(total, len(data))
+            if hashlib.sha256(data).hexdigest() != digest:
                 raise InstallError("bundle digest mismatch")
             self._validate_payload(role, data, doc, digest)
             entries.append(BundleEntry(role, source, target, digest, mode, data))
@@ -267,14 +283,8 @@ class RuntimeInstaller:
     def _validate_payload(role: str, data: bytes, doc: dict, digest: str) -> None:
         if role == "python" and not data.startswith(b"\x7fELF"):
             raise InstallError("interpreter payload invalid")
-        if role == "python-config":
-            expected = f"version = {doc['python_version']}".encode()
-            if expected not in data.splitlines():
-                raise InstallError("interpreter config invalid")
-        if role == "hermes":
-            expected = f"#!/opt/pantheon/hermes-agent/{HERMES_VERSION}/bin/python3".encode()
-            if not data.startswith(expected + b"\n"):
-                raise InstallError("Hermes entrypoint invalid")
+        if role == "hermes" and data != HERMES_LAUNCHER:
+            raise InstallError("Hermes entrypoint invalid")
         if role == "overlay" and digest != OVERLAY_SHA256:
             raise InstallError("overlay pin mismatch")
         if role == "neutral-bootstrap" and digest != NEUTRAL_BOOTSTRAP_SHA256:
@@ -286,14 +296,7 @@ class RuntimeInstaller:
                 value = json.loads(data)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 raise InstallError("runtime provenance invalid") from None
-            expected = {
-                "hermes_version": HERMES_VERSION,
-                "hermes_commit": HERMES_COMMIT,
-                "hermes_archive_sha256": HERMES_ARCHIVE_SHA256,
-                "python_version": doc["python_version"],
-                "offline": True,
-            }
-            if value != expected:
+            if value != RUNTIME_PROVENANCE:
                 raise InstallError("runtime provenance invalid")
         if role == "source-marker":
             try:
@@ -331,7 +334,6 @@ class RuntimeInstaller:
         skills = f"/opt/pantheon/hermes-skills/{doc['skills_digest']}"
         exact = {
             "python": runtime + "/bin/python3", "hermes": runtime + "/bin/hermes",
-            "python-config": runtime + "/pyvenv.cfg",
             "lock": runtime + "/requirements.lock", "provenance": runtime + "/PROVENANCE.json",
             "source-marker": source + "/.pantheon-sparse-source.json",
             "overlay": "/etc/hermes/config.yaml", "skills-index": skills + "/INDEX.json",
@@ -421,11 +423,18 @@ class RuntimeInstaller:
             value = json.loads(raw.decode("ascii"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise InstallError("install receipt malformed") from None
-        keys = {"schema", "manifest_sha256", "source_commit", "skills_digest", "files", "directories"}
+        keys = {"schema", "manifest_sha256", "source_commit", "skills_digest",
+                "python_runtime", "files", "directories"}
         if not isinstance(value, dict) or set(value) != keys or value.get("schema") != RECEIPT_SCHEMA:
             raise InstallError("install receipt shape mismatch")
         if value["manifest_sha256"] != self.manifest_sha256:
             raise InstallError("install receipt manifest drift")
+        if (
+            value.get("source_commit") != self.document["source_commit"]
+            or value.get("skills_digest") != self.document["skills_digest"]
+            or value.get("python_runtime") != self.document["python_runtime"]
+        ):
+            raise InstallError("install receipt provenance drift")
         expected = [{"target": e.target, "sha256": e.sha256, "mode": format(e.mode, "04o")} for e in self.entries]
         if value.get("files") != expected or not isinstance(value.get("directories"), list):
             raise InstallError("install receipt file drift")
@@ -459,6 +468,7 @@ class RuntimeInstaller:
             receipt_doc = {
                 "schema": RECEIPT_SCHEMA, "manifest_sha256": self.manifest_sha256,
                 "source_commit": self.document["source_commit"], "skills_digest": self.document["skills_digest"],
+                "python_runtime": self.document["python_runtime"],
                 "files": [{"target": e.target, "sha256": e.sha256, "mode": format(e.mode, "04o")} for e in self.entries],
                 "directories": ["/" + value for value in created_dirs],
             }

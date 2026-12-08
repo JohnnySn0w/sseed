@@ -19,4 +19,4 @@ When reconciling sweep deltas across two runs (baseline vs post-build, implement
 - **Reconcile `passed` / `skipped` / `failed` as exact equality** — those are the invariants; a mismatch there is a real signal.
 - **Treat `subtest` counts as directional, not an equality check.** A ±N subtest wobble between runs of the same green tree, with identical pass/skip/fail totals, is import-order non-determinism, not a defect. Do not spend a re-run "settling" it; explain the mechanism and move on.
 
-A subtest total that moves *while pass/skip/fail also move* is a different situation — that is a real delta to attribute, and the [[feedback_smoke_grep_all_test_result_lines]] discipline applies.
+A subtest total that moves *while pass/skip/fail also move* is a different situation — that is a real delta to attribute, and the grep-every-result-line discipline (`../bugs/smoke-grep-all-test-result-lines-per-binary.md`) applies.

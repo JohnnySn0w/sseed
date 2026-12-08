@@ -751,6 +751,49 @@ def _resolve_write_mirror(cwd: Path, *, manifest_loader=None) -> str | None:
         return None
 
 
+def _pin_refspec(cwd: Path, refspec: str) -> str:
+    """T-7936: resolve the SOURCE of `refspec` to a full commit sha so every leg of a
+    dual-write pushes exactly the commit origin accepted, even if HEAD moves (a
+    concurrent checkout/commit in the same clone) between the legs. Returns
+    `<sha>:<dst>` (a bare `main` becomes `<sha>:refs/heads/main`; a short dst is
+    expanded to refs/heads/ when the source is a branch). Fail-open: delete (`:dst`),
+    force (`+`), glob, refs/tags/* sources, and unresolvable specs are returned unchanged."""
+    try:
+        spec = refspec.strip()
+        if not spec or spec.startswith(("+", ":")) or "*" in spec:
+            return refspec
+        src, sep, dst = spec.partition(":")
+        if not src:
+            return refspec
+        if src.startswith("refs/tags/"):
+            return refspec  # T-7942: never peel an annotated tag into a lightweight one
+        if not sep:
+            dst = src
+        res = _git("rev-parse", "--verify", "-q", f"{src}^{{commit}}", cwd=cwd)
+        sha = res.stdout.strip()
+        if res.returncode != 0 or len(sha) < 40:
+            return refspec
+        # ONE symbolic-full-name probe answers both "is the source a tag?" (T-7942:
+        # pass through, so an annotated tag stays annotated) and "which namespace does
+        # a short dst infer?". Skipped only for HEAD with a full dst: HEAD is never a
+        # tag and nothing needs inferring, which keeps the call count at the T-7936 level.
+        name = ""
+        if not (src == "HEAD" and dst.startswith("refs/")):
+            full = _git("rev-parse", "--symbolic-full-name", src, cwd=cwd)
+            name = full.stdout.strip() if full.returncode == 0 else ""
+        if name.startswith("refs/tags/"):
+            return refspec
+        if not dst.startswith("refs/"):
+            # A sha source cannot infer the dst namespace (git refuses a short new
+            # dst); a branch source can. Mirror git's own inference so the pin
+            # never changes what the refspec meant.
+            if name.startswith("refs/heads/"):
+                dst = f"refs/heads/{dst}"
+        return f"{sha}:{dst}"
+    except Exception:  # noqa: BLE001 — fail-open: never break a push
+        return refspec
+
+
 def _push_to_mirror(cwd: Path, mirror_url: str, refspec: str) -> tuple[bool, str]:
     """Best-effort single push to the Forgejo mirror (no retries, bounded)."""
     try:
@@ -779,7 +822,7 @@ def mirror_push_after_origin(cwd: Path, refspec: str, *, mirror_url=_UNSET) -> s
         mirror = _resolve_write_mirror(cwd) if mirror_url is _UNSET else mirror_url
         if not mirror:
             return None
-        ok, detail = _push_to_mirror(cwd, mirror, refspec)
+        ok, detail = _push_to_mirror(cwd, mirror, _pin_refspec(cwd, refspec))
     except Exception as exc:  # noqa: BLE001 — origin already landed; never undo that
         ok, detail = False, repr(exc)
     return "mirror pushed" if ok else f"mirror push failed ({detail}); reconciler will heal"
@@ -883,12 +926,15 @@ def push_with_retry(
     attempt_num = 0
     while attempt_num < attempts:
         attempt_num += 1
-        res = _git("push", dest, refspec, cwd=cwd)
+        # T-7936: pin the source to a sha NOW (re-done each iteration, so after a
+        # rebase too) and use it for origin, the mirror leg and the failover push.
+        pinned = _pin_refspec(cwd, refspec)
+        res = _git("push", dest, pinned, cwd=cwd)
         if res.returncode == 0:
             msg = f"pushed {refspec} (attempt {attempt_num})"
             if dest != "origin":
                 return True, f"{msg}; {_FORGEJO_ONLY_NOTE}"
-            note = mirror_push_after_origin(cwd, refspec, mirror_url=mirror)
+            note = mirror_push_after_origin(cwd, pinned, mirror_url=mirror)
             if note:
                 msg += f"; {note}"
             return True, msg

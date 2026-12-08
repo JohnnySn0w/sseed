@@ -314,6 +314,19 @@ class BaoStoreSinglePathTests(unittest.TestCase):
             self.assertNotIn("SECRET-BODY", str(cm.exception))
             self.assertEqual(len(s.paths), 1, status)
 
+    def test_a_versioned_read_404_is_exactly_the_shared_absent_text(self):
+        # T-7897: superseded-key retirement skips a record only on this exact text and refuses on any other
+        # StoreError, so a wording drift here would silently turn a refusal into a skip or the reverse.
+        s = _StubStore({"agent-managed": (404, None)})
+        with self.assertRaises(cp.StoreError) as cm:
+            s.read_version("cred:svc/x", "agent-managed", 2)
+        self.assertEqual(str(cm.exception), cp.STORE_NO_SUCH_VERSION)
+        for status in (403, 500, 503):
+            s = _StubStore({"agent-managed": (status, {"errors": ["SECRET-BODY"]})})
+            with self.assertRaises(cp.StoreError) as cm:
+                s.read_version("cred:svc/x", "agent-managed", 2)
+            self.assertNotEqual(str(cm.exception), cp.STORE_NO_SUCH_VERSION, status)
+
     def test_a_service_named_reserved_reads_reserved_reserved(self):
         s = _StubStore({"reserved": (404, None), "agent-managed": (404, None)})
         for tier in cp.TIERS:

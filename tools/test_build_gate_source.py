@@ -28,7 +28,7 @@ class SourceFieldTest(GateCase):
         job = self.job()
         info = bg.BundleInfo(self.sha, "b" * 40, "refs/heads/snap")
         for i, (inf, want) in enumerate(((None, "remote"), (info, "bundle"))):
-            run_dir = self.private_dirs(os.path.join(self.runs_dir(), f"20261124T00000{i}Z-00000000"))
+            run_dir = self.private_dirs(os.path.join(self.runs_dir(), f"20261124T00000{i}Z-aaaaaaaa"))
             with mock.patch.object(bg, "execute_job", side_effect=RuntimeError("boom")):
                 bg.supervise(self.cfg, SEAT, job, inf, run_dir, os.path.basename(run_dir), 0.0, "/nonexistent")
             v = json.load(open(os.path.join(run_dir, "verdict.json")))

@@ -25,7 +25,7 @@
 #                  denylisted modal persists (fail-closed; did NOT press keys)
 #             64 = usage error (unknown --agent / bad flag)
 #
-# Usage: verify_startup.sh [--agent recovery|orchestrator|specialist|archivist|mason|artisan|codex|watchman] [--self] [--no-dewedge]
+# Usage: verify_startup.sh [--agent recovery|orchestrator|specialist|archivist|mason|artisan|codex|watchman|herald|<any manifest persona>] [--self] [--no-dewedge]
 #                          [--at-boot] [--pane <target>] [--timeout <sec>] [--json] [-h]
 #   --at-boot: SessionStart-hook mode (T-1099) — self-call that skips the pane
 #              check (pane unsettled mid-boot) + de-wedge (no-self-inject), runs
@@ -95,10 +95,10 @@ CODEX_PLAN_NUDGE_FOOTER='^[[:space:]]*shift \+ tab use Plan mode[[:space:]]+esc 
 # mailbox_wake.AGENT_PANE (the fullest existing source) rather than re-derived,
 # and the services MEASURED per account rather than assumed.
 declare -A AGENT_USER=( [recovery]=agent-recovery [orchestrator]=claude [specialist]=agent-specialist \
-                        [archivist]=agent_secondhead [mason]=agent_sub1 [artisan]=agent_sub2 [codex]=codex [watchman]=codex-fallback )
+                        [archivist]=agent_secondhead [mason]=agent_sub1 [artisan]=agent_sub2 [codex]=codex [watchman]=codex-fallback [herald]=agent_herald )
 declare -A AGENT_PANE=( [recovery]=agent-telegram-bot-fallback:0 [orchestrator]=agent-telegram-bot:0 [specialist]=agent-specialist-bot:0 \
-                        [archivist]=agent-telegram-bot-agent_secondhead:0 [mason]=agent_sub1-main:0 [artisan]=agent_sub2-main:0 [codex]=codex-session \
-                        [watchman]=codex-fallback-main:0 )
+                        [archivist]=agent-telegram-bot-agent_secondhead:0 [mason]=agent_sub1-main:0 [artisan]=agent_sub2-main:0 [codex]=codex-session:0 \
+                        [watchman]=codex-fallback-main:0 [herald]=agent_herald-main:0 )
 # ⚠️ mason and artisan have NO session-owning unit — measured: their tmux sessions
 # are created directly, and `systemctl --user list-units` shows only per-task
 # units (inbox-consumer@, keep-going@), nothing that owns the session. The entry
@@ -106,18 +106,21 @@ declare -A AGENT_PANE=( [recovery]=agent-telegram-bot-fallback:0 [orchestrator]=
 # plausible name here would produce a permanent "not active (got 'unknown')"
 # warning about a unit that was never supposed to exist.
 declare -A AGENT_SERVICE=( [recovery]=agent-telegram-fallback.service [orchestrator]=agent-telegram.service [specialist]=agent-telegram-research.service \
-                           [archivist]=agent-telegram-agent_secondhead.service [mason]= [artisan]= [codex]=codex-daemon.service \
-                           [watchman]=pantheon-runtime-controller@watchman.service )
+                           [archivist]=agent-telegram-agent_secondhead.service [mason]= [artisan]= [codex]=pantheon-runtime-controller@codex.service \
+                           [watchman]=pantheon-runtime-controller@watchman.service \
+                           [herald]=pantheon-runtime-controller@herald.service )
 # T-5299: which seats run the Telegram plugin (and so have a poller child to find).
 # This is NOT derivable from AGENT_SERVICE: a control-plane seat gets a session unit from
 # restart-target whether or not it has a bot, and artisan (mailbox-first, no bot) has one
 # since its cutover. Keying the poller probe on the unit made artisan read "comms-dark" and
 # poller_escalate kill its healthy session. Unknown seat -> 0 -> NOT_APPLICABLE -> never
 # escalates (an unlisted seat must be added here deliberately to be poller-checked).
-declare -A AGENT_TELEGRAM=( [recovery]=1 [orchestrator]=1 [specialist]=1 [archivist]=1 [mason]=0 [artisan]=0 [codex]=0 [watchman]=0 )
+declare -A AGENT_TELEGRAM=( [recovery]=1 [orchestrator]=1 [specialist]=1 [archivist]=1 [mason]=0 [artisan]=0 [codex]=0 [watchman]=0 [herald]=1 )
 declare -A AGENT_HOME=( [recovery]=/home/agent-recovery [orchestrator]=/home/claude [specialist]=/home/agent-specialist \
                         [archivist]=/home/agent_secondhead [mason]=/home/agent_sub1 [artisan]=/home/agent_sub2 [codex]=/home/codex \
-                        [watchman]=/home/codex-fallback )
+                        [watchman]=/home/codex-fallback [herald]=/home/agent_herald )
+# herald (T-7592): claude-primary with a codex fallback, so it is NOT in AGENT_HARNESS;
+# live_harness_resolve (T-7487) switches the grammar if the controller swaps it to codex.
 # ⚠️ HARNESS. Every pane sentinel in this file — the idle '❯', the boot dialogs,
 # the liveness tokens — describes CLAUDE CODE's TUI. codex runs a different
 # harness with a different screen, so matching those patterns against its pane is
@@ -159,13 +162,65 @@ done
 
 # Auto-detect agent from current user when --agent omitted.
 CURRENT_USER="$(id -un)"
+ROLE_MAP="${PANTHEON_AGENT_ROLE_MAP:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/agent_role_map.py}"
+
+# T-7592: fail-open derivation so the NEXT seat is not missed. The static maps
+# above stay authoritative; a persona (or a user) they do not know is derived
+# from the manifest: account<->persona from agent_role_map.account_persona_map()
+# (loaded by path; the manifest is the source), PANE and SESSION_UNIT from
+# `restart-target`, HOME from getent. Any failure returns non-zero and the caller
+# keeps the exit-64 refusal. Persona, account, pane and unit are all shape-validated.
+ACCOUNT_LINES=""
+load_account_map() {
+  [[ -n "$ACCOUNT_LINES" ]] && return 0
+  ACCOUNT_LINES="$(timeout 10 python3 -I -c 'import sys,runpy; m=runpy.run_path(sys.argv[1]); [print(a, p) for a, p in sorted(m["account_persona_map"]().items())]' "$ROLE_MAP" 2>/dev/null \
+    | grep -E '^[A-Za-z0-9._-]+ [A-Za-z0-9._-]+$')" || ACCOUNT_LINES=""
+  [[ -n "$ACCOUNT_LINES" ]]
+}
+derive_agent() {  # $1 = persona
+  local persona="$1" acct rt pane unit home
+  [[ "$persona" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  load_account_map || return 1
+  acct="$(awk -v p="$persona" '$2==p {print $1; exit}' <<<"$ACCOUNT_LINES")"
+  [[ -n "$acct" ]] || return 1
+  rt="$(timeout 10 python3 "$ROLE_MAP" restart-target "$persona" 2>/dev/null)" || return 1
+  pane="$(sed -n 's/^PANE=//p' <<<"$rt")"; unit="$(sed -n 's/^SESSION_UNIT=//p' <<<"$rt")"
+  [[ -n "$pane" && -n "$unit" ]] || return 1
+  # pane and unit reach `bash -c` strings and tmux/systemctl argv below: validate the
+  # SHAPE, not just persona/account. Mismatch = refuse (caller exits 64).
+  [[ "$pane" =~ ^[A-Za-z0-9._=:-]+$ ]] || return 1
+  [[ "$unit" =~ ^[A-Za-z0-9@._-]+$ ]] || return 1
+  home="$(getent passwd "$acct" 2>/dev/null | cut -d: -f6)"
+  [[ -n "$home" ]] || home="/home/$acct"
+  AGENT_USER[$persona]="$acct"; AGENT_PANE[$persona]="$pane"; AGENT_SERVICE[$persona]="$unit"
+  AGENT_HOME[$persona]="$home"
+  # Telegram stays 0 for a derived seat (T-5299 rule above): an unlisted seat must be
+  # added to AGENT_TELEGRAM deliberately before it is poller-checked.
+  AGENT_TELEGRAM[$persona]=0
+  DERIVED_AGENT="$persona"
+  return 0
+}
+known_agents() {  # static keys + manifest personas, sorted, comma-joined
+  { printf '%s\n' "${!AGENT_USER[@]}"; load_account_map && awk '{print $2}' <<<"$ACCOUNT_LINES"; } \
+    | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+
+DERIVED_AGENT=""
 if [[ -z "$AGENT" ]]; then
   for a in "${!AGENT_USER[@]}"; do
     [[ "${AGENT_USER[$a]}" == "$CURRENT_USER" ]] && AGENT="$a" && break
   done
+  # No static entry for this user: invert the manifest account map.
+  if [[ -z "$AGENT" ]] && load_account_map; then
+    _p="$(awk -v u="$CURRENT_USER" '$1==u {print $2; exit}' <<<"$ACCOUNT_LINES")"
+    [[ -n "$_p" ]] && AGENT="$_p"
+  fi
+fi
+if [[ -n "$AGENT" && -z "${AGENT_USER[$AGENT]:-}" ]]; then
+  derive_agent "$AGENT" || true
 fi
 if [[ -z "$AGENT" || -z "${AGENT_USER[$AGENT]:-}" ]]; then
-  echo "verify_startup: unknown/undetermined agent (got '${AGENT:-}'; user '$CURRENT_USER'). Pass a known --agent (recovery, orchestrator, specialist, archivist, mason, artisan, codex, or watchman)." >&2
+  echo "verify_startup: unknown/undetermined agent (got '${AGENT:-}'; user '$CURRENT_USER'). Pass a known --agent ($(known_agents))." >&2
   exit 64
 fi
 
@@ -188,6 +243,7 @@ WARNINGS=()
 NOTES=()
 warn() { WARNINGS+=("$1"); }
 note() { NOTES+=("$1"); }
+[[ -n "$DERIVED_AGENT" ]] && note "derived seat facts for $DERIVED_AGENT from the manifest (not in the static maps): user=$AGENT_UNIX_USER pane=$PANE_TARGET; telegram probe OFF, so an unlisted seat is not poller-checked until added to AGENT_TELEGRAM [T-7592]"
 
 # T-4159: a restart-bound seat's session-owning unit and supervisor come from
 # instance.yaml (agent_role_map.py restart-target), overriding the static map
@@ -195,14 +251,57 @@ note() { NOTES+=("$1"); }
 # hand-move) the unit that tracks the pane is pantheon-runtime-controller@<p>
 # and the bespoke agent-telegram*.service is retired: checking it is a false
 # WARN, and restarting it would resurrect a second supervisor. Fail-open: a
-# persona with no restart binding (mason/artisan/codex) keeps its static entry.
+# persona with no restart binding keeps its static entry. (codex is restart-bound since
+# T-6621 Commit B; its static entries mirror the derived controller unit and pane.)
 AGENT_SUPERVISOR="bespoke"
-ROLE_MAP="${PANTHEON_AGENT_ROLE_MAP:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/agent_role_map.py}"
 if _rt="$(timeout 10 python3 "$ROLE_MAP" restart-target "$AGENT" 2>/dev/null)"; then
   _su="$(sed -n 's/^SESSION_UNIT=//p' <<<"$_rt")"
   [[ -n "$_su" ]] && AGENT_SERVICE[$AGENT]="$_su"
   [[ "$(sed -n 's/^SUPERVISOR=//p' <<<"$_rt")" == "control-plane" ]] && AGENT_SUPERVISOR="control-plane"
 fi
+
+# T-7487: the pane grammar follows the seat's LIVE harness, not only the static
+# AGENT_HARNESS map. A static-Claude seat can run on codex under the runtime
+# controller (mason, 2026-12-02); applying Claude sentinels/de-wedge keys to it
+# is a false wedge at best and key injection into a codex pane at worst. Resolve
+# via tools/live_harness.py (the mailbox_wake path) against the controller's
+# runtime.json. Fail-open: any error / missing / unknown state keeps the static
+# entry; an UNREADABLE file adds a SOFT note. Bounded by timeouts (runs at boot).
+# PANTHEON_VERIFY_STATE_ROOT is a test seam (personas dir), like PROC_ROOT.
+live_harness_resolve() {
+  local lh state_root rj="" default prof
+  lh="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/live_harness.py"
+  state_root="${PANTHEON_VERIFY_STATE_ROOT:-${AGENT_HOME[$AGENT]}/.local/state/pantheon/personas}"
+  rj="$state_root/$AGENT/runtime-controller/runtime.json"
+  default="${AGENT_HARNESS[$AGENT]:-}"
+  [[ -f "$lh" ]] || return 0
+  # --at-boot skips the pane check, so the harness is never consulted (review of #2461).
+  (( AT_BOOT )) && return 0
+  if [[ ! -e "$rj" ]] && [[ "$SELF_MODE" == "1" || -n "${PANTHEON_VERIFY_STATE_ROOT:-}" ]]; then return 0; fi
+  if [[ "$SELF_MODE" != "1" && ! -r "$rj" ]]; then
+    # Cross-account home may be unreadable to us; read it as the seat's own user.
+    local body
+    if ! body="$(timeout 8 sudo -n -u "$AGENT_UNIX_USER" cat "$rj" 2>/dev/null)" || [[ -z "$body" ]]; then
+      note "live harness for $AGENT unresolved (runtime.json absent or unreadable as $AGENT_UNIX_USER) — using static harness [T-7487] (SOFT)"
+      return 0
+    fi
+    state_root="$(mktemp -d 2>/dev/null)" || return 0
+    mkdir -p "$state_root/$AGENT/runtime-controller" && printf '%s' "$body" > "$state_root/$AGENT/runtime-controller/runtime.json"
+    prof="$(timeout 8 python3 -I -c 'import sys,runpy; m=runpy.run_path(sys.argv[1]); from pathlib import Path; print(m["resolve"](sys.argv[2], sys.argv[3], state_root=Path(sys.argv[4])))' "$lh" "$AGENT" "${default:-claude-code}" "$state_root" 2>/dev/null)" || prof=""
+    rm -rf "$state_root"
+  else
+    if [[ -e "$rj" && ! -r "$rj" ]]; then
+      note "live harness for $AGENT unresolved (runtime.json unreadable) — using static harness [T-7487] (SOFT)"
+      return 0
+    fi
+    prof="$(timeout 8 python3 -I -c 'import sys,runpy; m=runpy.run_path(sys.argv[1]); from pathlib import Path; print(m["resolve"](sys.argv[2], sys.argv[3], state_root=Path(sys.argv[4])))' "$lh" "$AGENT" "${default:-claude-code}" "$state_root" 2>/dev/null)" || prof=""
+  fi
+  case "$prof" in
+    codex|hermes) AGENT_HARNESS[$AGENT]="$prof" ;;
+    claude-code)  unset 'AGENT_HARNESS[$AGENT]' ;;
+  esac
+}
+live_harness_resolve || true
 
 # Capture the target pane. Self → direct; cross-account → sudo -n -u + XDG.
 # Returns 0 + pane on stdout, or non-zero on capture failure (caller treats as SOFT).
@@ -224,6 +323,37 @@ bottom_shows_live_input() {
     && ! printf '%s' "$bottom" | grep -Eq "$DIALOG_EXCLUDE"
 }
 
+# T-7487 r2: healthy iff codex_composer_state(-e capture)==empty AND no modal
+# (codex_modal_monitor.classify_codex_pane is None) AND appserver_supervise.codex_pane_state
+# == "idle" (not busy/modal/pending/missing). Bounded; rc 0 healthy / 4 busy (working, healthy;
+# T-7527) / 1 modal or draft (definitive) / 2 unknown / 3 (or timeout 124) classifier error -> the legacy check decides.
+codex_fleet_idle() {
+  local here; here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  printf '%s' "$1" | timeout 10 python3 -I -c '
+import sys
+try:
+    repo = sys.argv[1]
+    sys.path[:0] = [repo + "/tools", repo + "/harness/codex", repo]
+    import codex_composer, codex_modal_monitor, appserver_supervise
+    pane = sys.stdin.read()
+    state = codex_composer.codex_composer_state(pane)
+    ps = appserver_supervise.codex_pane_state(pane)
+    modal = codex_modal_monitor.classify_codex_pane(pane) is not None
+except Exception:
+    sys.exit(3)  # classifier could not run: NOT a verdict, the legacy check decides
+# modal / an unsubmitted draft are definitive NOT-idle and win over busy (a draft behind a
+# running turn may be a stuck injection). Draft comes from the composer classifier, which
+# needs an -e capture (UNKNOWN without escapes). The pane state "pending" is NOT a veto:
+# it is also what an escape-less capture reads as.
+if modal or ps == "modal" or state == codex_composer.COMPOSER_DRAFT:
+    sys.exit(1)
+# T-7527: a turn in progress is a WORKING seat, not a wedged one (the Claude analogue is the
+# "esc to interrupt" liveness sentinel). Distinct code so the caller reports it as healthy.
+if ps == "busy":
+    sys.exit(4)
+sys.exit(0 if state == codex_composer.COMPOSER_EMPTY and ps == "idle" else 2)' "$(dirname "$here")" >/dev/null 2>&1
+}
+
 # Idle conjunction (handoff_and_restart.sh step-7).
 pane_is_idle() {
   local pane="$1"
@@ -239,9 +369,28 @@ pane_is_idle() {
 codex_pane_is_idle() {
   local pane="$1" bottom
   [[ "$AGENT_SUPERVISOR" == "control-plane" || "${AGENT_HARNESS[$AGENT]:-}" == "codex" ]] || return 1
+  # T-7487 r2: the fleet's maintained codex classifiers first (they know the 0.172
+  # titled/wrapped footer, hint row and badge row). Fail-closed: any error -> fall through.
+  # rc 0 healthy, 4 busy (a turn in progress: working, so healthy; T-7527), 1 modal or
+  # unsubmitted draft (definitive), 2 unknown (escape-less or synthetic capture) or 3/124
+  # classifier error -> only then fall through.
+  local fr=0; codex_fleet_idle "$pane" || fr=$?
   # capture-pane -e preserves SGR colour/style sequences; remove those before
   # applying line-anchored structural patterns.
   bottom="$(printf '%s\n' "$pane" | sed $'s/\033\\[[0-9;]*m//g' | grep -v '^[[:space:]]*$' | tail -n "$BOTTOM_REGION_LINES")"
+  [[ "$fr" == 0 ]] && return 0
+  if [[ "$fr" == 4 ]]; then
+    # T-7527 (review of #2478): busy reads healthy ONLY for a seat whose live harness is codex
+    # (a Claude spinner row also matches the codex busy row, and Claude dialogs are not codex
+    # modals), only with a structural composer row (footer-only + busy stays wedged: T-6660),
+    # and never with a dialog footer in the bottom region. Otherwise it is not idle, as before.
+    [[ "${AGENT_HARNESS[$AGENT]:-}" == "codex" ]] \
+      && printf '%s\n' "$bottom" | grep -Eq "$CODEX_IDLE_PROMPT" \
+      && ! printf '%s\n' "$bottom" | grep -Eq "$DIALOG_EXCLUDE|$CODEX_DIALOG_EXCLUDE" \
+      && return 0
+    return 1
+  fi
+  [[ "$fr" == 1 ]] && return 1
   printf '%s\n' "$bottom" | grep -Eq "$CODEX_IDLE_PROMPT" \
     && printf '%s\n' "$bottom" | grep -Eq "$CODEX_IDLE_FOOTER" \
     && ! printf '%s\n' "$bottom" | grep -Eq "$DIALOG_EXCLUDE|$CODEX_DIALOG_EXCLUDE"
@@ -391,11 +540,15 @@ PANE_VERDICT="ok"   # ok | wedged | uncheckable
 pane_check() {
   local pane
   if ! pane="$(capture_pane)" || [[ -z "$pane" ]]; then
-    warn "pane capture failed/empty for $PANE_TARGET — cannot verify TUI (SOFT; not failing boot)"
+    warn "pane capture failed/empty for $PANE_TARGET (as $AGENT_UNIX_USER) — cannot verify TUI (SOFT; not failing boot)"
     PANE_VERDICT="uncheckable"
     return
   fi
-  if pane_is_idle "$pane" || bottom_shows_live_input "$pane" || codex_pane_is_idle "$pane"; then
+  # T-7487 r2: on a codex harness the Claude sentinels (liveness tokens such as
+  # "esc to interrupt") must not decide health: a busy or draft codex pane would read ok.
+  if [[ "${AGENT_HARNESS[$AGENT]:-}" == "codex" ]]; then
+    codex_pane_is_idle "$pane" && { PANE_VERDICT="ok"; return; }
+  elif pane_is_idle "$pane" || bottom_shows_live_input "$pane" || codex_pane_is_idle "$pane"; then
     PANE_VERDICT="ok"; return
   fi
   if (( DEWEDGE )) && codex_plan_nudge_visible "$pane"; then

@@ -20,11 +20,12 @@ from tools.germinate.engine.tests import helpers as H
 from tools.persona_installer import OperationFailed
 
 ALL = frozenset({"none", "seat", "root"})
+NS = frozenset({"none", "seat"})  # a service-account ceiling never holds root
 COMPONENTS = Path(__file__).resolve().parents[2] / "components"
 
 
-def _be(ceiling=ALL, bound=None):
-    return SimpleNamespace(privilege_ceiling=frozenset(ceiling), bound_account=bound)
+def _be(ceiling=ALL, bound=None, **extra):
+    return SimpleNamespace(privilege_ceiling=frozenset(ceiling), bound_account=bound, **extra)
 
 
 def _op(priv="seat", owner="alice", op_id="o"):
@@ -84,6 +85,75 @@ def test_c4_bound_backend_admits_only_its_own_seat_scope_and_none_in_system():
 def test_c4_unbound_backend_is_unconstrained_by_scope():
     for scope in ("system", "seat-alice", "seat-bob"):
         assert _r(_be(), scope=scope, op=_op("none")) is None
+
+
+# --- C4 (service account) / C7: system-scope service-account backend (T-6758) -------
+
+
+def test_c4_service_account_backend_admits_only_system_scope():
+    b = _be(NS, service_account="hub")
+    assert _r(b, scope="system", op=_op("seat", "hub")) is None
+    for scope in ("seat-hub", "seat-bob"):
+        why = _r(b, scope=scope, op=_op("seat", "hub"))
+        assert why is not None and "service account" in why
+
+
+@pytest.mark.parametrize("owner", ["bob", "action-broker", "watch", None, ""])
+def test_c7_service_account_backend_refuses_an_op_owned_by_another_account(owner):
+    why = _r(_be(NS, service_account="hub"), op=_op("seat", owner), comp="action-broker")
+    assert why is not None and "service account hub" in why
+
+
+@pytest.mark.parametrize("priv", ["none", "seat"])
+def test_c7_applies_to_every_privilege_not_only_seat(priv):
+    b = _be(NS, service_account="hub")
+    assert _r(b, op=_op(priv, "hub")) is None
+    assert _r(b, op=_op(priv, "bob")) is not None
+
+
+def test_c7_service_account_with_a_bound_account_is_contradictory_and_refused():
+    why = _r(_be(NS, bound="hub", service_account="hub"), scope="seat-hub", op=_op("seat", "hub"))
+    assert why is not None and "both" in why
+
+
+def test_service_account_none_or_absent_changes_nothing():
+    for b in (_be(), _be(service_account=None)):
+        for scope in ("system", "seat-alice"):
+            assert _r(b, scope=scope, op=_op("seat", "bob")) is None
+    bound = _be(bound="alice", service_account=None)
+    assert _r(bound, scope="seat-alice", op=_op("seat", "alice")) is None
+    assert _r(bound, scope="seat-alice", op=_op("seat", "bob")) is not None
+
+
+def test_c7_runs_with_a_context_account_too():
+    b = _be(NS, service_account="hub")
+    assert _r(b, InvocationContext(account="hub"), op=_op("seat", "hub")) is None
+    assert _r(b, InvocationContext(account="hub"), op=_op("seat", "bob")) is not None
+
+
+def test_c2_service_account_backend_never_has_root_in_its_ceiling():
+    why = _r(_be({"seat", "root"}, service_account="hub"), op=_op("seat", "hub"))
+    assert why is not None and "root" in why
+    assert _r(_be({"seat"}, service_account="hub"), op=_op("seat", "hub")) is None
+    # negative control: the same ceiling on a plain backend is admitted
+    assert _r(_be({"seat", "root"}), op=_op("seat", "hub")) is None
+
+
+def test_c6_service_account_backend_requires_ctx_account_to_be_the_service_account():
+    b = _be(NS, service_account="hub")
+    why = _r(b, InvocationContext(account="mallory"), op=_op("seat", "hub"))
+    assert why is not None and "service account hub" in why and "mallory" in why
+    assert _r(b, InvocationContext(account="hub"), op=_op("seat", "hub")) is None
+    assert _r(b, InvocationContext(account=None), op=_op("seat", "hub")) is None  # C6: None imposes nothing
+
+
+def test_negative_control_plain_unbound_backend_admits_what_service_account_refuses():
+    plain, svc = _be(), _be(NS, service_account="hub")
+    cross = _op("seat", "bob")
+    assert _r(plain, op=cross) is None and _r(svc, op=cross) is not None
+    assert _r(plain, scope="seat-bob", op=cross) is None and _r(svc, scope="seat-bob", op=_op("seat", "hub")) is not None
+    assert _r(plain, InvocationContext(account="mallory"), op=_op("seat", "mallory")) is None
+    assert _r(svc, InvocationContext(account="mallory"), op=_op("seat", "hub")) is not None
 
 
 # --- C5: seat op owner vs bound account -------------------------------------------

@@ -78,6 +78,7 @@ FLEET_ACCOUNTS: dict[str, str] = {
     "agent_sub1": "mason",
     "agent_sub2": "artisan",
     "codex-fallback": "watchman",
+    "agent_herald": "herald",  # T-7517: the Bridge seat self-named Herald (account stays `agent_herald`)
 }
 
 # The peer daemon (codex; the-ancestor was retired, T-3421). persona == account,
@@ -131,6 +132,7 @@ CHRONICLE_PROBE_EXPECTED: dict[str, str] = {
     _probe_account("agent_sub2"): "artisan",
     _probe_account("codex"): "codex",
     _probe_account("codex-fallback"): "watchman",  # T-4884 B6
+    _probe_account("agent_herald"): "herald",  # T-7517
 }
 
 # links groups actor-strings that mean the same agent. NINE groups against EIGHT accounts,
@@ -147,6 +149,7 @@ LINKS_PROBE_GROUPS: list[set[str]] = [
     {"artisan", "engineering_orchestrator", _probe_account("agent_sub2")},  # ORG-100 (T-3814)
     {"codex", "head_auditor", _probe_account("codex")},  # ORG-100 (T-3814): codex's audit-id is now head_auditor; account == "codex" by design
     {"watchman", "system_orchestrator", _probe_account("codex-fallback")},  # T-4884 B6: ORG-100 §1 regular in the System domain
+    {"herald", "agent_herald", _probe_account("agent_herald")},  # T-7517: persona herald, role-id/account agent_herald
     {"operator"},  # the ninth: a non-agent actor, no account, no role-id
 ]
 

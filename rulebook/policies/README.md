@@ -1,6 +1,6 @@
 # rulebook/policies/
 
-Operational calibrations of `rulebook/directives.md`. One policy = one file. HO authors under D2; the operator ratifies at surface time. Per-policy file shape per `architecture/adr/ORG-010-three-tier-policies-extension.md` §Implementation §2.
+Operational calibrations of `rulebook/directives.md`. One policy = one file. HO authors under D2. Ratification follows D3's goal-level bar (msg 3733/3735), as the ADR README's HITL split does: a below-goal operating policy is **HO-adopted** (status line `Adopted <date> by Orchestrator (HO) under msg-3733 principles-as-ratification`, ledgered, the operator override-available), as build-resource-isolation, goal-mapping and hook-failure-direction were; a policy that sets a goal-level rule or touches D3's reserved set (money, secrets, access grants, outward-facing or irreversible acts) goes to the operator to ratify. Per-policy file shape per `architecture/adr/ORG-010-three-tier-policies-extension.md` §Implementation §2.
 
 ## When to add a policy
 
@@ -44,7 +44,7 @@ Don't add a policy speculatively. Don't add a policy for something a single comm
 ## How to amend
 
 - Open a ticket: subject `policy(<name>): <change>`, target HO, ask = the proposed amendment text.
-- HO drafts the diff in-ticket; the operator ratifies via Telegram or ticket reply.
+- HO drafts the diff in-ticket. A below-goal amendment is HO-adopted; a goal-level or reserved-set amendment goes to the operator to ratify, via Telegram or ticket reply.
 - Land on resolve (one-commit shape): file diff + ledger append + ticket move to `done/`.
 
 ## Related

@@ -52,19 +52,19 @@ def test_second_reconcile_refuses_and_keeps_the_fresh_claim(tmp_path, monkeypatc
     _repo, eng = H.simple_setup(tmp_path, ops=OPS)
     x = _satisfied_run_still_holding_its_claim(eng, monkeypatch)
 
-    real_holder = EX.Engine._claim_holder
+    real_release = EX.Engine._release
     interleaved = []
 
-    def holder_then_interleave(self, component):
-        holder = real_holder(self, component)  # #2 observes X as the holder ...
+    def interleave_then_release(self, component, run_id):
         if not interleaved:
             interleaved.append(True)
-            # ... then, before #2 releases: #1 completes and a fresh run Y is admitted.
+            # #2 passed the holder check under the lock (T-6790) and dropped it; before #2's release,
+            # #1 completes and a fresh run Y is admitted.
             assert eng.reconcile_run(x, executor_dead=True).state == "SATISFIED"
             coordinator.claim(eng.backend.gates_root, "sim", "comp-a", run_id="run-Y", scope="system", uid=0, verb="apply")
-        return holder
+        return real_release(self, component, run_id)
 
-    monkeypatch.setattr(EX.Engine, "_claim_holder", holder_then_interleave)
+    monkeypatch.setattr(EX.Engine, "_release", interleave_then_release)
     with pytest.raises(EngineRefusal, match="claim-holder-mismatch"):
         eng.reconcile_run(x, executor_dead=True)
     assert interleaved
@@ -102,5 +102,5 @@ def test_zero_op_settle_surfaces_a_claim_holder_mismatch(tmp_path, monkeypatch):
     plan = eng.plan("install", "system", "comp-a")
     with pytest.raises(EngineRefusal, match="claim-holder-mismatch: .*claim held by another run: investigate as tampering") as exc_info:
         eng.apply("install", "system", "comp-a", plan_digest=plan.digest)
-    assert "reconcile_run" not in str(exc_info.value)
+    assert "reconcile_run" not in str(exc_info.value) and "--executor-dead" not in str(exc_info.value)
     assert _claim(eng)["run_id"] == "run-Y"

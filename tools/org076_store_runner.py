@@ -153,6 +153,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools import _episode_corpus, _git_utils  # noqa: E402
+from tools import delivery_rebase_controller as drc  # noqa: E402
 from tools import episode_store as es  # noqa: E402
 from tools import org076_health_collector as ohc  # noqa: E402
 from tools import org076_meta, org076_ports, org076_reconciler, org076_sample_freshness  # noqa: E402
@@ -162,6 +163,10 @@ from tools import quota_probe_detector as qpd  # noqa: E402
 from tools import repair_evidence  # noqa: E402
 
 EXIT_OK, EXIT_MISMATCH, EXIT_REFUSED, EXIT_PARTIAL = 0, 2, 3, 4
+# T-6782: the ff-only merge is skipped while the store owns ahead commits, so a stuck delivery freezes this clone
+# on stale code (895 commits behind in the 11-14..11-16 incident). Past this many commits behind origin/main
+# while owning ahead commits, the cycle fails (EXIT_PARTIAL -> OnFailure) instead of logging errors: [].
+BEHIND_ERROR_THRESHOLD = 50
 MAX_SAMPLE_BYTES = 64 * 1024
 STALE_TMP_SECS = 3600
 REJECTED_DIR = "rejected"
@@ -776,6 +781,62 @@ def _feed_health_collector(cfg: Config, ports: es.Ports, state: dict, report: Re
         report.errors.append(f"health-collector: {type(exc).__name__}: {exc}")
 
 
+_DELIVERY_DONE_PHASES = (es.PUSHED, es.VERIFIED)
+
+
+def _delivery_resolved(ep: dict) -> bool:
+    return ep.get("state") == es.RESOLVED or (ep.get("delivery") or {}).get("phase") in _DELIVERY_DONE_PHASES
+
+
+def _stuck_delivery_errors(cfg: Config) -> "list[str]":
+    """T-6782: one error per delivery counter past the cap the store/controller itself pages on (same
+    constants and operators: >= for push failures, > for rebase retries and re-enters), so a persistent
+    stuck delivery fails the unit every cycle instead of relying on one page that backoff later silences.
+    Resolved/PUSHED/VERIFIED episodes are skipped: their counters are history, not a stuck delivery."""
+    out, eps = [], {}
+    for ep in _episodes(cfg):
+        eps[ep["episode_id"]] = ep
+        if _delivery_resolved(ep):
+            continue
+        d = ep.get("delivery") or {}
+        pf, rr = int(d.get("push_failures", 0) or 0), int(d.get("rebase_retries", 0) or 0)
+        if pf >= es.MAX_PUSH_FAILURES_BEFORE_PAGE:
+            out.append(f"episode {ep['episode_id']}: push_failures {pf} >= {es.MAX_PUSH_FAILURES_BEFORE_PAGE} (stuck delivery)")
+        if rr > es.MAX_REBASE_RETRIES:
+            out.append(f"episode {ep['episode_id']}: rebase_retries {rr} > {es.MAX_REBASE_RETRIES} (stuck delivery)")
+    sdir = es.resolve_state_dir(cfg.state_dir) / "delivery-rebase"
+    for p in sorted(sdir.glob("*.json")) if sdir.is_dir() else []:
+        eid = p.stem
+        if eid in eps and _delivery_resolved(eps[eid]):
+            continue  # leftover controller file of a finished episode
+        try:
+            st = drc.load_state(eid, sdir)
+        except (drc.StateCorruptionError, OSError) as exc:
+            out.append(f"episode {eid}: delivery-rebase state unreadable ({type(exc).__name__})")
+            continue
+        n = int((st or {}).get("reenter_count", 0) or 0)
+        if n > drc.MAX_REENTERS:
+            out.append(f"episode {eid}: delivery-rebase reenter_count {n} > {drc.MAX_REENTERS} (stuck delivery)")
+    return out
+
+
+def _behind_error(report: Report, repo: Path, git) -> "str | None":
+    """T-6782: only called while the store owns ahead commits (ff-only skipped). Counts via the git port."""
+    r = git._git("rev-list", "--count", "HEAD..origin/main", cwd=repo)
+    try:
+        if r.returncode != 0:
+            raise ValueError((r.stderr or "").strip()[:200])
+        n = int(r.stdout.strip())
+    except ValueError as exc:
+        return f"cannot compute behind count while delivery owns ahead commits: {exc}"
+    if n <= BEHIND_ERROR_THRESHOLD:
+        return None
+    msg = f"clone {n} behind while delivery owns ahead commits"
+    if not report.fetch_ok:
+        msg += " (fetch failed this cycle; measured against last-known origin/main)"
+    return msg
+
+
 def run_cycle(cfg: Config, ports: es.Ports, *, kill_hook: Callable[[str], None] = lambda point: None) -> Report:
     report = Report()
     repo = Path(cfg.clone)
@@ -804,6 +865,10 @@ def run_cycle(cfg: Config, ports: es.Ports, *, kill_hook: Callable[[str], None] 
             _page_once(cfg, state, ports, "guard", "ORG-076 store runner refused: ff-only pull failed",
                        report.refused)
             return report
+    else:
+        behind = _behind_error(report, repo, git)
+        if behind:
+            report.errors.append(behind)
     ingest(cfg, ports, state, report, kill_hook)
     me = cfg.account or getpass.getuser()
     meta_specs = org076_meta.specs(me)
@@ -832,6 +897,7 @@ def run_cycle(cfg: Config, ports: es.Ports, *, kill_hook: Callable[[str], None] 
     if report.fetch_ok:  # sweeps judge origin/main: never on a stale view (fail closed)
         report.sweeps = org076_reconciler.run_sweeps(specs, ports=ports, state_dir=cfg.state_dir)
         report.errors.extend(report.sweeps.errors)
+    report.errors.extend(_stuck_delivery_errors(cfg))  # T-6782: stuck delivery fails the unit every cycle
     # META (BT3b): only a cycle that passed the guard AND finished reconcile counts as completed.
     now = ports.clock().timestamp()
     org076_meta.record_cycle(state, now)
@@ -847,9 +913,9 @@ def run_cycle(cfg: Config, ports: es.Ports, *, kill_hook: Callable[[str], None] 
 
 def build_ports(cfg: Config, page=None, liveness=None) -> es.Ports:
     """Production ports (T-5998): the real page route (``org076_ports.make_page``) and the real seat
-    liveness (``org076_ports.make_liveness``, health export; fails toward not-live). Tests inject fakes."""
+    liveness (``org076_ports.make_liveness_tristate``, health export; faults read UNKNOWN, falsy). Tests inject fakes."""
     page = org076_ports.make_page() if page is None else page
-    liveness = org076_ports.make_liveness() if liveness is None else liveness
+    liveness = org076_ports.make_liveness_tristate() if liveness is None else liveness
     edge = es.make_rebase_edge(repo=cfg.clone, state_dir=cfg.state_dir, page=page)
     return es.Ports(repo=cfg.clone, on_nonff=edge.on_nonff, on_recover=edge.on_recover, page=page,
                     liveness=liveness, heartbeat_path=cfg.heartbeat)

@@ -22,6 +22,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.repository_attestation import (
+    GITHUB_ATTESTATION_TYPE,
+    AttestationProfileError,
+    GitHubAttestationProfile,
+    load_attestation_profile,
+    verify_github_attestation,
+)
+
 try:
     import yaml
 except ImportError as exc:  # pragma: no cover - repository dependency guard
@@ -487,6 +498,7 @@ RECORD_ALLOWED_FIELDS = {
             "repository",
             "revision",
             "artifact_class",
+            "attestation",
             "created_at",
             "producer",
             "tool",
@@ -946,6 +958,7 @@ class RepositoryEvidenceFacts:
     steward_adoption_valid: bool
     independent_review_valid: bool
     current_evidence_valid: bool
+    current_attestation_verified: bool
     enforcement_machinery_retained: bool
     enforcement_failure_proof_retained: bool
     claim_valid: bool
@@ -969,7 +982,11 @@ class RepositoryEvidenceFacts:
 
     @property
     def enforcement_verified(self) -> bool:
-        return self.enforcement_machinery_retained and self.enforcement_failure_proof_retained
+        return (
+            self.current_attestation_verified
+            and self.enforcement_machinery_retained
+            and self.enforcement_failure_proof_retained
+        )
 
 
 FactGate = RepositoryEvidenceFacts
@@ -2891,7 +2908,7 @@ def _threshold_ratchet_facts(data: Mapping[str, Any]) -> tuple[bool, bool, bool,
     owner_role = data.get("repo_evidence_owner_role") if isinstance(data.get("repo_evidence_owner_role"), str) else None
     steward_role = data.get("fleet_steward_role") if isinstance(data.get("fleet_steward_role"), str) else None
     threshold_proposed = bool(threshold_records) and all(
-        record.get("state") in ("proposed", "advisory")
+        record.get("state") in ("proposed", "advisory", "enforcing")
         and record.get("comparator") in THRESHOLD_COMPARATORS
         and type(record.get("value")) in (int, float)
         and _decision_present(record, "proposal_decision", "measurement", owner_role)
@@ -2905,7 +2922,7 @@ def _threshold_ratchet_facts(data: Mapping[str, Any]) -> tuple[bool, bool, bool,
         for record in threshold_records
     )
     ratchet_proposed = bool(ratchet_records) and all(
-        record.get("state") == "proposed"
+        record.get("state") in ("proposed", "adopted")
         and record.get("direction") in RATCHET_DIRECTIONS
         and type(record.get("proposed")) in (int, float)
         and _decision_present(record, "proposal_decision", "measurement", owner_role)
@@ -2932,6 +2949,49 @@ def _current_evidence_valid(data: Mapping[str, Any]) -> bool:
         if comparability.get("verdict") != "comparable":
             return False
     return True
+
+
+def _current_attestations_verified(
+    data: Mapping[str, Any],
+    indexes: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    repo_root: Path,
+    profile: GitHubAttestationProfile,
+) -> bool:
+    """Every disposition's current manifest must have authenticated CI provenance."""
+    current_artifacts: dict[str, Mapping[str, Any]] = {}
+    for disposition in data.get("dimension_dispositions", []):
+        if not isinstance(disposition, Mapping) or disposition.get("status") != "measured":
+            continue
+        measurement_ids = _list_refs(disposition.get("measurement_ids"))
+        if not measurement_ids:
+            return False
+        for measurement_id in measurement_ids:
+            row = indexes["quantitative_measurements"].get(measurement_id) if isinstance(measurement_id, str) else None
+            if row is None or row.get("dimension") != disposition.get("dimension"):
+                return False
+            comparability, current = row.get("comparability"), row.get("current")
+            if (
+                not isinstance(comparability, Mapping) or comparability.get("verdict") != "comparable"
+                or comparability.get("current_measurement_id") != measurement_id
+                or not isinstance(current, Mapping) or current.get("measurement_id") != measurement_id
+            ):
+                return False
+            artifact_id = row.get("artifact_id")
+            artifact = indexes["artifact_records"].get(artifact_id) if isinstance(artifact_id, str) else None
+            if (
+                artifact is None or artifact.get("attestation") is None or artifact.get("digest_algorithm") != "sha256"
+                or artifact.get("revision") != row.get("revision") or artifact.get("repository") != row.get("repository")
+            ):
+                return False
+            current_artifacts[artifact_id] = artifact
+    for artifact in current_artifacts.values():
+        content = _retrieve_artifact_bytes(artifact, repo_root)
+        if content is None or len(content) != artifact.get("size") or not verify_github_attestation(
+            artifact["attestation"], content, profile=profile, digest=artifact.get("digest"),
+            revision=artifact.get("revision"), repository=artifact.get("repository"),
+        ):
+            return False
+    return bool(current_artifacts)
 
 
 def _enforcement_facts(indexes: Mapping[str, Mapping[str, Mapping[str, Any]]]) -> tuple[bool, bool]:
@@ -2971,6 +3031,7 @@ def _compute_facts(
     *,
     repo_root: Path,
     now: datetime,
+    current_attestation_verified: bool,
 ) -> RepositoryEvidenceFacts:
     error_codes = _all_error_codes(issues)
     codes = tuple(sorted(error_codes))
@@ -3022,6 +3083,7 @@ def _compute_facts(
         steward_adoption_valid=threshold_approved and ratchet_adopted and not _blocked(error_codes, "steward_adoption_valid"),
         independent_review_valid=independent_review_valid,
         current_evidence_valid=_current_evidence_valid(data) and not _blocked(error_codes, "current_evidence_valid"),
+        current_attestation_verified=current_attestation_verified,
         enforcement_machinery_retained=machinery_retained and enforcing_support_retained and not _blocked(error_codes, "enforcement_machinery_retained"),
         enforcement_failure_proof_retained=failure_proof_retained and enforcing_support_retained and not _blocked(error_codes, "enforcement_failure_proof_retained"),
         claim_valid=not _blocked(error_codes, "claim_valid"),
@@ -3051,7 +3113,7 @@ def derive_repository_maturity(facts: RepositoryEvidenceFacts) -> str:
         return "inventory_only"
     stage = "baseline"
     # Above baseline needs distinct comparable baseline/current evidence; a self-baseline stops here.
-    # v2 run ids add producer-asserted accidental-copy correlation; run lineage is not proved (T-6101/T-6102).
+    # v2 manifest run ids are producer assertions. Signature verification proves CI lineage.
     if (
         facts.above_baseline_comparison_distinct
         and facts.positive_effectiveness_or_waiver
@@ -3069,6 +3131,7 @@ def derive_repository_maturity(facts: RepositoryEvidenceFacts) -> str:
         and facts.ratchet_adopted
         and facts.steward_adoption_valid
         and facts.current_evidence_valid
+        and facts.current_attestation_verified
         and facts.enforcement_machinery_retained
         and facts.enforcement_failure_proof_retained
     ):
@@ -3087,6 +3150,7 @@ def validate_repository_evidence(
     *,
     repo_root: str | Path = ".",
     now: datetime | None = None,
+    attestation_profile: GitHubAttestationProfile | None = None,
 ) -> RepositoryEvidenceContract:
     root = Path(repo_root)
     evaluated_at = now or datetime.now(timezone.utc)
@@ -3105,7 +3169,14 @@ def validate_repository_evidence(
     if isinstance(data.get("maturity"), str):
         issues.extend(_validate_support_artifacts(data, indexes, str(data.get("maturity"))))
     issues = sorted(issues, key=_issue_sort_key)
-    facts = _compute_facts(data, issues, indexes, owner_resolution, repo_root=root, now=evaluated_at)
+    attestation_verified = (
+        attestation_profile is not None
+        and _current_attestations_verified(data, indexes, root, attestation_profile)
+    )
+    facts = _compute_facts(
+        data, issues, indexes, owner_resolution, repo_root=root, now=evaluated_at,
+        current_attestation_verified=attestation_verified,
+    )
     derived = derive_repository_maturity(facts)
     claimed = _maturity_index(data.get("maturity"))
     ceiling = _maturity_index(derived)
@@ -3118,7 +3189,10 @@ def validate_repository_evidence(
             )
         )
         issues = sorted(issues, key=_issue_sort_key)
-        facts = _compute_facts(data, issues, indexes, owner_resolution, repo_root=root, now=evaluated_at)
+        facts = _compute_facts(
+            data, issues, indexes, owner_resolution, repo_root=root, now=evaluated_at,
+            current_attestation_verified=attestation_verified,
+        )
     return RepositoryEvidenceContract(data=dict(data), issues=tuple(issues), facts=facts, derived_maturity=derived)
 
 
@@ -3127,9 +3201,10 @@ def check_repository_evidence(
     *,
     repo_root: str | Path = ".",
     now: datetime | None = None,
+    attestation_profile: GitHubAttestationProfile | None = None,
 ) -> RepositoryEvidenceContract:
     data = load_repository_evidence(path)
-    return validate_repository_evidence(data, repo_root=repo_root, now=now)
+    return validate_repository_evidence(data, repo_root=repo_root, now=now, attestation_profile=attestation_profile)
 
 
 def _string_schema(*, nullable: bool = False) -> dict[str, Any]:
@@ -3227,6 +3302,39 @@ def _nullable_authority_schema() -> dict[str, Any]:
 
 def _authority_schema() -> dict[str, Any]:
     return _ref_schema("AuthorityDecision")
+
+
+def _artifact_attestation_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["type", "trust_root", "subject_digest", "payload"],
+        "properties": {
+            "type": _string_schema(),
+            "trust_root": _string_schema(),
+            "subject_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "payload": {"type": "object"},
+        },
+        "allOf": [
+            {
+                "if": {"properties": {"type": {"const": GITHUB_ATTESTATION_TYPE}}},
+                "then": {
+                    "properties": {
+                        "payload": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["run_id", "run_attempt", "bundle"],
+                            "properties": {
+                                "run_id": {"type": "integer", "minimum": 1},
+                                "run_attempt": {"type": "integer", "minimum": 1},
+                                "bundle": {"type": "object"},
+                            },
+                        },
+                    },
+                },
+            },
+        ],
+    }
 
 
 def _artifact_tool_name_schema() -> dict[str, Any]:
@@ -3698,6 +3806,7 @@ def _field_schema_factories() -> dict[str, dict[str, SchemaFactory]]:
         },
         "artifact_records": {
             "artifact_id": s, "repository": s, "revision": s,
+            "attestation": lambda: _ref_schema("ArtifactAttestation"),
             "artifact_class": lambda: {"enum": ["proof", "dry_run_validator", "enforcement_verification", "measurement", "decision"]},
             "created_at": s, "producer": s, "tool": lambda: _ref_schema("ArtifactToolName"),
             "config_identity": s, "storage_locator": lambda: _ref_schema("StorageLocator"),
@@ -3724,10 +3833,13 @@ def _field_schema(collection: str, field: str) -> dict[str, Any]:
 
 def _record_schema(collection: str) -> dict[str, Any]:
     _assert_schema_field_ownership_complete()
+    required = RECORD_ALLOWED_FIELDS[collection]
+    if collection == "artifact_records":
+        required = required - {"attestation"}
     schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": sorted(RECORD_ALLOWED_FIELDS[collection]),
+        "required": sorted(required),
         "properties": {field: _field_schema(collection, field) for field in sorted(RECORD_ALLOWED_FIELDS[collection])},
     }
     if collection == "parity_records":
@@ -4201,6 +4313,7 @@ def generate_repository_evidence_schema() -> Mapping[str, Any]:
     }
     defs.update(
         {
+            "ArtifactAttestation": _artifact_attestation_schema(),
             "ArtifactToolName": _artifact_tool_name_schema(),
             "ToolIdentity": _tool_identity_schema(),
             "QuantitativeComparability": _quantitative_comparability_schema(),
@@ -4300,8 +4413,11 @@ def _parse_now(raw: str | None) -> datetime | None:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     try:
-        result = check_repository_evidence(args.path, repo_root=args.repo_root, now=_parse_now(args.now))
-    except RepositoryEvidenceError as exc:
+        profile = load_attestation_profile(args.attestation_profile) if args.attestation_profile else None
+        result = check_repository_evidence(
+            args.path, repo_root=args.repo_root, now=_parse_now(args.now), attestation_profile=profile,
+        )
+    except (RepositoryEvidenceError, AttestationProfileError) as exc:
         print(f"PARSE repository_evidence_parse: {exc}", file=sys.stderr)
         return 2
     for issue in result.issues:
@@ -4332,6 +4448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_parser.add_argument("path")
     check_parser.add_argument("--repo-root", default=".")
     check_parser.add_argument("--now")
+    check_parser.add_argument(
+        "--attestation-profile", help="trusted GitHub provenance JSON profile supplied by the verifier operator",
+    )
     check_parser.set_defaults(func=_cmd_check)
     schema_parser = subparsers.add_parser("generate-schema")
     schema_parser.set_defaults(func=_cmd_generate_schema)

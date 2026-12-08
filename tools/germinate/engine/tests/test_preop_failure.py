@@ -23,6 +23,7 @@ import pytest
 from tools.germinate.engine import executor as EX
 from tools.germinate.engine import run_state as RS
 from tools.germinate.engine import transcript as TR
+from tools.germinate.engine.escalation import reconcile_command
 from tools.germinate.engine.executor import EngineRefusal
 from tools.germinate.engine.tests import helpers as H
 from tools.germinate.planner_sandbox.admission import coordinator
@@ -52,6 +53,14 @@ def _record(eng, run_id):
     store = _store(eng)
     with store.open(store.find(run_id)) as handle:
         return handle.read_record()
+
+
+def _events(eng, run_id):
+    import json
+
+    store = _store(eng)
+    with store.open(store.find(run_id)) as handle:
+        return [json.loads(line) for line in handle.read_transcript()]
 
 
 def _one_shot(monkeypatch, owner, name, when=lambda *a, **k: True):
@@ -405,8 +414,100 @@ def test_zero_op_satisfied_but_unreleased_names_reconcile_run_only(tmp_path, mon
     _one_shot(monkeypatch, EX.Engine, "_release")
     with pytest.raises(EngineRefusal, match="pre-op-failure") as info:
         _apply(eng)
-    assert str(info.value).endswith("the claim is held: reconcile_run")
     run_id = _claim(eng)["run_id"]
+    assert str(info.value).endswith(f"the claim is held: run {reconcile_command(run_id)}")
+    assert "reconcile_run" not in str(info.value)
     assert _record(eng, run_id)["state"] == "SATISFIED"
     assert eng.reconcile_run(run_id, executor_dead=True).state == "SATISFIED"
     assert _claim(eng) is None
+
+
+# --- T-6790: reconcile_run mirrors rollback's guards; a repeat reconcile is a no-op --------------------
+
+
+def _leaf_fd(eng):
+    import os
+
+    return os.open(eng.backend.gates_root / "sim" / "comp-a", os.O_RDONLY | os.O_DIRECTORY)
+
+
+def _unreleased_zero_op(tmp_path, monkeypatch):
+    _repo, eng = H.simple_setup(tmp_path, ops={"install": []})
+    _one_shot(monkeypatch, TR.Transcript, "emit", _is_admitted_emit)
+    _one_shot(monkeypatch, EX.Engine, "_release")
+    with pytest.raises(EngineRefusal, match="pre-op-failure"):
+        _apply(eng)
+    return eng, _claim(eng)["run_id"]
+
+
+def test_reconcile_refuses_like_rollback_while_the_claim_lock_is_held(tmp_path, monkeypatch):
+    import fcntl
+
+    eng, run_id = _unreleased_zero_op(tmp_path, monkeypatch)
+    monkeypatch.setattr(coordinator, "_RELEASE_LOCK_WAIT_S", 0.05)
+    fd = _leaf_fd(eng)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(EngineRefusal) as info:
+            eng.reconcile_run(run_id, executor_dead=True)
+        assert info.value.code == "primitive-unavailable"
+    finally:
+        import os
+
+        os.close(fd)
+    assert _claim(eng)["run_id"] == run_id and _record(eng, run_id)["state"] == "SATISFIED"
+    assert eng.reconcile_run(run_id, executor_dead=True).state == "SATISFIED"  # no deadlock: release runs after the lock
+    assert _claim(eng) is None
+
+
+def test_reconcile_settles_supersession_before_classifying_and_holds_the_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    eng, run_id = _unreleased_zero_op(tmp_path, monkeypatch)
+    order = []
+    real_sup, real_holder = eng._reconcile_supersession, eng._claim_holder
+
+    def sup(component):
+        order.append("supersession")
+        return real_sup(component)
+
+    def holder(component):
+        fd = _leaf_fd(eng)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            order.append("holder-unlocked")
+        except BlockingIOError:
+            order.append("holder-locked")
+        finally:
+            import os
+
+            os.close(fd)
+        return real_holder(component)
+
+    monkeypatch.setattr(eng, "_reconcile_supersession", sup)
+    monkeypatch.setattr(eng, "_claim_holder", holder)
+    eng.reconcile_run(run_id, executor_dead=True)
+    assert order == ["supersession", "holder-locked"]
+
+
+def test_second_reconcile_of_a_released_terminal_run_is_a_named_no_op(tmp_path, monkeypatch):
+    eng, run_id = _unreleased_zero_op(tmp_path, monkeypatch)
+    assert eng.reconcile_run(run_id, executor_dead=True).state == "SATISFIED"
+    again = eng.reconcile_run(run_id, executor_dead=True)
+    assert (again.run_id, again.state) == (run_id, "SATISFIED")
+    events = [e for e in _events(eng, run_id) if e.get("event") == "reconcile.noop"]
+    assert len(events) == 1
+    assert events[0]["note"] == f"already reconciled: run {run_id} is SATISFIED, claim already released"
+    assert _claim(eng) is None
+
+
+def test_reconcile_of_an_in_flight_run_without_the_claim_is_still_tampering(tmp_path):
+    _repo, eng = H.simple_setup(tmp_path, ops=OPS)
+    eng.backend.faults.fail = {"op-2"}
+    with pytest.raises(EngineRefusal):
+        _apply(eng)  # HALTED, claim held
+    outcome_run = _claim(eng)["run_id"]
+    coordinator.release(eng.backend.gates_root, "sim", "comp-a", expected_run_id=outcome_run)  # a non-terminal run loses its claim
+    outcome = type("O", (), {"run_id": outcome_run})
+    with pytest.raises(EngineRefusal, match="tampering-signal"):
+        eng.reconcile_run(outcome.run_id, executor_dead=True)

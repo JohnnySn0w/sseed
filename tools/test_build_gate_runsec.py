@@ -186,7 +186,7 @@ class TakeoverTest(RunSecCase):
 class BuildRootTest(RunSecCase):
     """Real modes and a real symlink; the expected owner is injected via cfg like the other checks."""
 
-    ATTEMPTS = ("run r --base {sha} -- test", "status", "logs 20261124T000000Z-00000000", "fetch 20261124T000000Z-00000000 echo")
+    ATTEMPTS = ("run r --base {sha} -- test", "status", "logs 20261124T000000Z-aaaaaaaa", "fetch 20261124T000000Z-aaaaaaaa echo")
 
     def refused_everywhere(self, needle):
         for cmd in self.ATTEMPTS:

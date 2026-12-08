@@ -70,6 +70,7 @@ except Exception:  # pragma: no cover - role map optional
         "orchestrator", "specialist", "recovery", "codex",
         "archivist", "mason", "artisan",
         "watchman",  # T-4884 B6
+        "herald",  # T-7517 (the Bridge seat, self-named)
     }
 
 # Standard non-enumerable role names that are valid dispatch endpoints. Ephemeral

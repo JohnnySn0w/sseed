@@ -20,15 +20,16 @@
 # remain simulated/controller-only; there is no live watch effect handler.
 # verify is bound to the DRAFT invariant list org.pantheon.watch/v1 (W1-W6;
 # watch.invariants.yaml), CURRENT pending specialist+Recovery sign-off per D15, tracked on
-# T-5964. No emitter block: no Health1 emitter exists for watch (ORG-081 D-11, T-5102).
+# T-5964. T-6646 declares exact literal-dark emitter root resources; T-5990
+# still owns the runnable exporter, activation and collector promotion.
 component:
   id: watch
   steward: specialist
   version: 1
   planner_kind: python
-  contract_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  handlers_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  planner_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  contract_digest: sha256:69c1751392164698147be2c4f8c5ed75657153efaba14ec4c82d3375e6be76f6
+  handlers_digest: sha256:7784fcde46e66047701a26ac493bd4354e03728672a61f8721f60869fb4cbb5b
+  planner_digest: sha256:f09f379ddf813954286e6049c09e79b5a0522dc6ed285365faeab78975147ecc
   # Empty on purpose (T-5964 D4). Watch runs from the account's pantheon-config
   # clone and alerts through the mailbox, but neither has an engine install record
   # yet; declaring them would make watch unplannable (same reasoning as action-broker,
@@ -36,7 +37,7 @@ component:
   depends_on: []
   scopes: [system]
   invariant_list_id: org.pantheon.watch/v1
-  invariant_list_digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  invariant_list_digest: sha256:9c7fe01fe02340ca74a9497fe7a203c14710d5954abcfdf02c4e95b8444c773f
   privilege:
     seat: [watch.adopt-attest, watch.attest-retire, watch.unit-template-reinstall]
   legs:
@@ -46,10 +47,37 @@ component:
     remove: plan_remove
     repair: plan_repair
     verify:
-      invariant_list_ref: org.pantheon.watch/v1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      invariant_list_ref: org.pantheon.watch/v1@sha256:9c7fe01fe02340ca74a9497fe7a203c14710d5954abcfdf02c4e95b8444c773f
   gates:
     - {id: adopt-legacy-install, irreversible: false, note: "attest the hand-installed agent-specialist watch pipeline from repo-side evidence; the engine installs and reads nothing on that account", approval: {class: operator}}
     - {id: watch-retire, irreversible: false, note: "retire the engine's watch attestations after an executed tools/watch_pipeline_decommission.py run; the host is untouched", approval: {class: operator}}
     - {id: watch-template-reinstall, irreversible: false, note: "controller-only reversible unit-template attestation reinstall; no live unit action", approval: {class: operator}}
+  emitter:
+    bus: system
+    interface: org.pantheon.Health1
+    collector_attachment: required
+    invariant_list_ref: org.pantheon.watch/v1@sha256:9c7fe01fe02340ca74a9497fe7a203c14710d5954abcfdf02c4e95b8444c773f
+    endpoints:
+      - {component_id: watch, bus_name: org.pantheon.Watch1, object_path: /org/pantheon/Watch1/Health}
+    root_resources:
+      schema: pantheon-health1-root-resources/v1
+      activation: declaration_only
+      resource_owner: watch
+      physical_applier: host-substrate
+      receipt_attribution: {component: host-substrate, resource_owner: watch}
+      lifecycle: {install: converge, configure: converge, update: staged-converge, remove: retire}
+      fragment:
+        schema: pantheon-host-substrate-manifest/v0
+        units:
+          pantheon-watch-health.service:
+            path: /etc/systemd/system/pantheon-watch-health.service
+            source: tools/systemd/system/pantheon-watch-health.service
+            sha256: f1375a952b11c4c9624a389d35bdef12c977ce211fd94ed29c57c35ea95c72ae
+            enable: false
+        dbus_policies:
+          org.pantheon.Watch1.conf:
+            path: /etc/dbus-1/system.d/org.pantheon.Watch1.conf
+            source: tools/dbus/system.d/org.pantheon.Watch1.conf
+            sha256: 0fd6b1726f872981d25f4df79944c4464985af5aca69cebf0a23acd0ea5b2d5e
   receipts:
     schema: pantheon-receipt/v1

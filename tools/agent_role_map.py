@@ -55,6 +55,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -137,6 +138,9 @@ AGENT_ROLE_MAP: dict[str, str] = {
     # today, so the reverse map stays injective; a second system_orchestrator seat
     # would make it non-injective exactly as engineering_orchestrator is (T-4044).
     "watchman": "system_orchestrator",
+    # Herald (T-7517): the Bridge, a Claude-harness mailbox-first seat on the `agent_herald` account;
+    # self-named Herald. Persona key `herald`; the role-id stays `agent_herald` (the function).
+    "herald": "agent_herald",
 }
 
 # T-4044: role-ids mapped by MORE THAN ONE persona (non-injective) — currently
@@ -278,6 +282,7 @@ _FALLBACK_PERSONA_TO_INSTANCE_ROLE: dict[str, str] = {
     # adds that direction, as T-2256 did for the sibling.
     "codex": "peer-daemon-codex",
     "watchman": "system-orchestrator-1",  # T-4884 B6
+    "herald": "agent_herald",  # T-7517 (instance role key stays `agent_herald`)
 }
 
 
@@ -450,11 +455,17 @@ _FALLBACK_PERSONA_TO_BINDING: dict[str, dict] = {
     # tools/test_instance_role_grants.py only checked fallback→manifest (stale keys),
     # never manifest→fallback (missing keys), so nothing surfaced it — the same
     # one-directional-completeness shape T-2256 exists to close.
-    "codex": {"account": "codex"},
+    # T-6621 Commit B: consultant (persona codex) runs on the control plane since its hand-move;
+    # mirrors instance.yaml roles.peer-daemon-codex (the Watchman shape: no restart_service).
+    "codex": {"account": "codex", "restart_mode": "user", "restart_pane": "codex-session:0",
+              "supervisor": "control-plane"},
     # T-4884 B6: mirrors instance.yaml roles.system-orchestrator-1 exactly. No
     # restart_service (no bespoke unit ever existed; see the manifest comment).
     "watchman": {"account": "codex-fallback", "restart_mode": "user",
                  "restart_pane": "codex-fallback-main:0", "supervisor": "control-plane"},
+    # T-7517: mirrors instance.yaml roles.bridge exactly (mason's shape: no restart_service).
+    "herald": {"account": "agent_herald", "restart_mode": "user",
+               "restart_pane": "agent_herald-main:0", "supervisor": "control-plane"},
 }
 
 # The restart-config keys the monitors consume from a binding (account is separate).
@@ -560,6 +571,45 @@ def _load_instance_bindings(manifest_path: Path) -> dict[str, dict]:
         return {p: dict(b) for p, b in _FALLBACK_PERSONA_TO_BINDING.items()}
 
 
+def _load_claude_accounts(manifest_path: Path) -> tuple[frozenset[str], str | None]:
+    """OS accounts whose instance.yaml role runs the Claude Code harness (T-7604).
+
+    A role with no `harness:` takes instance.harness_default (read from the manifest,
+    "claude-code" only if that key is itself absent). Fail-safe like the sibling
+    loaders: an unreadable/malformed manifest falls back to the fallback bindings minus
+    the known codex-only accounts, and says so on stderr -- a silent fallback here would
+    quietly narrow which seats get hook deploys.
+
+    Returns (accounts, fallback_reason). The warning itself is emitted by
+    claude_fleet_accounts() at CALL time, not here at import: ticket.py and others import
+    this module inside fixture clones that legitimately have no instance.yaml, and a
+    stderr line at import broke an exact-stderr test (T-4811-class noise)."""
+    codex_only = {"codex", "codex-fallback"}
+    reason = "no claude-code roles found"
+    try:
+        data = _parse_manifest(manifest_path)
+        roles = data.get("roles") if isinstance(data, dict) else None
+        if not isinstance(roles, dict):
+            raise ValueError("no roles stanza")
+        inst = data.get("instance")
+        default = inst.get("harness_default") if isinstance(inst, dict) else None
+        if not (isinstance(default, str) and default):
+            default = "claude-code"
+        out = {
+            b["account"] for b in roles.values()
+            if isinstance(b, dict) and isinstance(b.get("account"), str) and b["account"]
+            and b.get("harness", default) == "claude-code"
+        }
+        if out:
+            return frozenset(out), None
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    return frozenset(
+        b["account"] for b in _FALLBACK_PERSONA_TO_BINDING.values()
+        if b.get("account") and b["account"] not in codex_only
+    ), f"{manifest_path}: {reason}"
+
+
 # ---------------------------------------------------------------------------
 # Mailbox substrate identity (T-2405) — hub path + unix GROUP, from the same
 # manifest the role bindings come from.
@@ -611,6 +661,8 @@ _INSTANCE_ROLE_KEYS: frozenset[str] = frozenset(_PERSONA_TO_INSTANCE_ROLE.values
 
 # persona → full role binding (account + restart-config) for the fleet monitors.
 _PERSONA_TO_BINDING: dict[str, dict] = _load_instance_bindings(_INSTANCE_YAML)
+
+_CLAUDE_ACCOUNTS, _CLAUDE_ACCOUNTS_FALLBACK_REASON = _load_claude_accounts(_INSTANCE_YAML)
 
 # Mailbox hub path + unix group, from persona_installer.mailbox.
 _MAILBOX: dict[str, str] = _load_instance_mailbox(_INSTANCE_YAML)
@@ -880,6 +932,20 @@ def fleet_accounts() -> tuple[str, ...]:
     Sorted for stable output/diffs, not by any priority.
     """
     return tuple(sorted(_ACCOUNT_TO_PERSONA))
+
+
+def claude_fleet_accounts() -> tuple[str, ...]:
+    """Sorted OS accounts of every Claude Code harness seat (T-7604).
+
+    The subset of fleet_accounts() whose ~/.claude/{hooks,settings.json} a Claude
+    session reads; excludes codex-harness accounts (codex, codex-fallback). Derived
+    from instance.yaml `harness:`, so a new Claude seat is covered with no code change.
+    If the manifest could not be used and the fallback bindings were substituted, says so
+    on stderr (the fallback is a stale hand list -- exactly what this function replaces)."""
+    if _CLAUDE_ACCOUNTS_FALLBACK_REASON:
+        print("agent_role_map: WARNING claude-account list is the FALLBACK bindings ("
+              f"{_CLAUDE_ACCOUNTS_FALLBACK_REASON})", file=sys.stderr)
+    return tuple(sorted(a for a in _ACCOUNT_TO_PERSONA if a in _CLAUDE_ACCOUNTS))
 
 
 # instance role-key → persona  (inverse; e.g. "specialist" → "specialist")

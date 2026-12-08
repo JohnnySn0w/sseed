@@ -115,6 +115,13 @@ class TestPersonaCwdGuard(unittest.TestCase):
             "reviewer.md missing 'git rev-parse --show-toplevel' first-action command",
         )
 
+
+    def test_reviewer_checks_named_worktree_not_shell_cwd(self) -> None:
+        """T-6881: the reviewer guard checks the brief-named worktree, not the shell cwd."""
+        self.assertIn("git -C <worktree-named-in-brief> rev-parse --show-toplevel", self.reviewer)
+        self.assertIn("It must succeed and print a path under `/tmp/`", self.reviewer)
+        self.assertIn("is missing, is not a git worktree, or resolves to a canonical project main path", self.reviewer)
+        self.assertIn("A ratification never overrides the bail list", self.reviewer)
     def test_reviewer_has_bail_phrase(self) -> None:
         self.assertIn(
             BAIL_PHRASE,

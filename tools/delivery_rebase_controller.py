@@ -25,6 +25,7 @@ import argparse
 import dataclasses
 import enum
 import json
+import subprocess
 import os
 import sys
 from datetime import datetime, timezone
@@ -161,6 +162,30 @@ def _find_introducing_commits(episode_id: str, revrange: str, *, repo: Path, git
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
+def _patch_id(repo: Path, sha: str) -> str | None:
+    """T-7655: ``git patch-id --stable`` of one commit's diff, or None on any failure (fail closed: callers then
+    treat the commits as different)."""
+    try:
+        diff = subprocess.run(["git", "diff-tree", "-p", "--no-commit-id", "-r", sha], cwd=repo,
+                              capture_output=True, check=False, timeout=30)
+        if diff.returncode != 0 or not diff.stdout:
+            return None
+        pid = subprocess.run(["git", "patch-id", "--stable"], cwd=repo, input=diff.stdout,
+                             capture_output=True, check=False, timeout=30)
+        out = pid.stdout.decode("utf-8", "replace").split()
+        return out[0] if pid.returncode == 0 and out else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _patch_identical(repo: Path, a: str | None, b: str | None) -> bool:
+    """T-7655: True only when both commits exist and carry the same patch-id."""
+    if not a or not b:
+        return False
+    pa, pb = _patch_id(repo, a), _patch_id(repo, b)
+    return pa is not None and pa == pb
+
+
 def find_episode_commit(episode_id: str, *, repo: Path, git=_git_utils) -> str | None:
     """The single local-ahead commit that introduced `episode_id` (R5/D-6). The
     rewrite AUTHORITY -- not `git rev-parse HEAD` (the episode may sit below HEAD).
@@ -277,11 +302,16 @@ def ancestry_proof(episode_id: str, effective_sha: str, *, repo: Path, git=_git_
 # --------------------------------------------------------------------------- #
 # Paging (R8)
 # --------------------------------------------------------------------------- #
+def _episode_subject(prefix: str, episode_id: str) -> str:
+    """T-6024/T-6830: per-episode page subject. The episode id makes the recovery-self backoff
+    key (org076_ports.vocab_for) per-episode: two episodes never share one window, while
+    one re-driven episode still does. The readable prefix stays byte-stable."""
+    return f"{prefix}: {episode_id}"
+
+
 def _ambiguous_subject(site: str, episode_id: str) -> str:
-    """T-6024: AMBIGUOUS page subject. The episode id makes the recovery-self backoff key
-    (org076_ports.vocab_for) per-episode: two ambiguous episodes never share one
-    window, while one re-driven episode still does. Prefix stays byte-stable."""
-    return f"delivery-rebase AMBIGUOUS ({site}): {episode_id}"
+    """T-6024: AMBIGUOUS page subject (see _episode_subject)."""
+    return _episode_subject(f"delivery-rebase AMBIGUOUS ({site})", episode_id)
 
 
 def _page(subject: str, body: str, *, send=None) -> None:
@@ -303,12 +333,14 @@ def _push_head_main(repo: Path, *, git=_git_utils) -> tuple[bool, str, bool]:
     """(ok, detail, is_non_ff). Refuses to push while a rebase is in progress (D-5)."""
     if is_rebase_in_progress(repo, git=git):
         return False, "refused: rebase-state dir present (D-5)", False
-    res = git._git("push", "origin", "HEAD:main", cwd=repo)
+    # T-7936: pin HEAD once so origin and the mirror leg get the same sha.
+    pinned = _git_utils._pin_refspec(repo, "HEAD:main")
+    res = git._git("push", "origin", pinned, cwd=repo)
     if res.returncode == 0:
         # T-4691: ORG-101 dual-write leg only. No failover: the ancestry proof is
         # against origin/main. Called on the real module, not the injectable `git`
         # (test fakes stub only _git), and inert unless a mirror is writable.
-        note = _git_utils.mirror_push_after_origin(repo, "HEAD:main")
+        note = _git_utils.mirror_push_after_origin(repo, pinned)
         return True, f"pushed HEAD:main; {note}" if note else "pushed HEAD:main", False
     stderr = (res.stderr or res.stdout)
     # T-4388: the pre-push freshness hook (`git pull --rebase`) can stop on a conflict
@@ -356,13 +388,13 @@ def _adopt_origin(episode_id: str, prev_sha: str, origin_sha: str, *, repo: Path
     no longer introduces the episode, then ancestry-proof against origin's sha."""
     if is_rebase_in_progress(repo, git=git):
         if git._git("rebase", "--abort", cwd=repo).returncode != 0:
-            _page("delivery-rebase ABORT-FAILED (adopt)", f"{episode_id}: rebase --abort failed", send=send_page)
+            _page(_episode_subject("delivery-rebase ABORT-FAILED (adopt)", episode_id), f"{episode_id}: rebase --abort failed", send=send_page)
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "abort failed during adopt")
     git._git("fetch", "origin", "main", cwd=repo)
     rebase = git._git("rebase", "origin/main", cwd=repo)
     if rebase.returncode != 0:
         git._git("rebase", "--abort", cwd=repo)
-        _page("delivery-rebase ADD_ADD content-divergent",
+        _page(_episode_subject("delivery-rebase ADD_ADD content-divergent", episode_id),
               f"{episode_id}: local commit conflicts with origin's same-episode commit {origin_sha}; "
               f"a human must reconcile (not silently dropped).", send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, origin_sha, "add/add content-divergent")
@@ -372,7 +404,7 @@ def _adopt_origin(episode_id: str, prev_sha: str, origin_sha: str, *, repo: Path
         _page(_ambiguous_subject("adopt", episode_id), str(exc), send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, origin_sha, str(exc))
     if still_local is not None:
-        _page("delivery-rebase adopt: local episode not dropped",
+        _page(_episode_subject("delivery-rebase adopt: local episode not dropped", episode_id),
               f"{episode_id}: still introduced locally at {still_local} after rebase onto origin.",
               send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, origin_sha, "local episode not dropped")
@@ -406,7 +438,7 @@ def _deliver_locked(episode_id: str, prev_sha: str, *, repo: Path,
         rebase = git._git("rebase", "origin/main", cwd=repo)  # forward, never reset --hard (NEW-1)
         if rebase.returncode != 0:
             if git._git("rebase", "--abort", cwd=repo).returncode != 0:
-                _page("delivery-rebase ABORT-FAILED", f"{episode_id}: rebase --abort failed", send=send_page)
+                _page(_episode_subject("delivery-rebase ABORT-FAILED", episode_id), f"{episode_id}: rebase --abort failed", send=send_page)
                 return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "abort failed")
             return _result(RebaseOutcome.RE_ENTER, episode_id, prev_sha, None,
                            "rebase conflict; aborted; re-enter")
@@ -421,7 +453,7 @@ def _deliver_locked(episode_id: str, prev_sha: str, *, repo: Path,
             if cls2.kind is ClassKind.ADD_ADD:
                 return _adopt_origin(episode_id, prev_sha, cls2.origin_commit_sha, repo=repo,
                                      state_dir=state_dir, git=git, now=now, send_page=send_page)
-            _page("delivery-rebase episode vanished", f"{episode_id}: dropped by rebase, not on origin",
+            _page(_episode_subject("delivery-rebase episode vanished", episode_id), f"{episode_id}: dropped by rebase, not on origin",
                   send=send_page)
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "episode vanished post-rebase")
         save_state(episode_id, PHASE_COMPLETED, prev_sha, new_sha=new_sha,
@@ -443,7 +475,7 @@ def _deliver_locked(episode_id: str, prev_sha: str, *, repo: Path,
         if cls3.kind is ClassKind.TYPED_FAILURE:
             return _result(RebaseOutcome.TYPED_FAILURE, episode_id, prev_sha, None, cls3.detail)
         # ORIGIN_ADVANCE again -> loop (rebase forward onto the newly-fetched tip).
-    _page("delivery-rebase EXHAUSTED", f"{episode_id}: {MAX_REBASE_ATTEMPTS} rebase attempts exhausted",
+    _page(_episode_subject("delivery-rebase EXHAUSTED", episode_id), f"{episode_id}: {MAX_REBASE_ATTEMPTS} rebase attempts exhausted",
           send=send_page)
     return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "max rebase attempts exhausted")
 
@@ -484,12 +516,12 @@ def _recover_locked(episode_id: str, *, repo: Path, state_dir: Path = DEFAULT_ST
     if state is None:
         # Not add/add and no recoverable prev_sha (absent or torn state) -> cannot run the
         # discriminator safely (R8). Never guess.
-        _page("delivery-rebase UNRECOVERABLE STATE",
+        _page(_episode_subject("delivery-rebase UNRECOVERABLE STATE", episode_id),
               f"{episode_id}: no recoverable prev_sha and not add/add on origin", send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "no recoverable state")
 
     if reenter_count > MAX_REENTERS:
-        _page("delivery-rebase RE-ENTER CAP", f"{episode_id}: reenter_count {reenter_count} > {MAX_REENTERS}",
+        _page(_episode_subject("delivery-rebase RE-ENTER CAP", episode_id), f"{episode_id}: reenter_count {reenter_count} > {MAX_REENTERS}",
               send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "re-enter cap exceeded")
 
@@ -500,15 +532,23 @@ def _recover_locked(episode_id: str, *, repo: Path, state_dir: Path = DEFAULT_ST
     if phase == PHASE_COMPLETED:
         if rebase_active:
             if git._git("rebase", "--abort", cwd=repo).returncode != 0:
-                _page("delivery-rebase ABORT-FAILED (3b)", f"{episode_id}: abort failed", send=send_page)
+                _page(_episode_subject("delivery-rebase ABORT-FAILED (3b)", episode_id), f"{episode_id}: abort failed", send=send_page)
                 return _result(RebaseOutcome.PAGED, episode_id, prev_sha, new_sha, "abort failed (3b)")
         try:
             discovered = find_episode_commit(episode_id, repo=repo, git=git)
         except AmbiguousEpisodeError as exc:
             _page(_ambiguous_subject("3b", episode_id), str(exc), send=send_page)
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, new_sha, str(exc))
+        if discovered is not None and discovered != new_sha and _patch_identical(repo, discovered, new_sha):
+            # T-7655: a patch-identical rewrite after REBASE_COMPLETED (the store's push_with_retry pull-rebased the
+            # unpushed episode commit onto a moved origin without updating this state). Same content, new sha:
+            # adopt it and resume forward instead of paging. A real content difference still pages below.
+            save_state(episode_id, PHASE_COMPLETED, prev_sha, new_sha=discovered,
+                       origin_sha_at_entry=state.get("origin_sha_at_entry"), reenter_count=reenter_count,
+                       state_dir=state_dir, now=now)
+            new_sha = discovered
         if discovered != new_sha:
-            _page("delivery-rebase 3b MISMATCH",
+            _page(_episode_subject("delivery-rebase 3b MISMATCH", episode_id),
                   f"{episode_id}: discovered {discovered} != recorded new_sha {new_sha}", send=send_page)
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, new_sha, "3b scan mismatch")
         return _finish_push(episode_id, prev_sha, new_sha, repo=repo, state_dir=state_dir,
@@ -519,7 +559,7 @@ def _recover_locked(episode_id: str, *, repo: Path, state_dir: Path = DEFAULT_ST
         return _result(RebaseOutcome.RE_ENTER, episode_id, prev_sha, None, "case (i) pre-rebase; re-enter")
     if rebase_active:
         if git._git("rebase", "--abort", cwd=repo).returncode != 0:
-            _page("delivery-rebase ABORT-FAILED (3a-ii)", f"{episode_id}: abort failed", send=send_page)
+            _page(_episode_subject("delivery-rebase ABORT-FAILED (3a-ii)", episode_id), f"{episode_id}: abort failed", send=send_page)
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "abort failed (case ii)")
         # NEW-1: decide by the scan, not a strict HEAD==prev_sha assertion.
         head_after = _rev_parse(repo, "HEAD", git=git)
@@ -530,7 +570,7 @@ def _recover_locked(episode_id: str, *, repo: Path, state_dir: Path = DEFAULT_ST
             return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, str(exc))
         if head_after == prev_sha or found is not None:
             return _result(RebaseOutcome.RE_ENTER, episode_id, prev_sha, None, "case (ii) mid-conflict; re-enter")
-        _page("delivery-rebase HEAD MOVED", f"{episode_id}: episode unfindable after abort (foreign move)",
+        _page(_episode_subject("delivery-rebase HEAD MOVED", episode_id), f"{episode_id}: episode unfindable after abort (foreign move)",
               send=send_page)
         return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "case (ii) foreign HEAD move")
     # HEAD != prev_sha, no rebase dir:
@@ -546,7 +586,7 @@ def _recover_locked(episode_id: str, *, repo: Path, state_dir: Path = DEFAULT_ST
                    state_dir=state_dir, now=now)
         return _finish_push(episode_id, prev_sha, discovered, repo=repo, state_dir=state_dir,
                             git=git, send_page=send_page)
-    _page("delivery-rebase UNDIAGNOSED",
+    _page(_episode_subject("delivery-rebase UNDIAGNOSED", episode_id),
           f"{episode_id}: HEAD={head} prev={prev_sha} discovered={discovered} rebase={rebase_active}",
           send=send_page)
     return _result(RebaseOutcome.PAGED, episode_id, prev_sha, None, "undiagnosed recovery state")

@@ -31,7 +31,8 @@ It does not cover:
    - Never solve, farm out or get around a CAPTCHA, bot check, phone check or rate limit. If one blocks you, stop and ask. Being blocked is an answer, not an obstacle.
    - Respect `robots.txt` and published rate limits.
 3. **Money gate (TG 12920).**
-   - Anything that costs money goes to the operator before the act: a paid plan, a trial that needs a card, a usage-billed API.
+   - Anything that costs money at signup goes to the operator before the act: a paid plan, a trial that needs a card.
+   - A usage-billed API is not gated on the operator (ORG-107 A-4, TG 13417). Its agent-managed credential goes live only once the provider's spend limit or budget alert is set, or the operator has accepted it as unguarded.
    - Free and reversible acts: do them, then tell him in one line.
 4. **Use the org identity.**
    - Use an `example.org` address, one per service, so every account traces back and can be revoked on its own.
@@ -39,7 +40,7 @@ It does not cover:
 5. **Share as little as possible.**
    - Give only what the task needs.
    - No Pantheon internals (seat names, topology, tickets, prompts), no business or financial data, and no third parties' personal data.
-6. **Credentials go through ORG-051 (and ORG-107 once it lands).**
+6. **Credentials go through ORG-051 and ORG-107 (ratified 2026-11-10, amended 2026-11-12).** Agent-managed credentials are yours to acquire, store, rotate and retire; Reserved-class ones (ORG-107 A-1) are the operator's to enter, and you use them by reference only.
    - Never put a credential in a repo, ticket, ledger, mail or chat.
    - Store new secrets under `~/.config/pantheon/secrets/` (0700), or in the secrets manager once it exists. Register only the secret's location.
 7. **Write to outside humans like a good contractor.**

@@ -34,8 +34,8 @@ Land the branch server-side via the GitHub REST API — no git transport involve
 
 ## Caveat / re-test
 
-One session's observation (mechanism unconfirmed). Before enshrining "HTTPS push is broken here," re-run a normal HTTPS push — if it works, this was transient and the API path was just a fast unblock. Pairs with [[reference_git_api_commit_avoids_prepush_hook]] (same API mechanism, different original motive: skipping a pre-push hook vs. routing around a hung transport). If it recurs, the durable fix is an SSH remote/alias for echo (as pantheon-config already uses).
+One session's observation (mechanism unconfirmed). Before enshrining "HTTPS push is broken here," re-run a normal HTTPS push — if it works, this was transient and the API path was just a fast unblock. Pairs with the REST-API commit path (same API mechanism, different original motive: skipping a pre-push hook vs. routing around a hung transport). If it recurs, the durable fix is an SSH remote/alias for echo (as pantheon-config already uses).
 
 ## Resolution (2026-07-02)
 
-Re-test performed while landing T-1495/T-1496: `git push` over the same PAT-HTTPS remote, run with `dangerouslyDisableSandbox: true`, succeeded twice in seconds (once through the full pre-push smoke, once with `--no-verify`). The 2026-07-01 hangs were run under the default sandbox. Verdict: env sandbox interference, not a GitHub throttle and not permanent. Primary path = sandbox-off push (what `tools/echo-merge.sh` does); REST-API commit stays as fallback for doc-only/red-probe cases per [[reference_git_api_commit_avoids_prepush_hook]].
+Re-test performed while landing T-1495/T-1496: `git push` over the same PAT-HTTPS remote, run with `dangerouslyDisableSandbox: true`, succeeded twice in seconds (once through the full pre-push smoke, once with `--no-verify`). The 2026-07-01 hangs were run under the default sandbox. Verdict: env sandbox interference, not a GitHub throttle and not permanent. Primary path = sandbox-off push (what `tools/echo-merge.sh` does); REST-API commit stays as fallback for doc-only/red-probe cases.

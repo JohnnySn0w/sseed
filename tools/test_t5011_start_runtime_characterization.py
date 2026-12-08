@@ -26,6 +26,7 @@ import io
 import os
 import pwd
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -206,7 +207,8 @@ class StartRuntimeCharacterizationTests(unittest.TestCase):
             with self.subTest(harness=harness):
                 _, _, events, _ = self._run(harness, "fake")
                 kinds = [event[0] for event in events]
-                self.assertEqual(kinds, ["seed"] * len(_expected_seeds(harness)) + ["tmux"])
+                # T-7639: the tmux traffic is the read-only pane probe, then the launch
+                self.assertEqual(kinds, ["seed"] * len(_expected_seeds(harness)) + ["tmux", "tmux"])
 
     def test_launch_argv_is_pinned(self) -> None:
         """The exact respawn-pane argv, recorded on main before the refactor."""
@@ -214,6 +216,18 @@ class StartRuntimeCharacterizationTests(unittest.TestCase):
             with self.subTest(harness=harness):
                 _, _, events, _ = self._run(harness, "fake")
                 tmux = [event for event in events if event[0] == "tmux"]
+                # T-7639: exactly one read-only pane probe (is a live codex wrapper there to stop?) precedes
+                # the launch; the launch argv below is unchanged from the pre-refactor recording.
+                probe, tmux = tmux[0], tmux[1:]
+                self.assertEqual(probe[1][0], "display-message")
+                self.assertIn("#{pane_pid}", " ".join(probe[1]))
+                # T-7917: a claude launch ends in its own freshly minted `--session-id <uuid4>`; the rest of
+                # the argv is the recording. The uuid varies per launch, so it is checked and then masked.
+                if harness == "claude":
+                    (launch,) = tmux
+                    self.assertEqual(launch[1][-2], "--session-id")
+                    self.assertEqual(str(uuid.UUID(launch[1][-1])), launch[1][-1])
+                    tmux = [(launch[0], launch[1][:-2], launch[2])]
                 self.assertEqual(
                     tmux,
                     [

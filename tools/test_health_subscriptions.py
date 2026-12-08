@@ -4,7 +4,9 @@ Synthetic component directories live under tmp_path; the real-repo tests read on
 """
 from __future__ import annotations
 
+import copy
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +16,7 @@ import yaml
 
 from tools import health_collector as hc
 from tools import health_subscriptions as hs
+from tools.germinate.registry.contract_digest import compute_contract_digest
 from tools.health_export import fleet_personas
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +55,20 @@ def _srow(reg="action-broker", cid="svc-health", **kw):
            "bus_name": "org.example.Svc1", "object_path": "/org/example/Svc1/Health", "ticket": "T-2920"}
     row.update(kw)
     return row
+
+
+def _declaration_components(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    components = root / "tools" / "germinate" / "components"
+    components.mkdir(parents=True)
+    shutil.copy(REAL_COMPONENTS / "mailbox.yaml", components / "mailbox.yaml")
+    mailbox = yaml.safe_load((components / "mailbox.yaml").read_text(encoding="utf-8"))["component"]
+    for section in ("units", "dbus_policies"):
+        for spec in mailbox["emitter"]["root_resources"]["fragment"][section].values():
+            destination = root / spec["source"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO_ROOT / spec["source"], destination)
+    return components
 
 
 # ----------------------------------------------------------------- the real repo
@@ -114,6 +131,50 @@ def test_a_health1_emitter_with_endpoints_yields_host_rows(tmp_path):
     _contract(tmp_path, "svc", {"bus": "system", "interface": H1, "endpoints": [_endpoint()]})
     [sub] = hs.derive(PERSONAS, tmp_path)
     assert (sub.component_id, sub.kind, sub.registry_component, sub.bus_class) == ("svc-health", "host_service", "svc", "system")
+
+
+def test_only_exact_declaration_only_root_resources_defer_collector_subscription(tmp_path):
+    base = {"bus": "system", "interface": H1, "collector_attachment": "required", "endpoints": [_endpoint()]}
+    components = _declaration_components(tmp_path)
+    _contract(components, "ready", base)
+    declared = hs.declared_emitters(components)
+    assert set(declared) == {"ready"}
+
+    original = yaml.safe_load((components / "mailbox.yaml").read_text(encoding="utf-8"))
+    mutations = (
+        lambda root_resources: root_resources.clear(),
+        lambda root_resources: root_resources.update(activation="active"),
+        lambda root_resources: root_resources.pop("receipt_attribution"),
+        lambda root_resources: root_resources.update(future_activation=True),
+    )
+    for mutation in mutations:
+        malformed = copy.deepcopy(original)
+        mutation(malformed["component"]["emitter"]["root_resources"])
+        (components / "mailbox.yaml").write_text(
+            yaml.safe_dump(malformed, sort_keys=False), encoding="utf-8"
+        )
+        with pytest.raises(hs.SubscriptionError, match="invalid declaration-only root_resources"):
+            hs.declared_emitters(components)
+    (components / "mailbox.yaml").write_text(
+        yaml.safe_dump(original, sort_keys=False), encoding="utf-8"
+    )
+    assert set(hs.declared_emitters(components)) == {"ready"}
+
+
+def test_declaration_only_non_health1_emitter_raises_after_canonical_repin(tmp_path):
+    components = _declaration_components(tmp_path)
+    path = components / "mailbox.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    emitter = document["component"]["emitter"]
+    emitter["interface"] = PC
+    emitter["bus"] = "session"
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    document["component"]["contract_digest"] = compute_contract_digest(path)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+    assert compute_contract_digest(path) == document["component"]["contract_digest"]
+    with pytest.raises(hs.SubscriptionError, match="declaration-only root resources require org.pantheon.Health1"):
+        hs.declared_emitters(components)
 
 
 def test_a_persona_controller_emitter_fans_out_over_the_roster(tmp_path):
@@ -235,3 +296,76 @@ def test_derive_failure_is_rc_2_with_a_named_stderr(tmp_path, monkeypatch, capsy
 def test_module_imports_without_the_germinate_engine():
     code = "import sys; import tools.health_subscriptions; sys.exit(any(m.startswith('tools.germinate.engine') for m in sys.modules))"
     assert subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, check=False).returncode == 0
+
+
+# ---- T-7903: derive_stable tolerates a torn read during a checkout, never a stable drift -------------
+class _Flux:
+    """Scripted derive + git-state fakes: derive outcomes and (head, locked) states are consumed in order."""
+
+    def __init__(self, outcomes, states):
+        self.outcomes, self.states, self.derive_calls, self.sleeps = list(outcomes), list(states), 0, []
+
+    def derive(self, *a, **kw):
+        self.derive_calls += 1
+        out = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    def state(self):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def run(self, monkeypatch, **kw):
+        monkeypatch.setattr(hs, "derive", self.derive)
+        return hs.derive_stable(PERSONAS, git_state=self.state, sleep=self.sleeps.append, **kw)
+
+
+TORN = hs.SubscriptionError("host-substrate: written owner contract digest 'sha256:9435' != canonical sha256:be11")
+
+
+def test_derive_stable_retries_when_head_moved_mid_run(monkeypatch):
+    f = _Flux([TORN, ("ok",)], [("A", False), ("B", False), ("B", False), ("B", False)])
+    assert f.run(monkeypatch) == ("ok",)
+    assert f.derive_calls == 2 and f.sleeps == [1.0]
+
+
+def test_derive_stable_retries_while_index_lock_held(monkeypatch):
+    f = _Flux([TORN, ("ok",)], [("A", True), ("A", True), ("A", False), ("A", False)])
+    assert f.run(monkeypatch) == ("ok",)
+    assert f.derive_calls == 2
+
+
+def test_derive_stable_fails_at_once_on_stable_head(monkeypatch):
+    f = _Flux([TORN], [("A", False)])
+    with pytest.raises(hs.SubscriptionError, match="written owner contract digest"):
+        f.run(monkeypatch)
+    assert f.derive_calls == 1 and f.sleeps == []
+
+
+def test_derive_stable_bounded_when_always_in_flux(monkeypatch):
+    seq = [(str(i), False) for i in range(100)]
+    f = _Flux([TORN], seq)
+    with pytest.raises(hs.SubscriptionError):
+        f.run(monkeypatch)
+    assert f.derive_calls == 3 and len(f.sleeps) == 2
+
+
+def test_derive_stable_unreadable_git_state_is_stable(monkeypatch):
+    f = _Flux([TORN], [None])
+    with pytest.raises(hs.SubscriptionError):
+        f.run(monkeypatch)
+    assert f.derive_calls == 1 and f.sleeps == []
+
+
+def test_git_state_reader_uses_git_path_for_lock(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                    "--allow-empty", "-m", "x"], check=True)
+    read = hs._git_state_reader(repo)
+    head, locked = read()
+    assert len(head) == 40 and locked is False
+    (repo / ".git" / "index.lock").write_text("")
+    assert read()[1] is True
+    assert hs._git_state_reader(tmp_path / "nope")() is None

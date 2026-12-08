@@ -8,6 +8,7 @@ import ast
 from datetime import datetime, timezone
 import importlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -35,6 +36,8 @@ SUPPORTED_SCHEMA_KEYWORDS = frozenset(
         "if",
         "items",
         "minItems",
+        "minimum",
+        "pattern",
         "minLength",
         "oneOf",
         "properties",
@@ -107,6 +110,10 @@ def _schema_subset_errors(schema: dict, instance: object, *, root_schema: dict, 
         errors.append(f"{path}: enum")
     if isinstance(instance, str) and "minLength" in schema and len(instance) < schema["minLength"]:
         errors.append(f"{path}: minLength")
+    if isinstance(instance, str) and "pattern" in schema and not re.search(schema["pattern"], instance):
+        errors.append(f"{path}: pattern")
+    if type(instance) in (int, float) and "minimum" in schema and instance < schema["minimum"]:
+        errors.append(f"{path}: minimum")
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
             errors.append(f"{path}: minItems")
@@ -1173,7 +1180,7 @@ class RepositoryEvidenceTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     _schema_subset_errors({"$ref": bad_ref}, {}, root_schema=schema)
         with self.assertRaises(AssertionError):
-            _schema_subset_errors({"pattern": "x"}, "x", root_schema=schema)
+            _schema_subset_errors({"maxLength": 1}, "x", root_schema=schema)
 
     def test_root_collections_make_every_specialized_record_reachable(self) -> None:
         contract = self._contract()

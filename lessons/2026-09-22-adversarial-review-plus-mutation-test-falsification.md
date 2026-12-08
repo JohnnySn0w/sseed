@@ -50,7 +50,7 @@ The critical piece is that **each fix's mutation-test-falsification evidence goe
 
 ## Related
 
-- `feedback_isolating_test_before_root_cause_claim.md` (per-user pin) — the mutation-test-falsification step is the same-shape discipline applied to fixes rather than root-cause claims: prove the fix is non-vacuous before shipping.
+- The isolating-test rule (`2026-07-28-name-the-other-hypothesis-before-asserting-a-state.md`): the mutation-test-falsification step is the same-shape discipline applied to fixes rather than root-cause claims: prove the fix is non-vacuous before shipping.
 - `bugs/model-family-prefix-predicate-defaults-unknown-id-to-unsafe-branch.md` — T-3543 artisan find, codified as a reusable-gotcha bug.
 - [[ORG-065]] clause-level obligation identity (`ADR-NNN#E1.C1` form; built under T-2842): the closure-validation gate framework this discipline strengthens.
 - `architecture/engineering-practices/2026-09-06-mutation-testing-gate.md` (Amendment J) + `tools/mutation_gate.py`: the standing home of the mutation-test half of this lesson. This lesson's genuinely new content is the adversarial-reviewer brief.

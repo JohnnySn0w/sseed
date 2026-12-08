@@ -94,7 +94,7 @@ systemctl --user restart pantheon-runtime-controller@<persona>.service
 
 ## Class B — Periodic-coverage audit
 
-**Purpose:** prove every periodic (weekly / monthly / cron-scheduled) that ran under bespoke still fires under HC. **Governed by the verification-window discipline** (see [`feedback_verification_window_must_span_mechanism_lifetime`](../../../memory/) memory pin): a "last-fired within period" observation only proves the periodic works IF the substrate has been in place ≥ that period. Below the substrate age threshold, absence of last-fire proves nothing.
+**Purpose:** prove every periodic (weekly / monthly / cron-scheduled) that ran under bespoke still fires under HC. **Governed by the verification-window discipline**: a "last-fired within period" observation only proves the periodic works IF the substrate has been in place ≥ that period. Below the substrate age threshold, absence of last-fire proves nothing.
 
 ### B1. Timer inventory sweep
 
@@ -178,7 +178,7 @@ For classes whose verification-window exceeds current session (Class B weekly/mo
 - **Arc source:** T-2953 (HC cutover arc — the source of this test series)
 - **Preflight mechanism:** T-2984 (seat-maintenance-mode)
 - **Verifier templates:** T-3022 (weekly), T-3023 (monthly)
-- **Verification-window rule:** memory pin `feedback_verification_window_must_span_mechanism_lifetime`
+- **Verification-window rule:** the window must span the new substrate's lifetime; a periodic is proven only once the substrate has been in place for at least one full period AND its last fire falls inside it (Class B above).
 - **Feeds:** T-3030 (L1 install-completeness umbrella)
 - **Controller design:** ORG-068 §85-88 (stateless controller + mid-life restart-fixable)
 - **Manifest / bringup:** `sop/standard/adding-restart-capability-to-a-new-agent.md` (bespoke-path; HC-path variant TBD)

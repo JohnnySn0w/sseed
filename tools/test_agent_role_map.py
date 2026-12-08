@@ -416,5 +416,55 @@ class LedgerIdentityTest(unittest.TestCase):
         self.assertFalse(m.ledger_entry_by({"agent": ""}, "artisan"))
 
 
+class ClaudeFleetAccountsTests(unittest.TestCase):
+    """T-7604: Claude-harness subset of fleet_accounts()."""
+
+    def test_includes_claude_seats_and_bridge(self):
+        got = m.claude_fleet_accounts()
+        for a in ("claude", "agent-specialist", "agent-recovery", "agent_secondhead",
+                  "agent_sub1", "agent_sub2", "agent_herald"):
+            self.assertIn(a, got)
+
+    def test_excludes_codex_harness_and_is_subset_sorted(self):
+        got = m.claude_fleet_accounts()
+        self.assertNotIn("codex", got)
+        self.assertNotIn("codex-fallback", got)
+        self.assertTrue(set(got) <= set(m.fleet_accounts()))
+        self.assertEqual(list(got), sorted(got))
+
+    def test_fallback_excludes_codex_and_reports_reason(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            bad = pathlib.Path(d) / "instance.yaml"
+            bad.write_text("not: [valid")
+            got, reason = m._load_claude_accounts(bad)
+        self.assertTrue(reason)
+        self.assertNotIn("codex", got)
+        self.assertIn("claude", got)
+
+    def test_fallback_warns_on_stderr_at_call_time(self):
+        err = io.StringIO()
+        with mock.patch.object(m, "_CLAUDE_ACCOUNTS_FALLBACK_REASON", "boom"), \
+             contextlib.redirect_stderr(err):
+            m.claude_fleet_accounts()
+        self.assertIn("FALLBACK", err.getvalue())
+        self.assertIn("boom", err.getvalue())
+
+    def test_no_warning_when_manifest_used(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m.claude_fleet_accounts()
+        self.assertEqual(err.getvalue(), "")
+
+    def test_harness_default_read_from_manifest(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "instance.yaml"
+            f.write_text("instance:\n  harness_default: codex\nroles:\n"
+                         "  a: {account: x, persona: px}\n"
+                         "  b: {account: y, persona: py, harness: claude-code}\n")
+            self.assertEqual(m._load_claude_accounts(f), (frozenset({"y"}), None))
+
+
 if __name__ == "__main__":
     unittest.main()

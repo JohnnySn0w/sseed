@@ -933,13 +933,27 @@ class ServiceBringupObserveParityTests(unittest.TestCase):
         # D-Bus type contract: both are uint32 on the Service interface. user_bus imports
         # dbus lazily, so its table is always checked; the fake imports dbus at module
         # level, so its half runs only where dbus-python is installed (not CI's tools job).
-        import importlib.util
-
         from tools.host_control.executor import user_bus
 
         self.assertEqual(user_bus.PROPERTY_INTERFACES["NRestarts"], user_bus.SERVICE_INTERFACE)
         self.assertEqual(user_bus.PROPERTY_INTERFACES["NRestarts"], user_bus.PROPERTY_INTERFACES["MainPID"])
-        if importlib.util.find_spec("dbus") is None:
+        try:
+            import dbus
+            import dbus.bus
+            import dbus.exceptions
+            import dbus.mainloop.glib
+            import dbus.service
+            from gi.repository import GLib
+
+            for name in ("Array", "Boolean", "ByteArray", "Int32", "ObjectPath", "String", "Struct", "UInt32", "UInt64"):
+                getattr(dbus, name)
+            getattr(dbus.bus, "BusConnection")
+            getattr(dbus.exceptions, "DBusException")
+            getattr(dbus.mainloop.glib, "DBusGMainLoop")
+            for name in ("BusName", "Object", "method"):
+                getattr(dbus.service, name)
+            getattr(GLib, "MainLoop")
+        except (AttributeError, ImportError):
             return
         from tools import _host_control_fake_systemd1 as fake
 

@@ -65,6 +65,9 @@ SEAT_CORE_TEMPLATES = (
     # T-6356: the per-seat checkout sync pair (every seat)
     "tools/systemd/pantheon-checkout-sync@.service",
     "tools/systemd/pantheon-checkout-sync@.timer",
+    # T-7696: the per-seat temporary-override reaper pair (every seat)
+    "tools/systemd/pantheon-temp-override-reap@.service",
+    "tools/systemd/pantheon-temp-override-reap@.timer",
 )
 # T-2917 5d.3: widened by mailbox.probe (the capability flip)
 IMPLEMENTED = frozenset(("diagnostics.read", "files.seat_root", "mailbox.probe"))

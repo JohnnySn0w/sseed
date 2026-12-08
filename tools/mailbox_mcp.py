@@ -134,7 +134,9 @@ _KNOWN_RECIPIENTS: frozenset[str] = frozenset(
     {"orchestrator", "specialist", "recovery", "archivist", "mason", "artisan", "codex",
      # T-4884 B6: Watchman (codex-fallback) reports to Recovery by mailbox (design §6),
      # so it must be addressable both ways.
-     "watchman"}
+     "watchman",
+     # T-7517: Herald, the Bridge (claude seat; mailbox + its own Telegram bot since T-7577).
+     "herald"}
 )
 
 # Registry personas deliberately NOT addressable through this MCP, with reasons.

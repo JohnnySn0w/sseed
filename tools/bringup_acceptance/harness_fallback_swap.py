@@ -882,10 +882,13 @@ def _assert_disposable_tmux_context(context: "rc.TmuxRuntimeContext | None") -> 
         )
 
 
-def _new_disposable_tmux_context(run_id: str) -> rc.TmuxRuntimeContext:
+def _new_disposable_tmux_context(
+    run_id: str, *, disposable_stand_in: bool = False,
+) -> rc.TmuxRuntimeContext:
     context = rc.TmuxRuntimeContext(
         socket=f"{_LIVE_KICK_SOCKET_PREFIX}{run_id}",
         scope_unit=f"{_LIVE_KICK_SCOPE_PREFIX}{run_id}.scope",
+        disposable_stand_in=disposable_stand_in,
     )
     _assert_disposable_tmux_context(context)
     return context
@@ -1086,7 +1089,14 @@ def run_live_kick_lands_executes(
         executable_override=resolved_target_executable, mailbox_hub=mailbox_hub,
     )
 
-    context = _new_disposable_tmux_context(run_id)
+    # Run-wide flag is safe even for a mixed real-cli/stand-in run: any run with a
+    # stand-in leg is tagged mode=stand-in and its kick status is always
+    # "deferred" (kick_lands_executes_status), so real-cli evidence never comes
+    # from a mixed run.
+    context = _new_disposable_tmux_context(
+        run_id,
+        disposable_stand_in=current_executable is None or target_executable is None,
+    )
     message_id = f"live-kick-{run_id}"
     drain_id = rc.new_drain_id()
     events: list[str] = []
@@ -1096,7 +1106,13 @@ def run_live_kick_lands_executes(
     pending_error: BaseException | None = None
 
     try:
-        guard = _codex_config_guard(current, target)
+        guard = _codex_config_guard(
+            current, target,
+            stand_in_bindings=tuple(
+                b for b, exe in ((current, current_executable), (target, target_executable))
+                if exe is None
+            ),
+        )
         if guard is not None:
             guard.__enter__()
         with _disposable_chronicle_env(chronicle_root):
@@ -1193,7 +1209,9 @@ def run_live_kick_lands_executes(
             raise HardStop(f"live kick driver left residue: {'; '.join(residue)}")
 
 
-def _codex_config_guard(*bindings: Any) -> ReversibleAcceptanceConfigGuard | None:
+def _codex_config_guard(
+    *bindings: Any, stand_in_bindings: tuple[Any, ...] = (),
+) -> ReversibleAcceptanceConfigGuard | None:
     """Guard the codex config seeding of whichever bindings run codex.
 
     Both bindings come from one fixture manifest, so a codex leg always seeds
@@ -1204,7 +1222,10 @@ def _codex_config_guard(*bindings: Any) -> ReversibleAcceptanceConfigGuard | Non
     for binding in bindings:
         if persona_bringup.normalize_harness(binding.selected_harness) != "codex":
             continue
-        adapter = persona_bringup.build_adapter(binding, harness_home=binding.account_home)
+        adapter = persona_bringup.build_adapter(
+            binding, harness_home=binding.account_home,
+            disposable_stand_in=any(binding is b for b in stand_in_bindings),
+        )
         spec = adapter.build_interactive_launch(binding.controller.tmux, cwd=binding.launch_cwd)
         pairs.add((binding.account_home / ".codex", Path(spec.cwd)))
     if not pairs:

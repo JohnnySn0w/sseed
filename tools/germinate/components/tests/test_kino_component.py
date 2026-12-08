@@ -22,6 +22,7 @@ from tools.germinate.engine import invariant_digest as ID
 from tools.germinate.engine.executor import EngineRefusal
 from tools.germinate.engine.tests import helpers as H
 from tools.germinate.registry.contract_digest import compute_contract_digest
+from tools.germinate.registry.tests.open_ticket import assert_open_ticket
 from tools.germinate.registry.repin import repin
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -391,9 +392,11 @@ def test_real_list_is_draft_and_bound_to_the_verify_leg():
     assert row["contract"]["repo"] == "pantheon-config" and row["contract"]["module"] == "tools/germinate/components/kino.yaml"
     assert row["contract_adoption"] == "not_adopted"
     cov = row["legacy_coverage"]
-    assert cov["health"]["status"] == "partial" and cov["health"]["ticket"] == "T-6635"
+    assert cov["health"]["status"] == "partial"
+    assert_open_ticket(REPO_ROOT, cov["health"]["ticket"])
     assert cov["remove"]["status"] == "missing" and "disable" in cov["remove"]["gap"]
-    assert all(cov[leg]["ticket"] == "T-5104" for leg in ("install", "configure", "update", "remove"))
+    lifecycle = {assert_open_ticket(REPO_ROOT, cov[leg]["ticket"]) for leg in ("install", "configure", "update", "remove")}
+    assert len(lifecycle) == 1  # one shared owner (T-6804: property, not a literal id)
 
 
 def test_no_new_sudo_surface_in_the_component_files():

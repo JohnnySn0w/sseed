@@ -994,7 +994,7 @@ class QueueAwareOptInConfigTest(unittest.TestCase):
 
     def test_only_seats_are_opted_in(self):
         opted = {a for a, c in kg.AGENT_PANE.items() if c.get("queue_aware_backoff")}
-        self.assertEqual(opted, {"mason", "artisan", "codex", "watchman"},
+        self.assertEqual(opted, {"mason", "artisan", "codex", "watchman", "herald"},
                          "Codex seats need the same queue-aware anti-park bound; widening "
                          "the floor to orchestrator/specialist/recovery remains a separate decision")
 
@@ -2095,6 +2095,154 @@ class TransitionPhaseReaderTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "[]")
 
+
+class DraftRecoveryT7868Test(unittest.TestCase):
+    """T-7868: log IDLE + a claude composer holding a draft. OUR nudge: one verified
+    re-submit per episode. NOT ours: never Enter; ONE escalation after the bound."""
+
+    FIX = Path(__file__).parent / "fixtures" / "t7868" / "herald_collapsed_composer_20261207.txt"
+    T0 = 1_800_000_000
+    _inject, _cap, _run = (LogIdleSourceTest._inject, LogIdleSourceTest._cap, LogIdleSourceTest._run)
+
+    def setUp(self):
+        LogIdleSourceTest.setUp(self)
+        self.ours = self.FIX.read_text(encoding="utf-8")
+        self.foreign = "\n".join(["✻ Brewed for 18s", "─" * 80, "❯ a human is typing here", "─" * 80,
+                                  "  ⏵⏵ bypass permissions on (shift+tab to cycle)"])
+
+    def _tick(self, agent, pane, dt, **kw):
+        def resubmit(pt, prompt, **k):
+            self.injected.append((pt, prompt, k))
+            return True
+        return self._run(agent, _reading(_hi.Verdict.IDLE, harness="claude-code"), pane,
+                         now_ts=self.T0 + dt, adaptive=False, do_resubmit=resubmit, **kw)
+
+    def test_our_own_draft_is_resubmitted_once_per_episode(self):
+        for dt in (0, 900, 1500):
+            self._tick("recovery", self.ours, dt, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(len(self.injected), 1)
+        self.assertEqual(self.injected[0][1], kg.DEFAULT_PROMPT)
+        self.assertEqual(self.mails, [])
+        # re-submit did not help: still held past the bound -> ONE escalation, no 2nd Enter
+        for dt in (1800, 2700, 3600):
+            self._tick("recovery", self.ours, dt, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(len(self.injected), 1)
+        self.assertEqual(len(self.mails), 1)
+
+    def test_our_own_draft_uses_the_prompt_passed_for_the_agent(self):
+        import textwrap
+        custom = ("custom nudge for this one seat, distinctive and long enough to wrap " * 8).strip()
+        body = ["  " + ln for ln in textwrap.wrap(custom, 76)[-7:]]
+        pane = "\n".join(["✻ Brewed for 18s", "─── ↑ 3 more " + "─" * 60] + body
+                         + ["", "─" * 80, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"])
+        self._tick("recovery", pane, 0, prompt=custom)
+        self.assertEqual([i[1] for i in self.injected], [custom])
+        # and the default prompt does NOT claim that draft
+        self.injected.clear()
+        self._tick("recovery", pane, 5000)
+        self.assertEqual(self.injected, [])
+
+    def test_foreign_draft_never_gets_enter_and_escalates_once(self):
+        for dt in (0, 900, 1700):
+            self._tick("recovery", self.foreign, dt)
+        self.assertEqual((self.injected, self.mails), ([], []))
+        for dt in (1800, 2700, 3600):
+            self._tick("recovery", self.foreign, dt)
+        self.assertEqual(self.injected, [])
+        self.assertEqual(len(self.mails), 1)
+
+    def test_episode_resets_when_the_composer_clears(self):
+        self._tick("recovery", self.ours, 0, prompt=kg.DEFAULT_PROMPT)
+        empty = "\n".join(["✻ Brewed for 18s", "─" * 80, "❯ ", "─" * 80,
+                           "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+                           "  ? for shortcuts"])
+        self._tick("recovery", empty, 900)
+        self.injected.clear()
+        self._tick("recovery", self.ours, 1800, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(len(self.injected), 1)
+
+    def test_codex_path_unchanged(self):
+        rc, out = self._run("watchman", _reading(_hi.Verdict.IDLE), _CODEX_IDLE_PANE + _CODEX_UPDATE_MODAL)
+        self.assertIn("pane not injectable", out)
+        self.assertEqual(self.injected, [])
+
+
+class DraftRecoveryReboundT7868Test(DraftRecoveryT7868Test):
+    """Rebound #2661: foreign paste / appended human text never get Enter; the claim is
+    persisted BEFORE the Enter; resubmit_draft's Enter is guarded."""
+
+    def test_foreign_paste_sentinel_never_gets_enter(self):
+        pane = "\n".join(["✻ done", "─" * 80, "❯ [Pasted text #1 +30 lines]", "─" * 80,
+                          "  ⏵⏵ bypass permissions on (shift+tab to cycle)"])
+        for dt in (0, 900):
+            self._tick("recovery", pane, dt, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(self.injected, [])
+
+    def test_our_nudge_plus_typed_text_never_gets_enter(self):
+        pane = self.ours.replace("  through repos to tidy them up.\n",
+                                 "  through repos to tidy them up.\n  and my half typed thought\n")
+        self._tick("recovery", pane, 0, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(self.injected, [])
+
+    def test_claim_persisted_before_enter_survives_a_kill(self):
+        calls = []
+
+        def dying(pt, prompt, **k):
+            calls.append(1)
+            raise SystemExit(1)  # killed mid-resubmit
+        with self.assertRaises(SystemExit):
+            self._run("recovery", _reading(_hi.Verdict.IDLE, harness="claude-code"), self.ours,
+                      now_ts=self.T0, adaptive=False, do_resubmit=dying, prompt=kg.DEFAULT_PROMPT)
+        self._tick("recovery", self.ours, 900, prompt=kg.DEFAULT_PROMPT)
+        self._tick("recovery", self.ours, 1800, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.injected, [])  # no second Enter after the killed one
+
+    def test_unwritable_claim_sends_no_enter(self):
+        with mock.patch.object(kg, "write_state", lambda *a, **k: None):
+            self._tick("recovery", self.ours, 0, prompt=kg.DEFAULT_PROMPT)
+        self.assertEqual(self.injected, [])
+
+
+class ResubmitDraftGuardT7868Test(unittest.TestCase):
+    FIX = Path(__file__).parent / "fixtures" / "t7868" / "herald_collapsed_composer_20261207.txt"
+
+    def setUp(self):
+        self.pane = self.FIX.read_text(encoding="utf-8")
+        self.enters = []
+
+    def _go(self, caps, in_mode="0"):
+        seq = list(caps)
+
+        def capture(_p):
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+        with mock.patch("time.sleep", lambda *_: None):
+            return kg.resubmit_draft("agent_herald-main:0", kg.DEFAULT_PROMPT, capture=capture,
+                                     in_mode=lambda _p: in_mode,
+                                     enter=lambda p: self.enters.append(p) or True)
+
+    def test_guards_pass_and_enter_sent_when_clean(self):
+        cleared = "\n".join(["✻ done", "─" * 80, "❯ ", "─" * 80, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"])
+        self.assertTrue(self._go([self.pane, self.pane, cleared]))
+        self.assertEqual(len(self.enters), 1)
+
+    def test_dialog_between_capture_and_enter_sends_nothing(self):
+        dialog = self.pane + "\n  Enter to confirm · Esc to cancel\n"
+        self.assertFalse(self._go([self.pane, dialog]))
+        self.assertEqual(self.enters, [])
+
+    def test_copy_mode_sends_nothing(self):
+        self.assertFalse(self._go([self.pane], in_mode="1"))
+        self.assertEqual(self.enters, [])
+
+    def test_unknown_pane_mode_sends_nothing(self):
+        self.assertFalse(self._go([self.pane], in_mode=None))
+        self.assertEqual(self.enters, [])
+
+    def test_busy_pane_sends_nothing(self):
+        busy = self.pane + "\n  ✻ Working… (3s · esc to interrupt)\n"
+        self.assertFalse(self._go([self.pane, busy]))
+        self.assertEqual(self.enters, [])
 
 
 if __name__ == "__main__":

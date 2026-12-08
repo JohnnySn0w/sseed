@@ -183,7 +183,7 @@ class RunTest(unittest.TestCase):
         # exceptions -- the fail-open contract lives specifically at the
         # `__main__` catch-all (exercised end-to-end by the subprocess tests
         # below, e.g. test_unreadable_teams_root_still_exits_zero).
-        self._mk_team_dir("00000000", config_mtime=self.stale)
+        self._mk_team_dir("aaaaaaaa", config_mtime=self.stale)
         with mock.patch.object(pst, "find_stale_dirs", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
                 pst.run(self.teams_root, self.projects_root, "e60969bd", 6.0, dry_run=False)

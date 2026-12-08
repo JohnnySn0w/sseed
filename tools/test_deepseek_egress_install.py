@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from tools import deepseek_egress_install as installer_mod
 from tools.deepseek_egress_firewall import render_firewall
 from tools.deepseek_egress_install import InstallError, Installer, _cert_source, main
 from tools.deepseek_egress_proxy import ProxyPolicy
+from tools.deepseek_runtime_install import PYTHON_RUNTIME
 
 
 def _policy() -> ProxyPolicy:
@@ -100,6 +103,14 @@ def _certs() -> dict[str, bytes]:
 UFW4 = b"""# minimal fixture from /usr/share/ufw/iptables/before.rules sha256=d63bc8bb2df0d20909267b7b40cb5cc187baba6e0baf95bbf71ac14f92df8e6c\n*filter\n:ufw-before-output - [0:0]\n-A ufw-before-output -o lo -j ACCEPT\n-A ufw-before-output -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\nCOMMIT\n"""
 UFW6 = b"""# minimal fixture from /usr/share/ufw/iptables/before6.rules sha256=e31099b46c2ae40afa92e90dbe5d575c438327e1a4374355872f5eb37db3307b\n*filter\n:ufw6-before-output - [0:0]\n-A ufw6-before-output -o lo -j ACCEPT\n-A ufw6-before-output -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\nCOMMIT\n"""
 
+SOURCE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+SOURCE_ENTRYPOINTS = (
+    "tools/deepseek_egress_proxy.py",
+    "tools/deepseek_egress_firewall_verify.py",
+    "tools/deepseek_seat_watcher.py",
+)
+SOURCE_UNIT_FILES = (*SOURCE_ENTRYPOINTS, "instance.yaml", "harness/hermes/config.defaults.yaml")
+
 
 def _seed_ufw(root: Path) -> None:
     directory = root / "etc/ufw"
@@ -108,9 +119,106 @@ def _seed_ufw(root: Path) -> None:
     (directory / "before6.rules").write_bytes(UFW6)
 
 
+def _seed_g1(root: Path, *, real_source: bool = False, commit: str = SOURCE_COMMIT) -> None:
+    source = root / "opt/pantheon/deepseek-seat/source" / commit
+    if real_source:
+        repository = Path(__file__).resolve().parents[1]
+        shutil.copytree(
+            repository / "tools",
+            source / "tools",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (source / "harness/hermes").mkdir(parents=True)
+        shutil.copy2(repository / "instance.yaml", source / "instance.yaml")
+        shutil.copy2(
+            repository / "harness/hermes/config.defaults.yaml",
+            source / "harness/hermes/config.defaults.yaml",
+        )
+    else:
+        for relative in SOURCE_UNIT_FILES:
+            path = source / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"#!/usr/bin/env python3\n" if relative.endswith(".py") else b"fixture: true\n")
+    for directory in (
+        root,
+        root / "opt",
+        root / "opt/pantheon",
+        root / "opt/pantheon/deepseek-seat",
+        root / "opt/pantheon/deepseek-seat/source",
+        source,
+    ):
+        directory.chmod(0o755)
+    for current, directories, files in os.walk(source):
+        Path(current).chmod(0o755)
+        for name in directories:
+            (Path(current) / name).chmod(0o755)
+        for name in files:
+            (Path(current) / name).chmod(0o444)
+    files = []
+    for path in sorted(value for value in source.rglob("*") if value.is_file()):
+        relative = path.relative_to(source).as_posix()
+        data = path.read_bytes()
+        files.append(
+            {
+                "target": f"/opt/pantheon/deepseek-seat/source/{commit}/{relative}",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "mode": "0444",
+            }
+        )
+    receipt = root / "var/lib/pantheon-deepseek-runtime/install-receipt.json"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(
+        json.dumps(
+            {
+                "schema": "pantheon-deepseek-runtime-install/v2",
+                "manifest_sha256": "1" * 64,
+                "source_commit": commit,
+                "skills_digest": "2" * 64,
+                "python_runtime": PYTHON_RUNTIME,
+                "files": files,
+                "directories": [f"/opt/pantheon/deepseek-seat/source/{commit}"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    receipt.chmod(0o400)
+
+
+def _tree_state(root: Path) -> dict[str, tuple[object, ...]]:
+    state: dict[str, tuple[object, ...]] = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        base = Path(current)
+        for name in sorted([*directories, *files]):
+            path = base / name
+            relative = path.relative_to(root).as_posix()
+            info = path.lstat()
+            mode = info.st_mode & 0o7777
+            if path.is_symlink():
+                state[relative] = ("symlink", os.readlink(path), mode, info.st_uid, info.st_gid)
+            elif path.is_dir():
+                state[relative] = ("directory", mode, info.st_uid, info.st_gid)
+            else:
+                state[relative] = ("regular", path.read_bytes(), mode, info.st_uid, info.st_gid)
+    return state
+
+
+def _new_installer(root: Path, policy: ProxyPolicy | None = None) -> Installer:
+    return Installer(
+        root,
+        policy or _policy(),
+        source_commit=SOURCE_COMMIT,
+        uid_lookup=_uids,
+        certificate_factory=_certs,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _captured_ufw_fixture(tmp_path: Path):
     _seed_ufw(tmp_path)
+    _seed_g1(tmp_path)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -149,7 +257,7 @@ def test_firewall_render_has_v4_v6_parity_and_only_proxy_seat_allowance():
 
 def test_installer_refuses_live_root_without_separate_flag():
     with pytest.raises(InstallError):
-        Installer(Path("/"), _policy(), uid_lookup=_uids, certificate_factory=_certs)
+        Installer(Path("/"), _policy(), source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=_certs)
 
 
 def test_install_is_deterministic_idempotent_and_preserves_valid_certificates(tmp_path: Path):
@@ -159,7 +267,7 @@ def test_install_is_deterministic_idempotent_and_preserves_valid_certificates(tm
         calls.append(1)
         return _certs()
 
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=certs)
+    installer = Installer(tmp_path, _policy(), source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=certs)
     first = installer.install()
     snapshot = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     second = installer.install()
@@ -176,12 +284,12 @@ def test_update_changes_policy_bound_artifacts_but_preserves_certificates(tmp_pa
         return _certs()
 
     first_policy = _policy()
-    Installer(tmp_path, first_policy, uid_lookup=_uids, certificate_factory=certs).install()
+    Installer(tmp_path, first_policy, source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=certs).install()
     cert_before = (tmp_path / "etc/pantheon/deepseek-egress/proxy-cert.pem").read_bytes()
     raw = first_policy.as_mapping()
     raw["limits"]["response_body_bytes"] = 2 * 1024 * 1024
     second_policy = ProxyPolicy.from_mapping(raw)
-    receipt = Installer(tmp_path, second_policy, uid_lookup=_uids, certificate_factory=certs).install()
+    receipt = Installer(tmp_path, second_policy, source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=certs).install()
     assert receipt.policy_digest == second_policy.digest != first_policy.digest
     assert (tmp_path / "etc/pantheon/deepseek-egress/proxy-cert.pem").read_bytes() == cert_before
     assert calls == [1]
@@ -191,7 +299,7 @@ def test_install_rollback_restores_every_prior_byte_after_nth_write_failure(tmp_
     hosts = tmp_path / "etc/hosts"
     hosts.parent.mkdir(parents=True, exist_ok=True)
     hosts.write_bytes(b"127.0.0.1 localhost\n")
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     before = hosts.read_bytes()
     with pytest.raises(InstallError):
         installer.install(fail_after_write=3)
@@ -208,8 +316,9 @@ def test_nth_write_failure_rolls_back_each_transaction_boundary(tmp_path: Path):
         hosts.write_bytes(b"127.0.0.1 localhost\n")
         unrelated = root / "etc/unrelated"
         unrelated.write_bytes(b"preserve-exactly\n")
+        _seed_g1(root)
         before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-        installer = Installer(root, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+        installer = _new_installer(root)
         with pytest.raises(InstallError):
             installer.install(fail_after_write=failure)
         after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -220,7 +329,7 @@ def test_remove_is_owned_only_and_repeated_remove_is_clean(tmp_path: Path):
     foreign = tmp_path / "etc/foreign.conf"
     foreign.parent.mkdir(parents=True, exist_ok=True)
     foreign.write_text("keep\n", encoding="utf-8")
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     installer.install()
     assert installer.remove() is True
     assert installer.remove() is False
@@ -233,7 +342,7 @@ def test_symlink_or_foreign_marker_is_refused_without_mutation(tmp_path: Path):
     target = tmp_path / "outside"
     target.write_text("untouched", encoding="utf-8")
     policy_path.symlink_to(target)
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     with pytest.raises(InstallError):
         installer.install()
     assert target.read_text(encoding="utf-8") == "untouched"
@@ -260,7 +369,7 @@ def test_every_owned_target_refuses_symlink_or_nonregular(tmp_path: Path, relati
         path.symlink_to(target)
     else:
         path.mkdir()
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     with pytest.raises(InstallError):
         installer.install()
     assert target.read_bytes() == b"outside\n"
@@ -270,7 +379,7 @@ def test_foreign_marker_and_stale_receipt_refuse_without_overwrite(tmp_path: Pat
     hosts = tmp_path / "etc/hosts"
     hosts.parent.mkdir(parents=True, exist_ok=True)
     hosts.write_text("# P-DEEPSEEK-EGRESS-BEGIN foreign\n127.0.0.1 attacker.invalid\n# P-DEEPSEEK-EGRESS-END foreign\n", encoding="ascii")
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     before = hosts.read_bytes()
     with pytest.raises(InstallError):
         installer.install()
@@ -292,24 +401,24 @@ def test_foreign_marker_and_stale_receipt_refuse_without_overwrite(tmp_path: Pat
 
 
 def test_receipt_is_value_free_and_hashes_random_certificate_material(tmp_path: Path):
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     receipt = installer.install()
     raw = (tmp_path / "var/lib/pantheon-deepseek-egress/install-receipt.json").read_text(encoding="utf-8")
     assert "TEST KEY" not in raw
     parsed = json.loads(raw)
     assert parsed["policy_digest"] == _policy().digest
-    assert parsed["files"]["/etc/pantheon/deepseek-egress/proxy-key.pem"]["sha256"]
+    assert parsed["objects"]["/etc/pantheon/deepseek-egress/proxy-key.pem"]["sha256"]
     assert stat_mode(tmp_path / "etc/pantheon/deepseek-egress/proxy-key.pem") == 0o400
 
 
 def test_units_wire_loadcredential_and_shared_fail_closed_launch_gate(tmp_path: Path):
-    Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs).install()
+    _new_installer(tmp_path).install()
     unit = (tmp_path / "etc/systemd/system/pantheon-deepseek-egress-proxy.service").read_text()
     dropin = (tmp_path / "home/deepseek-fallback/.config/systemd/user/pantheon-runtime-controller@.service.d/egress.conf").read_text()
     assert "LoadCredential=provider-key:" in unit
     assert "Environment=DEEPSEEK_API_KEY=" not in unit
     assert "--credential ${CREDENTIALS_DIRECTORY}/provider-key" in unit
-    assert "ExecStartPre=/usr/bin/python3 /opt/pantheon/tools/deepseek_egress_proxy.py gate" in dropin
+    assert "ExecStartPre=/usr/bin/python3 /opt/pantheon/deepseek-seat/source/current/tools/deepseek_egress_proxy.py gate" in dropin
     assert "--policy /etc/pantheon/deepseek-egress/policy.json" in dropin
     assert "--ca /etc/pantheon/deepseek-egress/ca.pem" in dropin
     assert "LoadCredential=proxy-cert:/etc/pantheon/deepseek-egress/proxy-cert.pem" in unit
@@ -336,7 +445,7 @@ def test_units_wire_loadcredential_and_shared_fail_closed_launch_gate(tmp_path: 
 
 
 def test_installed_units_are_byte_exact_committed_templates(tmp_path: Path):
-    Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs).install()
+    _new_installer(tmp_path).install()
     repo_templates = Path(__file__).parents[1] / "harness/hermes/systemd"
     for name in (
         "pantheon-deepseek-egress-proxy.service",
@@ -347,7 +456,7 @@ def test_installed_units_are_byte_exact_committed_templates(tmp_path: Path):
 
 
 def test_firewall_health_runtime_contract_is_traversable_by_unrelated_uid(tmp_path: Path):
-    Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs).install()
+    _new_installer(tmp_path).install()
     verifier = (tmp_path / "etc/systemd/system/pantheon-deepseek-egress-firewall-verify.service").read_text()
     assert "RuntimeDirectoryMode=0755" in verifier
     # A root-owned 0755 directory and 0444 state leave no owner/group-only
@@ -359,7 +468,7 @@ def test_firewall_health_runtime_contract_is_traversable_by_unrelated_uid(tmp_pa
 
 
 def test_installer_edits_actual_ufw_files_and_remove_preserves_foreign_bytes(tmp_path: Path):
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     installer.install()
     v4 = (tmp_path / "etc/ufw/before.rules").read_bytes()
     v6 = (tmp_path / "etc/ufw/before6.rules").read_bytes()
@@ -378,7 +487,7 @@ def test_installer_edits_actual_ufw_files_and_remove_preserves_foreign_bytes(tmp
     [
         ("etc/pantheon", "etc/pantheon/deepseek-egress/policy.json"),
         ("home/deepseek-fallback", "home/deepseek-fallback/.config/systemd/user/pantheon-runtime-controller@.service.d/egress.conf"),
-        ("var/lib", "var/lib/pantheon-deepseek-egress/install-receipt.json"),
+        ("var/lib/pantheon-deepseek-egress", "var/lib/pantheon-deepseek-egress/install-receipt.json"),
     ],
 )
 def test_intermediate_parent_symlink_refused_without_escape(tmp_path: Path, parent: str, managed: str):
@@ -388,23 +497,24 @@ def test_intermediate_parent_symlink_refused_without_escape(tmp_path: Path, pare
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(outside, target_is_directory=True)
     with pytest.raises(InstallError):
-        Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs).install()
+        _new_installer(tmp_path).install()
     assert not (outside / Path(managed).name).exists()
 
 
 @pytest.mark.parametrize("uids", [{"deepseek-fallback": 0, "pantheon-deepseek-proxy": 2}, {"deepseek-fallback": 2, "pantheon-deepseek-proxy": 2}, {"deepseek-fallback": -1, "pantheon-deepseek-proxy": 3}])
 def test_uid_pair_must_be_positive_nonroot_and_distinct(tmp_path: Path, uids: dict[str, int]):
     with pytest.raises(InstallError):
-        Installer(tmp_path, _policy(), uid_lookup=uids.__getitem__, certificate_factory=_certs).install()
+        Installer(tmp_path, _policy(), source_commit=SOURCE_COMMIT, uid_lookup=uids.__getitem__, certificate_factory=_certs).install()
 
 
 def test_unflagged_cli_refuses_without_writes(tmp_path: Path):
+    before = _tree_state(tmp_path)
     assert main([]) == 64
-    assert list(tmp_path.iterdir()) == [tmp_path / "etc"]
+    assert _tree_state(tmp_path) == before
 
 
 def test_post_install_unrelated_ufw_and_hosts_edits_survive_update_and_remove(tmp_path: Path):
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     installer.install()
     for relative, addition in (("etc/hosts", b"192.0.2.2 foreign.invalid\n"), ("etc/ufw/before.rules", b"# foreign-v4\n"), ("etc/ufw/before6.rules", b"# foreign-v6\n")):
         path = tmp_path / relative
@@ -419,7 +529,7 @@ def test_post_install_unrelated_ufw_and_hosts_edits_survive_update_and_remove(tm
 
 
 def test_remove_nth_failure_rolls_back_all_bytes(tmp_path: Path):
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     installer.install()
     before = {p.relative_to(tmp_path): (p.read_bytes(), p.stat().st_mode & 0o777) for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(InstallError):
@@ -459,7 +569,7 @@ def test_install_preflight_refuses_malformed_untrusted_wrong_host_and_mismatched
         root.mkdir()
         _seed_ufw(root)
         with pytest.raises(InstallError):
-            Installer(root, _policy(), uid_lookup=_uids, certificate_factory=lambda bundle=bundle: bundle).install()
+            Installer(root, _policy(), source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=lambda bundle=bundle: bundle).install()
         assert not (root / "var/lib/pantheon-deepseek-egress/install-receipt.json").exists()
 
 
@@ -472,18 +582,18 @@ def test_missing_openssl_fails_closed_at_installer_boundary(tmp_path: Path, monk
 
     monkeypatch.setattr(installer_mod.subprocess, "run", missing)
     with pytest.raises(InstallError, match="^certificate validator unavailable$"):
-        Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs).install()
+        _new_installer(tmp_path).install()
     assert not (tmp_path / "var/lib/pantheon-deepseek-egress/install-receipt.json").exists()
 
 
 def test_live_root_flag_requires_root_euid():
     if os.geteuid() != 0:
         with pytest.raises(InstallError):
-            Installer(Path("/"), _policy(), uid_lookup=_uids, certificate_factory=_certs, allow_live_root=True)
+            Installer(Path("/"), _policy(), source_commit=SOURCE_COMMIT, uid_lookup=_uids, certificate_factory=_certs, allow_live_root=True)
 
 
 def test_parent_owner_policy_never_allows_seat_uid_below_etc_or_var(tmp_path: Path):
-    installer = Installer(tmp_path, _policy(), uid_lookup=_uids, certificate_factory=_certs)
+    installer = _new_installer(tmp_path)
     assert installer._parent_owner_allowed("home/deepseek-fallback", 2101)
     assert not installer._parent_owner_allowed("etc/pantheon", 2101)
     assert not installer._parent_owner_allowed("var/lib", 2101)
@@ -497,5 +607,237 @@ def test_committed_policy_is_canonical_and_matches_installed_bytes(tmp_path: Pat
     source = Path(__file__).resolve().parents[1] / "harness/hermes/deepseek-egress-policy.json"
     policy = ProxyPolicy.from_mapping(json.loads(source.read_text()))
     assert policy.as_mapping() == _policy().as_mapping()
-    Installer(tmp_path, policy, uid_lookup=_uids, certificate_factory=_certs).install()
+    _new_installer(tmp_path, policy).install()
     assert (tmp_path / "etc/pantheon/deepseek-egress/policy.json").read_bytes() == source.read_bytes()
+
+
+def _closed_inventory_paths() -> set[str]:
+    return {
+        "/etc/hosts",
+        "/etc/pantheon/deepseek-egress/ca.pem",
+        "/etc/pantheon/deepseek-egress/launch-gate.json",
+        "/etc/pantheon/deepseek-egress/policy.json",
+        "/etc/pantheon/deepseek-egress/proxy-cert.pem",
+        "/etc/pantheon/deepseek-egress/proxy-key.pem",
+        "/etc/pantheon/deepseek-egress/watcher-gate.json",
+        "/etc/systemd/system/pantheon-deepseek-egress-firewall-verify.service",
+        "/etc/systemd/system/pantheon-deepseek-egress-firewall-verify.timer",
+        "/etc/systemd/system/pantheon-deepseek-egress-proxy.service",
+        "/etc/systemd/system/pantheon-deepseek-seat-watcher@.service",
+        "/etc/systemd/system/pantheon-deepseek-seat-watcher@.timer",
+        "/etc/tmpfiles.d/pantheon-deepseek-seat.conf",
+        "/etc/ufw/before.rules",
+        "/etc/ufw/before6.rules",
+        "/home/deepseek-fallback/.config/systemd/user/pantheon-runtime-controller@.service.d/egress.conf",
+        "/opt/pantheon/deepseek-seat/source/current",
+        f"/opt/pantheon/deepseek-seat/source/{SOURCE_COMMIT}",
+        *{
+            f"/opt/pantheon/deepseek-seat/source/{SOURCE_COMMIT}/{relative}"
+            for relative in SOURCE_UNIT_FILES
+        },
+        "/var/lib/pantheon-deepseek-runtime/install-receipt.json",
+    }
+
+
+def test_direct_unit_python_entrypoints_import_from_unrelated_cwd(tmp_path: Path):
+    root = tmp_path / "deployed"
+    root.mkdir()
+    _seed_ufw(root)
+    _seed_g1(root, real_source=True)
+    _new_installer(root).install()
+    environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
+    environment["PYTHONSAFEPATH"] = "1"
+    for relative in SOURCE_ENTRYPOINTS:
+        entrypoint = root / "opt/pantheon/deepseek-seat/source/current" / relative
+        result = subprocess.run(
+            ["/usr/bin/python3", str(entrypoint), "--help"],
+            cwd="/",
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0, (relative, result.stderr[-1000:])
+
+
+def test_install_receipts_complete_deployment_closure(tmp_path: Path):
+    receipt = _new_installer(tmp_path).install()
+    assert set(receipt.files) == _closed_inventory_paths()
+    raw = json.loads(
+        (tmp_path / "var/lib/pantheon-deepseek-egress/install-receipt.json").read_text(encoding="ascii")
+    )
+    assert set(raw) == {"schema", "policy_digest", "source_commit", "runtime_receipt_sha256", "objects"}
+    assert raw["source_commit"] == SOURCE_COMMIT
+    assert set(raw["objects"]) == _closed_inventory_paths()
+    assert os.readlink(tmp_path / "opt/pantheon/deepseek-seat/source/current") == SOURCE_COMMIT
+
+
+def test_source_current_requires_exact_root_owned_read_only_commit_dir(tmp_path: Path):
+    source = tmp_path / "opt/pantheon/deepseek-seat/source" / SOURCE_COMMIT
+    source_parent = source.parent
+    source_parent.chmod(0o775)
+    with pytest.raises(InstallError):
+        _new_installer(tmp_path).install()
+    assert not (source_parent / "current").exists()
+    source_parent.chmod(0o755)
+
+    source.chmod(0o775)
+    with pytest.raises(InstallError):
+        _new_installer(tmp_path).install()
+    assert not (source.parent / "current").exists()
+
+    source.chmod(0o755)
+    entrypoint = source / SOURCE_ENTRYPOINTS[0]
+    entrypoint.chmod(0o644)
+    with pytest.raises(InstallError):
+        _new_installer(tmp_path).install()
+    entrypoint.chmod(0o444)
+
+    installer = _new_installer(tmp_path)
+    installer.owner_uid += 1
+    with pytest.raises(InstallError):
+        installer.install()
+
+    runtime_receipt = tmp_path / "var/lib/pantheon-deepseek-runtime/install-receipt.json"
+    runtime_receipt.chmod(0o600)
+    document = json.loads(runtime_receipt.read_text(encoding="ascii"))
+    document["files"] = document["files"][1:]
+    runtime_receipt.write_text(json.dumps(document), encoding="ascii")
+    runtime_receipt.chmod(0o400)
+    with pytest.raises(InstallError):
+        _new_installer(tmp_path).install()
+
+
+def test_install_is_idempotent_and_foreign_or_drifted_objects_refuse(tmp_path: Path):
+    installer = _new_installer(tmp_path)
+    installer.install()
+    before = _tree_state(tmp_path)
+    installer.install()
+    assert _tree_state(tmp_path) == before
+
+    tmpfiles = tmp_path / "etc/tmpfiles.d/pantheon-deepseek-seat.conf"
+    tmpfiles.chmod(0o600)
+    tmpfiles.write_bytes(b"foreign\n")
+    tmpfiles.chmod(0o444)
+    drifted = _tree_state(tmp_path)
+    with pytest.raises(InstallError):
+        installer.install()
+    assert _tree_state(tmp_path) == drifted
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    _seed_ufw(foreign)
+    _seed_g1(foreign)
+    current = foreign / "opt/pantheon/deepseek-seat/source/current"
+    current.symlink_to("attacker")
+    foreign_before = _tree_state(foreign)
+    with pytest.raises(InstallError):
+        _new_installer(foreign).install()
+    assert _tree_state(foreign) == foreign_before
+
+
+def test_runtime_interpreter_provenance_drift_refuses_before_egress_write(tmp_path: Path):
+    runtime_receipt = tmp_path / "var/lib/pantheon-deepseek-runtime/install-receipt.json"
+    runtime_receipt.chmod(0o600)
+    document = json.loads(runtime_receipt.read_text(encoding="ascii"))
+    document["python_runtime"]["archive_sha256"] = "0" * 64
+    runtime_receipt.write_text(json.dumps(document), encoding="ascii")
+    runtime_receipt.chmod(0o400)
+    before = _tree_state(tmp_path)
+    with pytest.raises(InstallError, match="runtime receipt shape"):
+        _new_installer(tmp_path).install()
+    assert _tree_state(tmp_path) == before
+
+
+def test_install_nth_failure_rolls_back_every_path_and_receipt(tmp_path: Path):
+    for boundary in range(1, 19):
+        root = tmp_path / str(boundary)
+        root.mkdir()
+        _seed_ufw(root)
+        _seed_g1(root)
+        unrelated = root / "unrelated"
+        unrelated.write_bytes(b"preserve-exactly\n")
+        before = _tree_state(root)
+        with pytest.raises(InstallError):
+            _new_installer(root).install(fail_after_write=boundary)
+        assert _tree_state(root) == before
+
+
+def test_remove_nth_failure_restores_complete_install(tmp_path: Path):
+    for boundary in range(1, 19):
+        root = tmp_path / str(boundary)
+        root.mkdir()
+        _seed_ufw(root)
+        _seed_g1(root)
+        installer = _new_installer(root)
+        installer.install()
+        before = _tree_state(root)
+        with pytest.raises(InstallError):
+            installer.remove(fail_after_write=boundary)
+        assert _tree_state(root) == before
+
+
+def test_deployed_units_are_byte_exact_and_remain_action_inert(tmp_path: Path, monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    real_run = installer_mod.subprocess.run
+
+    def recorded_run(args, *pargs, **kwargs):
+        calls.append(tuple(str(value) for value in args))
+        return real_run(args, *pargs, **kwargs)
+
+    monkeypatch.setattr(installer_mod.subprocess, "run", recorded_run)
+    _new_installer(tmp_path).install()
+    templates = Path(__file__).resolve().parents[1] / "harness/hermes/systemd"
+    for name in (
+        "pantheon-deepseek-egress-proxy.service",
+        "pantheon-deepseek-egress-firewall-verify.service",
+        "pantheon-deepseek-egress-firewall-verify.timer",
+        "pantheon-deepseek-seat-watcher@.service",
+        "pantheon-deepseek-seat-watcher@.timer",
+    ):
+        assert (tmp_path / "etc/systemd/system" / name).read_bytes() == (templates / name).read_bytes()
+    watcher = (tmp_path / "etc/systemd/system/pantheon-deepseek-seat-watcher@.service").read_text()
+    timer = (tmp_path / "etc/systemd/system/pantheon-deepseek-seat-watcher@.timer").read_text()
+    assert "User=%i" in watcher and "--account %i" in watcher and "--dry-run" in watcher
+    assert "--actions" not in watcher and "OnUnitInactiveSec=5min" in timer
+    assert (tmp_path / "etc/tmpfiles.d/pantheon-deepseek-seat.conf").read_bytes() == (
+        b"d /run/deepseek-fallback-health 2750 deepseek-fallback pantheon-health -\n"
+    )
+    assert calls and all(call[0] == "/usr/bin/openssl" for call in calls)
+
+
+def test_live_root_requires_explicit_flag_and_root(monkeypatch):
+    with pytest.raises(InstallError):
+        Installer(
+            Path("/"), _policy(), source_commit=SOURCE_COMMIT,
+            uid_lookup=_uids, certificate_factory=_certs,
+        )
+    monkeypatch.setattr(installer_mod.os, "geteuid", lambda: 1234)
+    with pytest.raises(InstallError):
+        Installer(
+            Path("/"), _policy(), source_commit=SOURCE_COMMIT,
+            uid_lookup=_uids, certificate_factory=_certs, allow_live_root=True,
+        )
+
+
+def test_receipt_is_value_free_and_closed_inventory(tmp_path: Path):
+    _new_installer(tmp_path).install()
+    raw = (tmp_path / "var/lib/pantheon-deepseek-egress/install-receipt.json").read_bytes()
+    assert b"PRIVATE KEY" not in raw and _certs()["proxy-key.pem"] not in raw
+    document = json.loads(raw.decode("ascii"))
+    assert set(document["objects"]) == _closed_inventory_paths()
+    for metadata in document["objects"].values():
+        action = metadata["action"]
+        kind = metadata["type"]
+        if kind == "regular":
+            assert set(metadata) == {"action", "type", "sha256", "mode", "owner"}
+            assert action in {"file", "block", "reference"}
+        elif kind == "symlink":
+            assert set(metadata) == {"action", "type", "target", "owner"}
+            assert action == "symlink"
+        else:
+            assert kind == "directory" and action == "reference"
+            assert set(metadata) == {"action", "type", "mode", "owner"}

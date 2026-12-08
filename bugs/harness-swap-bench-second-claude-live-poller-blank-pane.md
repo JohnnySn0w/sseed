@@ -40,4 +40,4 @@ So a robust bench launches EACH harness in a hermetic, **modal-suppressed** conf
 
 - `tickets/*/T-2572.md` transition log - the 2026-08-05 "second structural wall" + codex-probe annotations (source + `ps` + live-probe verified).
 - Sibling `bugs/new-agent-home-telegram-plugin-provisioning-gotchas.md` - the make-the-plugin-WORK direction (same surfaces, opposite goal).
-- `reference_telegram_channel_diagnosis` memory pin - single-poller rule + `bun`/`--channels`/trust diagnostic ladder.
+- [`new-agent-home-telegram-plugin-provisioning-gotchas.md`](new-agent-home-telegram-plugin-provisioning-gotchas.md) and [`headless-claude-p-same-account-steals-telegram-poller.md`](headless-claude-p-same-account-steals-telegram-poller.md): the single-poller rule and the `bun`/`--channels`/trust diagnostic ladder.

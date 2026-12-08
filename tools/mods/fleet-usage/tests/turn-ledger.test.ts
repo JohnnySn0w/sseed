@@ -62,13 +62,13 @@ type World = {
   releaseHung: () => void
   clock: MockClock
   agentListedBeforeFs: boolean[]
+  logs: string[]
 }
 
 type Opts = {
   existing?: string[]
   stats?: Record<string, Stat>
   tee?: Mode
-  mkdirMakes?: boolean
   sessionId?: 'ok' | 'reject'
   agents?: unknown[] | 'reject' | 'hang' | 'not-an-array'
   now?: number
@@ -92,6 +92,7 @@ function world(on: On, env: Record<string, string>, o: Opts = {}): World {
     },
     clock: undefined as unknown as MockClock,
     agentListedBeforeFs: [],
+    logs: [],
   }
   let fsCalls = 0
   mock.env(on, env)
@@ -108,6 +109,10 @@ function world(on: On, env: Record<string, string>, o: Opts = {}): World {
     if (w.existing.has(e.path)) return { value: { kind: 'dir', size: 0, isLink: false, mtimeMs: 0 } }
     return { deny: 'ENOENT' }
   })
+  on('ui.log', (_$, e) => {
+    w.logs.push(e.text)
+    return { value: undefined as never }
+  })
   on('session.id', () => (o.sessionId === 'reject' ? { deny: 'no session' } : { value: SESSION }))
   on('agent.list', () => {
     w.agentListedBeforeFs.push(fsCalls === 0)
@@ -121,10 +126,9 @@ function world(on: On, env: Record<string, string>, o: Opts = {}): World {
   on('process.run', (_$, e) => {
     const run: Run = { argv: [...e.argv], stdin: e.init?.stdin, timeoutMs: e.init?.timeoutMs }
     w.runs.push(run)
-    if (e.argv[0] === 'mkdir') {
-      if (o.mkdirMakes !== false) w.existing.add(e.argv[e.argv.length - 1]!)
-      return { value: ok }
-    }
+    // T-7743: the mod never creates a dir; a mkdir is recorded in w.runs (tests assert none)
+    // and fails, so it can never make a missing dir appear.
+    if (e.argv[0] === 'mkdir') return { deny: 'mkdir is never run by the mod (T-7743)' }
     if (o.tee === 'reject') return { deny: 'disk full' }
     if (o.tee === 'stuck') {
       return new Promise(resolve => pending.push(() => resolve({ value: ok })))
@@ -295,18 +299,42 @@ describe('no content, ever', () => {
 })
 
 describe('dirs and bounds', () => {
-  test('creates turns/ 3775 (setgid+sticky) and turns/<seat> 2755 when missing, never the top dir', async (
+  test('a missing seat dir: no mkdir, no tee, a debug line naming the installer step', async (
+    $,
+    on,
+  ) => {
+    const w = world(on, SEAT_ENV, { existing: [DIR, `${DIR}/turns`] })
+    await $.turn.complete(turn())
+    await settle()
+    expect(w.runs).toEqual([])
+    expect(w.existing.has(SEAT_DIR)).toBe(false)
+    expect(w.logs.length).toBe(1)
+    expect(w.logs[0]).toContain('fleet-usage.seat')
+    expect(w.logs[0]).toContain('persona_installer')
+  })
+
+  test('a missing turns/: no mkdir, no tee, a debug line naming the installer step', async (
     $,
     on,
   ) => {
     const w = world(on, SEAT_ENV, { existing: [DIR] })
     await $.turn.complete(turn())
     await settle()
-    expect(w.runs.map(r => r.argv)).toEqual([
-      ['mkdir', '-m', '3775', `${DIR}/turns`],
-      ['mkdir', '-m', '2755', SEAT_DIR],
-      ['tee', '-a', DAY_FILE],
-    ])
+    expect(w.runs).toEqual([])
+    expect(w.existing.has(`${DIR}/turns`)).toBe(false)
+    expect(w.logs.length).toBe(1)
+    expect(w.logs[0]).toContain('fleet-usage.turns')
+  })
+
+  test('an existing provisioned 2755 seat dir under a 2755 turns/ is written as before', async (
+    $,
+    on,
+  ) => {
+    const w = world(on, SEAT_ENV, { existing: [DIR, `${DIR}/turns`, SEAT_DIR] })
+    await $.turn.complete(turn())
+    await settle()
+    expect(w.runs.map(r => r.argv)).toEqual([['tee', '-a', DAY_FILE]])
+    expect(w.logs).toEqual([])
   })
 
   test('the top-level dir is not provisioned: nothing runs at all', async ($, on) => {
@@ -315,13 +343,6 @@ describe('dirs and bounds', () => {
     expect(result).toEqual(ANSWER)
     await settle()
     expect(w.runs).toEqual([])
-  })
-
-  test('a mkdir that leaves the dir absent: no tee', async ($, on) => {
-    const w = world(on, SEAT_ENV, { existing: [DIR], mkdirMakes: false })
-    await $.turn.complete(turn())
-    await settle()
-    expect(tees(w)).toEqual([])
   })
 
   test('the day file at the 16 MiB cap: no tee', async ($, on) => {
@@ -419,12 +440,14 @@ describe('dirs and bounds', () => {
     expect(tees(w)).toEqual([])
   })
 
-  test('the mod deletes nothing: no rm in any path', async ($, on) => {
-    const w = world(on, SEAT_ENV, { existing: [DIR] })
+  test('the mod deletes and creates nothing: no rm, no mkdir in any path', async ($, on) => {
+    const w = world(on, SEAT_ENV)
     await $.turn.complete(turn())
     await $.turn.complete(turn({ agentId: 'z1' }))
     await settle()
+    expect(tees(w).length).toBeGreaterThan(0)
     expect(w.runs.some(r => r.argv[0] === 'rm')).toBe(false)
+    expect(w.runs.some(r => r.argv[0] === 'mkdir')).toBe(false)
   })
 })
 
@@ -479,7 +502,7 @@ describe('recovery: never delay turn completion', () => {
     $,
     on,
   ) => {
-    const w = world(on, SEAT_ENV, { agents: 'hang', existing: [DIR] })
+    const w = world(on, SEAT_ENV, { agents: 'hang' })
     // fill every slot with a subagent turn whose agent.list never answers
     for (let i = 0; i < MAX_LEDGER_IN_FLIGHT; i++) {
       expect(await $.turn.complete(turn({ agentId: `h${i}`, turnId: `h${i}` }))).toEqual(ANSWER)
@@ -496,7 +519,7 @@ describe('recovery: never delay turn completion', () => {
     await settle()
     expect(tees(w)).toEqual([])
     // past the deadline: the hung calls answer late, and the late-resuming tasks make no
-    // change at all (no mkdir, no tee: review N5)
+    // change at all (no tee: review N5)
     await w.clock.advance(2)
     await settle()
     w.releaseHung()

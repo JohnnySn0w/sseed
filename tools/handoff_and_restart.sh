@@ -330,8 +330,8 @@ fi
 # In pause mode the agent is asked to finish + write its handoff + STOP (it will
 # not be restarted by this wrapper); the machine reboot cycles it. Use a
 # pause-specific default prompt unless the caller overrode --prompt.
-DEFAULT_PROMPT="Recovery here — please write a fresh ${HANDOFF_FILE} capturing current state, in-flight work, and immediate next actions for the next session. When done, say \"handoff written\" and stop. I will then restart the service. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
-DEFAULT_PAUSE_PROMPT="Recovery here — a coordinated machine reboot is imminent. Please finish your current step, then write a fresh ${HANDOFF_FILE} capturing current state, in-flight work, and immediate next actions. When done, say \"handoff written\" and stop — do NOT start new work; the reboot will cycle the session and the next session resumes from your handoff. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
+DEFAULT_PROMPT="Recovery here — please write a fresh ${HANDOFF_FILE} capturing current state, in-flight work, and immediate next actions for the next session. Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. When done, say \"handoff written\" and stop. I will then restart the service. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
+DEFAULT_PAUSE_PROMPT="Recovery here — a coordinated machine reboot is imminent. Please finish your current step, then write a fresh ${HANDOFF_FILE} capturing current state, in-flight work, and immediate next actions. Carry every standing constraint, prohibition and gating condition (do-not-X, wait-for-Y, thresholds, ticket IDs) verbatim rather than paraphrased, and never turn a prohibition into a permission. When done, say \"handoff written\" and stop — do NOT start new work; the reboot will cycle the session and the next session resumes from your handoff. Rewrite the file even if nothing changed since your last handoff: the restart waits for the file's modification time, not for your reply."
 # T-1500 (A): the kick must CONTINUE the handoff's queued work, not stop at a
 # report — a fresh session that completes the literal ask and parks caused the
 # 2026-07-02 6.5h idle gap. 2026-11-03: no routine restart snapshot to the operator
@@ -577,8 +577,30 @@ if [[ -n "$PRE_INNER_CLAUDE_PID" ]]; then
   log "pre-restart inner-claude PID: $PRE_INNER_CLAUDE_PID"
 fi
 
+# T-5349 / T-6950: ACE phase-1 advisory carry-forward (T-2819 C1/C3). One function so EVERY
+# restart path runs it: the ack path, --skip-ack (what self_restart.sh uses) and the
+# ack-timeout HARD-RESTART fallback. Before T-6950 only the ack path ran it, so forced restarts
+# wrote no carry files (the blind C4 measure, T-5351, found three such restarts). ace_carry.py
+# itself checks the per-seat opt-in (instance.yaml `ace_carry_forward: true`, artisan only) and is
+# a silent no-op on every other seat. It only writes Chronicle companions (carry-forward.md /
+# expired-carry.md / retire-list.md / carry-state.json), never HANDOFF.md, and always exits 0.
+# A HANDOFF that did not change since the last carry run (a forced restart whose session wrote
+# nothing new) is a no-op inside ace_carry, so a stale file ages nothing. `timeout` bounds it,
+# the rc is ignored, and it can never block the restart.
+run_ace_carry() {
+  local _ac_ts="${CHRONICLE_TS:-}" _ac_uuid="${CHRONICLE_UUID:-}"
+  [[ -n "$_ac_ts" ]] || _ac_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  [[ -n "$_ac_uuid" ]] || _ac_uuid="$(timeout -k 2 10 python3 "$(dirname "$0")/chronicle.py" detect-uuid \
+        --projects-dir "$HOME/.claude/projects" 2>/dev/null || echo unknown)"
+  timeout -k 5 30 python3 "$(dirname "$0")/ace_carry.py" run \
+        --handoff-file "$HANDOFF_FILE" --ts "$_ac_ts" --uuid "$_ac_uuid" \
+        2>&1 | sed 's/^/  [ace-carry] /'
+  return 0
+}
+
 if [[ "$SKIP_ACK" == "1" ]]; then
   log "skip-ack: bypassing handoff prompt + ack-wait (force-restart mode); proceeding to restart"
+  run_ace_carry  # T-6950: forced restarts were invisible to the carry
 else
 
 # ---------------------------------------------------------------------------
@@ -700,6 +722,7 @@ done
 if [[ "$ack_ok" != "1" ]]; then
   if [[ "$HARD_RESTART_ON_ACK_TIMEOUT" == "1" ]]; then
     err "ack timeout after ${ACK_TIMEOUT}s; HANDOFF.md mtime unchanged — HARD-RESTART fallback (steps 5-8) instead of abandoning a wedged session (--hard-restart-on-ack-timeout) [T-2829]"
+    run_ace_carry  # T-6950: the stale HANDOFF is a no-op when unchanged, else its drops are still caught
   else
     err "ack timeout after ${ACK_TIMEOUT}s; HANDOFF.md mtime unchanged"
     exit 4
@@ -735,16 +758,36 @@ python3 "$(dirname "$0")/handoff_conservation.py" check \
       --size-state "${PANTHEON_HANDOFF_SIZE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/pantheon/handoff-size-alert.json}" \
       2>&1 | sed 's/^/  [handoff-conservation] /'
 
-# T-5349: ACE phase-1 advisory carry-forward (T-2819 C1/C3). Runs here for the same
-# reason as the conservation check: the Chronicle's latest snapshot is still the PRIOR
-# cycle's handoff. ace_carry.py itself checks the per-seat opt-in (instance.yaml
-# `ace_carry_forward: true`, artisan only) and is a silent no-op on every other seat. It
-# only writes Chronicle companions (carry-forward.md / expired-carry.md / carry-state.json),
-# never HANDOFF.md, and always exits 0; `timeout 30` bounds it and no exit code is
-# branched on, so it can never block the restart.
-timeout -k 5 30 python3 "$(dirname "$0")/ace_carry.py" run \
-      --handoff-file "$HANDOFF_FILE" --ts "$CHRONICLE_TS" --uuid "$CHRONICLE_UUID" \
-      2>&1 | sed 's/^/  [ace-carry] /'
+# T-5349 / T-6950: ACE phase-1 advisory carry-forward (T-2819 C1/C3), via run_ace_carry
+# (defined above the SKIP_ACK guard). Its comparison text is the stored baseline plus the
+# Chronicle snapshots archived since, so its place relative to the archive no longer decides
+# correctness; it stays here, before the archive, as it always did.
+run_ace_carry
+
+# T-7454: codex seats rotate their thread at the controller's pre-launch, but only against a
+# durable rotation ack naming the bound thread. This is the deliberate-restart primitive, and
+# the HANDOFF was really acked above (ack_ok=1; never --skip-ack, never the ack-timeout
+# hard-restart fallback), so record it. A codex seat is recognised structurally (thread.json
+# under the seat's codex-appserver state dir), NOT by $HARNESS (defaults to claude-code and is
+# not reliably set); any other seat is a silent no-op. Pause mode records too: the session is
+# not ending, but rotation only happens at a later pre-launch and declines if the seat keeps
+# writing past the ack's trailing-flush window. Best-effort: `timeout` bounds it, the rc is
+# ignored, and it can never block the restart.
+# T-7452: the ack also needs the seat's LIVE runtime to be codex (specialist keeps thread.json while its
+# claude runtime is live). The persona comes from the control-plane consume unit when it names one,
+# else codex_rotation_ack derives it from HOME's owner; PANTHEON_ROTATION_ACK_PERSONA is the test
+# sandbox's seam (its HOME is owned by the test runner).
+if [[ -n "${HOME:-}" ]]; then
+  _rot_args=()
+  if [[ "$SERVICE" =~ $_lc_re ]]; then
+    _rot_args=(--persona "${BASH_REMATCH[1]}")
+  elif [[ -n "${PANTHEON_ROTATION_ACK_PERSONA:-}" ]]; then
+    _rot_args=(--persona "$PANTHEON_ROTATION_ACK_PERSONA")
+  fi
+  timeout -k 5 30 python3 "$(dirname "$0")/codex_rotation_ack.py" record-if-codex-seat \
+        --home "$HOME" --handoff-file "$HANDOFF_FILE" --source handoff_and_restart "${_rot_args[@]}" \
+        2>&1 | sed 's/^/  [rotation-ack] /' || true
+fi
 
 # T-5016: the Chronicle record is no longer written here. The session-end duty
 # (tools/session_chronicle.py, shared with the runtime controller) writes ONE record

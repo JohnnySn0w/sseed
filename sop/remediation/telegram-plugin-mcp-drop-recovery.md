@@ -19,7 +19,7 @@ The agent is **comms-dark but not wedged**: the `claude --channels plugin:telegr
 **1. (Did NOT work) In-session `/mcp` reconnect — context-preserving but not agent-drivable.** `/mcp` opens an interactive TUI modal that an autonomous agent cannot navigate. An *operator* could drive it via send-keys, but blind-driving a TUI on a large-context live session is high-risk — **do not** attempt on the prime unless you can see + drive each step and the downside (fumble → fall to restart) is acceptable.
 
 **2. (Canonical fix — the operator, msg 2705) Restart the client, then `/resume`.** Restarting respawns the plugin with a fresh MCP connection; `/resume` reloads the prior session's full context — recovers MCP *without* losing context.
-   - **Restart = `tmux kill-session -t <session>`**, NOT `systemctl restart`. The supervisor (`*-bot-supervise.sh`) blocks while the session lives and exits when it dies, so `Restart=always` respawns a fresh client. `systemctl restart` only cycles the *supervisor*; the inner claude survives (idempotent `tmux has-session` guard) → **no-op**. **Verify the inner-claude PID changed** (`pgrep -u <user> -f 'claude --channels'`) — that is the only proof of a real restart ([[reference_handoff_restart_systemctl_no_op]]).
+   - **Restart = `tmux kill-session -t <session>`**, NOT `systemctl restart`. The supervisor (`*-bot-supervise.sh`) blocks while the session lives and exits when it dies, so `Restart=always` respawns a fresh client. `systemctl restart` only cycles the *supervisor*; the inner claude survives (idempotent `tmux has-session` guard) → **no-op**. **Verify the inner-claude PID changed** (`pgrep -u <user> -f 'claude --channels'`) — that is the only proof of a real restart (same failure recorded in `persona-daemon-liveness-recovery.md`).
    - **Then `/resume` → pick the most-recent (top) session** to restore context.
    - ⚠️ **`/resume` RACE CAVEAT (2026-06-06):** the fresh session does **not** sit idle waiting for `/resume`. The SessionStart hook auto-injects a HANDOFF read, and Telegram immediately delivers any **queued inbound** — so the fresh session engages in live work within the first beat. To use `/resume` cleanly you must catch it *before* that. If the session has already started handling live operator requests (as happened here — it ran a device-auth flow the operator asked for), **do NOT `/resume`** — switching sessions orphans the in-progress work. Cancel (`Esc`) and accept the cold-boot.
 
@@ -27,7 +27,7 @@ The agent is **comms-dark but not wedged**: the `claude --channels plugin:telegr
 
 ## Hard don'ts (token-landmine guard)
 
-- **Never** spawn a second `claude` / `claude --bare` / anything that grabs the Telegram token — it steals the token and kills the *live* bridge ([[feedback_no_second_claude_with_telegram_plugin]]).
+- **Never** spawn a second `claude` / `claude --bare` / anything that grabs the Telegram token — it steals the token and kills the *live* bridge (`../../bugs/harness-swap-bench-second-claude-live-poller-blank-pane.md`).
 - **Never** `systemctl restart` and trust exit-zero / `is-active` as proof — verify by PID change.
 - After any send-keys to the agent's pane, **confirm its health** (`is-active` + capture-pane) and state it (`sop/standard/confirm-health-after-touching-a-live-session.md`).
 
@@ -40,5 +40,5 @@ The agent is **comms-dark but not wedged**: the `claude --channels plugin:telegr
 
 - Incident: [`incidents/2026-06-06-orchestrator-telegram-plugin-drop`](../../incidents/2026-06-06-orchestrator-telegram-plugin-drop/README.md).
 - Sibling SOPs: [`recovery-service-recovery.md`](recovery-service-recovery.md), [`persona-daemon-liveness-recovery.md`](persona-daemon-liveness-recovery.md) (process-exit / inert-daemon modes — distinct from this channel-drop mode).
-- Memory: [[reference_handoff_restart_systemctl_no_op]], [[reference_telegram_agent_setup]], [[feedback_no_second_claude_with_telegram_plugin]]. SOP: `sop/standard/confirm-health-after-touching-a-live-session.md`.
+- Shared refs: `bugs/harness-swap-bench-second-claude-live-poller-blank-pane.md` (no-second-claude), `sop/remediation/persona-daemon-liveness-recovery.md` (restart no-op), `sop/standard/pantheon-bringup.md` §7 (per-agent Telegram setup). SOP: `sop/standard/confirm-health-after-touching-a-live-session.md`.
 - Detection gap (no auto-detect for channel-down-while-session-healthy): follow-up ticket off T-0893.

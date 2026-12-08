@@ -14,6 +14,8 @@ Two instances the same evening:
 
 ## The rule
 
+> **Since T-4811:** PR CI runs the full `pytest tools/` suite on the PR's merge ref, which is the exact shipping tree, so CI is now the full-suite gate. A local full run before landing is no longer required. The rule's intent (the shipping tree gets the full suite, not a unit smoke) stands, and is met by reading the PR's full CI result before merging.
+
 **Before landing, run the full `python3 -m pytest tools/ -q` on the exact tree that will ship** — the post-merge branch tree, or (equivalently) main immediately after a direct commit. Not the unit's own test file. Not the one guard test you expect to be affected. The full suite, because:
 
 - A change can break a test in a *different* subsystem that encodes an assumption your change reverses (the T-2927 case: an `instance.yaml` edit broke a launch-shape test, not a role-grant test).

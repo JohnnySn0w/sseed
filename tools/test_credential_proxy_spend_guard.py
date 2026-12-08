@@ -5,15 +5,17 @@ Gate: tools/credential_proxy.py _validate_common. Rules (HO rulings 2026-11-15):
 - `billing: usage` is the authoritative money signal; it requires blast_radius.money_credentials != none.
 - The reverse (money != none, billing absent) keeps loading: A-4 is about usage billing only.
 - Both tiers are gated. spend_guard on a non-billing entry is refused.
-- grant_issued / use audit records carry spend_guard_kind + spend_guard_ref, only for billing credentials.
+- grant_issued / use / run audit records carry spend_guard_kind + spend_guard_ref, only for billing credentials.
 - A provider-limit / budget-alert attestation older than 90 days logs spend_guard_stale at startup, never refuses.
 """
 import copy
 import json
+import socket
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,6 +23,7 @@ if __package__ in (None, ""):
 from tools import credential_proxy as cp  # noqa: E402
 from tools import _credential_proxy_testkit as kit  # noqa: E402
 from tools._credential_proxy_testkit import API, RigTestCase  # noqa: E402
+from tools._credential_templates_testkit import LS, SSH_CRED, TemplateTestCase  # noqa: E402
 
 BOUNDED_MONEY = dict(kit.BLAST_NONE, money_credentials="bounded")
 LIMIT = {"kind": "provider-limit", "provider": "anthropic", "evidence": "T-6697#limit-set",
@@ -44,10 +47,10 @@ class SpendGuardLoadTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="cp-sg-")
         self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
 
-    def _load(self, entry):
+    def _load(self, entry, *, clock=None):
         p = Path(self.tmp) / "credentials.json"
         p.write_text(json.dumps({"schema": cp.SCHEMA_CREDS, "credentials": {"cred:svc/api": entry}}))
-        return cp.load_credentials(p).get("cred:svc/api")
+        return cp.load_credentials(p, clock=clock).get("cred:svc/api")
 
     def _refused(self, entry, label):
         with self.assertRaises(cp.PolicyError, msg=label):
@@ -99,6 +102,15 @@ class SpendGuardLoadTests(unittest.TestCase):
         for label, guard in cases.items():
             self._refused(billed(guard), label)
 
+    def test_future_skew_boundary_uses_the_injected_load_clock(self):
+        clock = kit.FakeClock()
+        at_limit = kit.iso(clock.time() + cp._GUARD_SKEW_S)
+        over_limit = kit.iso(clock.time() + cp._GUARD_SKEW_S + 0.001)
+        with mock.patch.object(cp.time, "time", side_effect=AssertionError("ambient clock used")):
+            self.assertEqual(self._load(billed(dict(LIMIT, verified_at=at_limit)), clock=clock).billing, "usage")
+            with self.assertRaises(cp.PolicyError):
+                self._load(billed(dict(LIMIT, verified_at=over_limit)), clock=clock)
+
     def test_billing_value_must_be_known(self):
         for b in ("", "free", "Usage", None, True, ["usage"]):
             self._refused(billed(billing=b), f"billing {b!r}")
@@ -128,6 +140,8 @@ class SpendGuardLoadTests(unittest.TestCase):
             for ref in cs.refs():
                 if (name, ref) == ("credential_proxy.credentials.t2870.json", "cred:anthropic/echo"):
                     continue   # the one usage-billed entry (T-6697); its guard is pinned in test_credential_proxy_t2870_anthropic
+                if (name, ref) == ("credential_proxy.credentials.example.json", "cred:openrouter/workload"):
+                    continue   # T-6592's dark first real recipe; pinned in test_credential_proxy_openrouter_recipe
                 self.assertEqual((cs.get(ref).billing, cs.get(ref).spend_guard), ("none", None), (name, ref))
 
 
@@ -155,6 +169,39 @@ class SpendGuardAuditTests(RigTestCase):
                 self.assertEqual((rec["spend_guard_kind"], rec["spend_guard_ref"]), (kind, ref), (ev, kind))
             text = rig.audit_path.read_text()
             self.assertNotIn(kit.VALUE, text)
+
+    def test_failed_generic_use_after_send_carries_guard_fields(self):
+        rig = self.make_rig(tweak=_make_billed(LIMIT))
+        rig.grant_ok("alpha", API, 600)
+        rig.upstream.behave(kit.huge(cp.MAX_RESPONSE + 1))
+        self.assertEqual(rig.use("alpha").status, 502)
+        (rec,) = rig.audit("use")
+        self.assertEqual((rec["error"], rec["spend_guard_kind"], rec["spend_guard_ref"]),
+                         ("upstream_error", "provider-limit", LIMIT["evidence"]))
+
+    def _telegram_rig(self, behavior):
+        up = kit.TLSUpstream(kit.get_pki(), kit.TELEGRAM_HOST, behavior=behavior)
+        self.addCleanup(up.stop)
+        blast = dict(BOUNDED_MONEY, outward_identity="bounded")
+        entry = kit.telegram_entry(blast_radius=blast, billing="usage", spend_guard=dict(LIMIT))
+        rig = self.make_rig(upstream=up, creds={kit.TELEGRAM_REF: entry},
+                            values={kit.TELEGRAM_REF: kit.TELEGRAM_VALUE},
+                            resolver=kit.DictResolver({kit.TELEGRAM_HOST: ["93.184.216.34"]}))
+        rig.proxy._telegram_dial = lambda _h, _p, _a, timeout: socket.create_connection(
+            ("127.0.0.1", up.port), timeout)
+        rig.grant_ok("alpha", kit.TELEGRAM_REF)
+        return rig
+
+    def test_telegram_success_and_failed_use_after_send_carry_guard_fields(self):
+        success = self._telegram_rig(kit.static(
+            200, [("Content-Type", "application/json")], b'{"ok":true,"result":{}}'))
+        self.assertEqual(success.ctl("alpha", "POST", "/v1/telegram/sendMessage", {"text": "ok"}).status, 200)
+        failed = self._telegram_rig(kit.huge(cp.MAX_RESPONSE + 1))
+        self.assertEqual(failed.ctl("alpha", "POST", "/v1/telegram/sendMessage", {"text": "fail"}).status, 502)
+        for rig, error in ((success, None), (failed, "upstream_error")):
+            (rec,) = rig.audit("use")
+            self.assertEqual((rec.get("error"), rec["spend_guard_kind"], rec["spend_guard_ref"]),
+                             (error, "provider-limit", LIMIT["evidence"]))
 
     def test_non_billing_records_have_no_spend_guard_keys(self):
         rig = self.make_rig()
@@ -191,6 +238,20 @@ class SpendGuardAuditTests(RigTestCase):
         for guard in (LIMIT, UNGUARDED, dict(UNGUARDED, accepted_at="2025-01-01T00:00:00Z")):
             rig = self.make_rig(tweak=_make_billed(guard))
             self.assertEqual(rig.audit("spend_guard_stale"), [], guard["kind"])
+
+
+class SpendGuardRunAuditTests(TemplateTestCase):
+    def test_run_started_and_finished_carry_guard_fields(self):
+        def tweak(entry):
+            entry.update(blast_radius=dict(BOUNDED_MONEY), billing="usage", spend_guard=dict(LIMIT))
+
+        rig = self.make_trig(branches={"main": 1}, tweak_ssh_cred=tweak)
+        rig.grant_template_ok("alpha", LS, 600)
+        self.assertEqual(rig.run("alpha", LS, {}).status, 200)
+        for event in ("run_started", "run_finished"):
+            (rec,) = rig.audit(event)
+            self.assertEqual((rec["cred"], rec["spend_guard_kind"], rec["spend_guard_ref"]),
+                             (SSH_CRED, "provider-limit", LIMIT["evidence"]), event)
 
 
 if __name__ == "__main__":

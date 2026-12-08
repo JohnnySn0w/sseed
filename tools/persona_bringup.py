@@ -254,6 +254,28 @@ def _standing_instruction_reference(
     }
 
 
+def _role_launch_cwd(data: Any, *, role: str, default: Path) -> Path:
+    """T-6621 D1: optional per-role harness launch-cwd override.
+
+    Read from ``harness_runtime.roles.<role>.cwd`` (NOT under ``tmux:``, whose
+    allowlist rejects unknown keys). It changes ONLY ``PersonaBinding.launch_cwd``;
+    every clone-path field (account_home, pinned_rules, mailbox) is untouched.
+    Absent -> ``default`` (the manifest's repo clone), byte-identical to before.
+    """
+    runtime = data.get("harness_runtime") if isinstance(data, Mapping) else None
+    roles = runtime.get("roles") if isinstance(runtime, Mapping) else None
+    role_raw = roles.get(role) if isinstance(roles, Mapping) else None
+    if not isinstance(role_raw, Mapping) or "cwd" not in role_raw:
+        return default
+    value = role_raw["cwd"]
+    prefix = f"harness_runtime.roles.{role}.cwd"
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{prefix} must be a non-empty absolute path string")
+    if not value.startswith("/"):
+        raise ValueError(f"{prefix} must be an absolute path, got {value!r}")
+    return Path(value)
+
+
 def load_binding(
     manifest_path: Path,
     persona: str,
@@ -318,7 +340,7 @@ def load_binding(
             account_home=account_home,
             pinned_rules=pinned_rules,
             mailbox=mailbox_hub / persona,
-            launch_cwd=manifest_path.parent.resolve(),
+            launch_cwd=_role_launch_cwd(data, role=str(role), default=manifest_path.parent.resolve()),
             launch=launch,
             controller=controller,
             communications=_communications_binding(data, persona=persona, account=account),
@@ -348,11 +370,17 @@ def build_adapter(
     binding: PersonaBinding,
     *,
     harness_home: Path,
+    disposable_stand_in: bool = False,
 ):
-    return harness_integration.integration_for(binding.selected_harness).build_adapter(
-        binding,
-        harness_home=harness_home,
-    )
+    # T-6886: disposable_stand_in is set ONLY by the bringup_acceptance drivers
+    # for their own stand-in executables; it opts the adapter out of the
+    # controller-owned app-server route for codex. Default False = unchanged.
+    integration = harness_integration.integration_for(binding.selected_harness)
+    if disposable_stand_in:
+        return integration.build_adapter(
+            binding, harness_home=harness_home, disposable_stand_in=True,
+        )
+    return integration.build_adapter(binding, harness_home=harness_home)
 
 
 def runtime_reference(binding: PersonaBinding) -> str:
@@ -2019,17 +2047,25 @@ def _report_planned_swap_receiver_not_ready(
     state_dir: Path,
     now: datetime,
 ) -> None:
-    """T-5456: a planned (95%) transition was refused because the codex Telegram
-    receiver is not ready. Cooldown-gated alert; the evidence event is written only
+    """T-5456/T-7294: a planned transition was refused because its codex target
+    is not ready. Cooldown-gated alert; the evidence event is written only
     when the alert routed (one per cooldown window -- the quota timer fires ~30 min).
     Never raises: a reporting failure must not turn into a transition."""
     try:
-        msg = (
-            f"quota-check {persona}: the planned quota transition to codex was REFUSED -- the codex "
-            f"Telegram receiver is not ready ({why}). Swapping onto it would drop comms. Fix the "
-            f"install (persona_installer apply + verify-seat); the swap fires on its own once the "
-            f"receiver is ready."
-        )
+        if why.startswith("codex containment not ready:"):
+            msg = (
+                f"quota-check {persona}: the planned quota transition to codex was REFUSED -- "
+                f"codex containment is not ready ({why}). Swapping onto it would run commands "
+                f"without the shell-box. Fix it with persona_installer apply --only "
+                f"harness.codex-shell-box; the swap fires on its own once containment is ready."
+            )
+        else:
+            msg = (
+                f"quota-check {persona}: the planned quota transition to codex was REFUSED -- the codex "
+                f"Telegram receiver is not ready ({why}). Swapping onto it would drop comms. Fix the "
+                f"install (persona_installer apply + verify-seat); the swap fires on its own once the "
+                f"receiver is ready."
+            )
         result = runtime_controller._route_cooldown_gated_alert(
             persona, msg, f"controller-planned-swap-receiver-not-ready ({persona})",
             stamp_name="planned-swap-receiver-not-ready-alert.json", state_root=state_dir, now=now,
@@ -2042,13 +2078,38 @@ def _report_planned_swap_receiver_not_ready(
         pass
 
 
-def _planned_swap_gate_applies(binding: PersonaBinding, targets: Sequence[PersonaBinding]) -> bool:
-    return bool(targets) and runtime_controller.receiver_handoff_required(binding) and all(
-        t.launch.harness == "codex" for t in targets
-    )
+def _planned_swap_codex_gate_applies(targets: Sequence[PersonaBinding]) -> bool:
+    return bool(targets) and all(t.launch.harness == "codex" for t in targets)
 
 
-def _planned_swap_receiver_refusal(
+def _codex_containment_ready(
+    binding: PersonaBinding,
+    *,
+    manifest_path: Path,
+) -> tuple[bool, str]:
+    """Reuse verify-seat's exact hook-block and trust predicates for a swap target."""
+    try:
+        from tools import persona_installer as pim
+        from tools import persona_installer_verify_seat as verify_seat
+
+        manifest = pim.Manifest.load(manifest_path, strict_flip_keys=False)
+        plan = pim.PersonaInstaller(repo_root=REPO_ROOT).plan(manifest, binding.persona)
+        op = next(operation for operation in plan.operations if operation.kind == pim.CODEX_HOOK_KIND)
+        checks = verify_seat.codex_containment_checks(op, None)
+        by_name = {str(check.get("name")): check for check in checks}
+        failed = []
+        for name in ("codex-hook-block", "codex-hook-trusted"):
+            check = by_name.get(name)
+            if check is None:
+                failed.append(f"{name}: predicate missing")
+            elif not check.get("ok"):
+                failed.append(f"{name}: {check.get('detail') or 'not ready'}")
+    except Exception as exc:  # noqa: BLE001 -- an unreadable containment verdict fails closed
+        return False, f"containment unresolvable: {type(exc).__name__}: {exc}"[:500]
+    return (not failed), "; ".join(failed)
+
+
+def _planned_swap_codex_refusal(
     binding: PersonaBinding,
     targets: Sequence[PersonaBinding],
     *,
@@ -2056,22 +2117,30 @@ def _planned_swap_receiver_refusal(
     state_dir: Path,
     now: datetime,
 ) -> str | None:
-    """T-5456: the planned-transition twin of the T-5451 mid-session gate.
+    """T-5456/T-7294: planned-transition codex readiness gate.
 
     Returns None when the transition may proceed; otherwise the not-ready reason
-    (already reported). Gates only a comms persona (`receiver_handoff_required`)
-    whose every candidate target is codex -- a claude->claude profile swap runs no
-    codex receiver handoff. Uses the one shared predicate, which fails closed; a
-    predicate that raises is likewise "not ready"."""
-    if not _planned_swap_gate_applies(binding, targets):
+    (already reported). Every codex target must have the verify-seat hook block and
+    trust predicates; comms personas must also pass the shared receiver predicate.
+    Claude targets do not need either codex gate. Every predicate fails closed."""
+    if not _planned_swap_codex_gate_applies(targets):
         return None
+    if runtime_controller.receiver_handoff_required(binding):
+        try:
+            ready, why = runtime_controller._comms_receiver_ready(binding, manifest_path=manifest_path)
+        except Exception as exc:  # noqa: BLE001 -- fail closed
+            ready, why = False, f"readiness check raised: {type(exc).__name__}: {exc}"[:500]
+        if not ready:
+            why = why or "not ready"
+            _report_planned_swap_receiver_not_ready(binding.persona, why, state_dir=state_dir, now=now)
+            return why
     try:
-        ready, why = runtime_controller._comms_receiver_ready(binding, manifest_path=manifest_path)
+        ready, why = _codex_containment_ready(binding, manifest_path=manifest_path)
     except Exception as exc:  # noqa: BLE001 -- fail closed
-        ready, why = False, f"readiness check raised: {type(exc).__name__}: {exc}"[:500]
+        ready, why = False, f"containment readiness check raised: {type(exc).__name__}: {exc}"[:500]
     if ready:
         return None
-    why = why or "not ready"
+    why = "codex containment not ready: " + (why or "not ready")
     _report_planned_swap_receiver_not_ready(binding.persona, why, state_dir=state_dir, now=now)
     return why
 
@@ -2093,28 +2162,67 @@ def clear_handoff_hold_command(persona: str, *, state_dir: Path) -> int:
 def _outgoing_not_live_reason(
     binding: PersonaBinding, candidates: Sequence[PersonaBinding]
 ) -> tuple[str, str] | None:
-    """None only when the live pane uniquely matches ``binding`` (T-6494 F4).
+    refusal, _basis = _outgoing_live_verdict(binding, candidates)
+    return refusal
+
+
+def _outgoing_live_verdict(
+    binding: PersonaBinding,
+    candidates: Sequence[PersonaBinding],
+    *,
+    proc_root: Path = Path("/proc"),
+) -> tuple[tuple[str, str] | None, str]:
+    """Prove the outgoing runtime from the full configured set (T-6494/T-6695).
 
     Otherwise ``(reason, detail)`` with reason in {live-is-incoming, zero-match,
     matcher-error, no-pane}. Every refusal, error or other-binding match fails
-    closed: no barrier may be opened on unproven evidence."""
+    closed. The second return value names the exact matcher basis for evidence.
+
+    A model-less Codex ``--remote`` pane is accepted only through the shared
+    reconcile matcher: exactly one configured harness hit and model evidence
+    that is positive or absent. Contradicted, unknown, ambiguous, incomplete,
+    or extra candidate sets still refuse.
+    """
     unique: list[PersonaBinding] = []
     seen: set[str] = set()
     for item in candidates:
         if runtime_reference(item) not in seen:
             seen.add(runtime_reference(item))
             unique.append(item)
+    configured = {runtime_reference(binding), *binding.controller.policy.fallbacks}
+    supplied = {runtime_reference(item) for item in unique}
+    base = "full-configured-set:model-optional-if-sole-harness"
+    if supplied != configured:
+        detail = (
+            f"candidate set does not equal configured runtimes "
+            f"(configured={sorted(configured)}, supplied={sorted(supplied)})"
+        )
+        return ("matcher-error", detail[:300]), base + ":candidate-set-mismatch"
     try:
-        live, _pid, _argv = runtime_controller._match_live_binding(tuple(unique))
+        live, _pid, argv = runtime_controller._match_live_binding(
+            tuple(unique),
+            proc_root=proc_root,
+            model_optional_if_sole_harness=True,
+        )
     except runtime_controller._ReconcileNoPane as exc:
-        return "no-pane", str(exc)[:300]
+        return ("no-pane", str(exc)[:300]), base
     except runtime_controller._ReconcileNoMatch as exc:
-        return "zero-match", str(exc)[:300]
+        return ("zero-match", str(exc)[:300]), base
     except (RuntimeError, runtime_controller._ReconcileRefused) as exc:
-        return "matcher-error", f"{type(exc).__name__}: {exc}"[:300]
+        return ("matcher-error", f"{type(exc).__name__}: {exc}"[:300]), base
+    strict = runtime_controller._pane_argv_matches_binding(argv, live)
+    model_evidence = runtime_controller._argv_model_evidence(argv, live)
+    basis = (
+        "full-configured-set:strict-model-match"
+        if strict
+        else f"full-configured-set:sole-harness:model-{model_evidence}"
+    )
     if runtime_reference(live) != runtime_reference(binding):
-        return "live-is-incoming", f"live pane runs {runtime_reference(live)}, not {runtime_reference(binding)}"
-    return None
+        return (
+            "live-is-incoming",
+            f"live pane runs {runtime_reference(live)}, not {runtime_reference(binding)}",
+        ), basis
+    return None, basis
 
 
 def quota_check(
@@ -2262,12 +2370,17 @@ def quota_check(
             moment = now or datetime.now(timezone.utc)
 
             def _refused(why: str) -> QuotaCheckResult:
+                reason = (
+                    "codex-containment-not-ready"
+                    if why.startswith("codex containment not ready:")
+                    else "comms-receiver-not-ready"
+                )
                 return QuotaCheckResult(
                     persona=binding.persona,
                     supported=True,
                     decision="receiver-not-ready",
                     acted=False,
-                    reason="comms-receiver-not-ready",
+                    reason=reason,
                     quota_freshness=fresh.freshness,
                     weekly_remaining_percent=weekly_remaining,
                     evidence={**dict(fresh.evidence), "receiver_not_ready": why},
@@ -2275,14 +2388,14 @@ def quota_check(
 
             precleared = False
             if gated:
-                # T-5456: every candidate is codex -> the answer is already known; refuse
-                # before the allow_spend probe rather than spend one each tick.
-                why = _planned_swap_receiver_refusal(
+                # T-5456/T-7294: every candidate is codex, so receiver + containment
+                # readiness is already known; refuse before spending one probe each tick.
+                why = _planned_swap_codex_refusal(
                     binding, fallback_bindings, manifest_path=manifest_path, state_dir=state_dir, now=moment,
                 )
                 if why is not None:
                     return _refused(why)
-                precleared = _planned_swap_gate_applies(binding, fallback_bindings)
+                precleared = _planned_swap_codex_gate_applies(fallback_bindings)
                 chosen, usability = subscription_usability.select_usable_fallback(
                     binding.persona,
                     fallback_bindings,
@@ -2315,9 +2428,9 @@ def quota_check(
                         },
                     )
                 fallback_binding = chosen.chosen
-            # T-5456: gate on the chosen target (also the legacy ungated single fallback).
+            # T-5456/T-7294: gate the chosen target (also the legacy single fallback).
             if not precleared:
-                why = _planned_swap_receiver_refusal(
+                why = _planned_swap_codex_refusal(
                     binding, (fallback_binding,), manifest_path=manifest_path, state_dir=state_dir, now=moment,
                 )
                 if why is not None:
@@ -2338,7 +2451,7 @@ def quota_check(
                     weekly_remaining_percent=weekly_remaining,
                     evidence=dict(fresh.evidence),
                 )
-            not_live = _outgoing_not_live_reason(
+            not_live, live_match_basis = _outgoing_live_verdict(
                 binding,
                 (binding, *(fallback_bindings or ()), *((fallback_binding,) if fallback_binding is not None else ())),
             )
@@ -2347,7 +2460,12 @@ def quota_check(
                 runtime_controller._append_controller_evidence(
                     binding.persona,
                     BARRIER_REFUSED_EVENT,
-                    {"reason": refusal, "detail": detail, "outgoing": runtime_reference(binding)},
+                    {
+                        "reason": refusal,
+                        "detail": detail,
+                        "outgoing": runtime_reference(binding),
+                        "live_match_basis": live_match_basis,
+                    },
                     state_root=state_dir,
                 )
                 bump_policy_skip(state_dir, binding.persona, BARRIER_REFUSED_SKIP_REASON)
@@ -2373,6 +2491,7 @@ def quota_check(
                 message_id=message_id,
                 primary_resets_at=weekly_reset,
                 quota_evidence=dict(fresh.evidence),
+                live_match_basis=live_match_basis,
                 state_root=state_dir,
             )
             if barrier.status == "started":
@@ -3575,6 +3694,7 @@ def _kick_persistent_runtime(
         inbox=box,
         tools_dir=binding.account_home / "pantheon-config" / "tools",
         bare_group=binding.launch.harness == "codex",
+        compact=binding.launch.harness == "codex",   # T-7069: fits codex's composer
     )
     message_id, correlation_id = _oldest_pending_identity(binding.mailbox)
     receipt = runtime_controller.submit_to_runtime(

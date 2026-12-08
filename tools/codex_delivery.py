@@ -1098,6 +1098,8 @@ class CodexDeliveryClient:
     def _turn_start(self, text: str) -> str:
         with self._cv:
             self._starts_in_flight += 1
+            # T-6788: outcomes recorded up to here predate this request.
+            gen0 = self._completion_generation
         try:
             params = {"threadId": self.thread_id, "input": self._input(text)}
             params.update(self.policy_effective.turn_params())
@@ -1112,7 +1114,10 @@ class CodexDeliveryClient:
                 # back its id, before turn/started arrives. Without this a mail or poke
                 # sent in the same instant reads idle and is folded into this turn
                 # instead of queueing. Skip it if the turn already completed.
-                if tid not in self._turn_outcome:
+                # T-6788: a returned id whose recorded outcome predates the request is a
+                # reused turn that is running again; its old outcome is not ours.
+                if not self._floor_reused_start(tid, text, gen0) \
+                        and tid not in self._turn_outcome:
                     self._busy = True
                     if self._active_turn is None:
                         self._active_turn = tid
@@ -1125,6 +1130,28 @@ class CodexDeliveryClient:
                         if other not in self._our_turns:
                             self._note_human(other)
                     self._unattributed.clear()
+
+    def _floor_reused_start(self, tid: str, text: str, gen0: int) -> bool:
+        """caller holds _cv. If turn/start returned `tid` and its recorded outcome predates
+        the request (generation <= gen0), the turn id was reused and that outcome is stale
+        (T-6788). Treat it like a fold (T-6088): carrier = tid, floor = now, so only a
+        later turn/completed can settle the delivery. It also marks the turn busy/active (it is
+        running again), tag or no tag. Returns True when it was stale."""
+        outcome = self._turn_outcome.get(tid)
+        if outcome is None or outcome.get("_completion_generation", -1) > gen0:
+            return False
+        dids = DELIVERY_TAG_RE.findall(text or "")
+        if not dids:
+            self._audit("reused_start_without_delivery_tag", level="warn", turn_id=tid)
+        for did in dids:
+            self._carrier[did] = tid
+            self._carrier_generation_floor[did] = self._completion_generation
+            self._carrier_terminal_outcome.pop(did, None)
+        self._prune_carriers()
+        self._busy = True
+        if self._active_turn is None:
+            self._active_turn = tid
+        return True
 
     def _turn_steer(self, text: str, expected_turn: str) -> str:
         res = self.request("turn/steer", {"threadId": self.thread_id,

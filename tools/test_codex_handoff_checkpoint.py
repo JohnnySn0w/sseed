@@ -100,6 +100,10 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(out.status, "no-ack")
         self.assertIn("not delivered", out.reason)
 
+    def test_t7452_specialist_uses_specialist_inbox(self) -> None:
+        self.run_chk(persona="specialist")
+        self.assertEqual(self.sent[0][0], "/home/post-office/mailbox/specialist")
+
     def test_watchman_uses_its_own_inbox(self) -> None:
         self.age(30)
         self.run_chk(persona="watchman")
@@ -141,6 +145,7 @@ class ResolvePersonaTests(unittest.TestCase):
     def test_derived_from_the_account_when_not_passed(self) -> None:
         self.assertEqual(chk.resolve_persona(None, account="codex"), "codex")
         self.assertEqual(chk.resolve_persona(None, account="codex-fallback"), "watchman")
+        self.assertEqual(chk.resolve_persona(None, account="agent-specialist"), "specialist")  # T-7452
 
     def test_explicit_persona_that_agrees_is_accepted(self) -> None:
         self.assertEqual(chk.resolve_persona("codex", account="codex"), "codex")
@@ -163,6 +168,17 @@ class ResolvePersonaTests(unittest.TestCase):
                 mock.patch.object(chk, "checkpoint", return_value=chk.Outcome("fresh", "ok", 0)) as cp:
             self.assertEqual(chk.main([]), 0)
         self.assertEqual(cp.call_args.kwargs["persona"], "watchman")
+
+
+class CheckpointPromptClauseTests(unittest.TestCase):
+    """T-6772: the checkpoint prompt carries the rule-preservation clause before the mtime sentence."""
+
+    def test_clause_precedes_mtime_sentence(self) -> None:
+        t = chk.CHECKPOINT_PROMPT
+        self.assertIn("never turn a prohibition into a permission", t)
+        self.assertLess(t.index("never turn a prohibition"), t.index("Rewrite it even if nothing changed"))
+        self.assertTrue(t.endswith("Then carry on with your work."))
+        self.assertTrue(t.startswith("Routine HANDOFF checkpoint (T-6115); nothing is ending. Rewrite {path} now"))
 
 
 class RequestHandoffPromptTests(unittest.TestCase):

@@ -115,7 +115,9 @@ DEFAULT_STALE_AFTER: dict[str, str] = {"active": "4h"}
 
 # Telegram destination: same env-var convention as `tools/watch_digest.py`.
 # Default prefers `pantheon.env` (per-bot for unattended Pantheon fires) over
+# `.env` (the canonical MCP-plugin file the interactive chat uses), so a
 # manual `python3 ticket_grooming.py` lands the digest on the same bot the
+# systemd-cron'd fire uses — no surprise routing on the interactive chat.
 def _default_telegram_env() -> Path:
     chan = Path.home() / ".claude" / "channels" / "telegram"
     pantheon = chan / "pantheon.env"
@@ -322,6 +324,11 @@ def _active_spend_impl(body: str, now: datetime) -> tuple[int, bool]:
     open_since: datetime | None = None
     accum = 0.0
     malformed = False
+    # T-3430: awaiting an external merge is not work. 'awaiting-merge set'
+    # pauses the clock, 'awaiting-merge cleared' (a rebound) resumes it; a
+    # repeated set while paused (a PR-ref update) is a no-op, and a close verb
+    # (resolve/unclaim/...) while paused is clean, not malformed.
+    paused = False
     for line in _iter_transition_log_lines(body):
         m = _LOG_BULLET_RE.match(line)
         if not m:
@@ -330,18 +337,38 @@ def _active_spend_impl(body: str, now: datetime) -> tuple[int, bool]:
         if ts is None:
             malformed = True
             continue
-        cls = _classify_spend_verb(m.group("actor"), _extract_log_verb(m.group("rest")))
+        verb = _extract_log_verb(m.group("rest"))
+        if verb.strip().lower() == "awaiting-merge":
+            cleared = "cleared" in (m.group("rest") or "")[:40].lower()
+            if cleared:
+                if paused and open_since is None:
+                    open_since = ts
+                paused = False
+            elif open_since is not None:
+                delta = (ts - open_since).total_seconds()
+                if delta >= 0:
+                    accum += delta
+                else:
+                    malformed = True
+                open_since = None
+                paused = True
+            continue
+        cls = _classify_spend_verb(m.group("actor"), verb)
         if cls == "noop":
             continue
         if cls == "reset":
             accum = 0.0
             open_since = ts
+            paused = False
         elif cls == "open":
             if open_since is not None:
                 malformed = True          # open while already open
             open_since = ts
+            paused = False
         elif cls == "close":
-            if open_since is None:
+            if open_since is None and paused:
+                paused = False            # closing a merge-paused ticket: clean
+            elif open_since is None:
                 malformed = True          # close while not open
             else:
                 delta = (ts - open_since).total_seconds()
@@ -408,6 +435,8 @@ def _appetite_outcome_log(
     active_spend_s: int | None = None,
     budget_s: int | None = None,
     ledger_root: Path | None = None,
+    subscores: dict | None = None,
+    appetite_source: str | None = None,
 ) -> Path | None:
     """Append one terminal-transition event to the weekly appetite shard
     (ledger/appetite/<year>-W<NN>.jsonl). Fires on resolve->shipped /
@@ -429,6 +458,13 @@ def _appetite_outcome_log(
             "outcome": outcome,
             "active_spend_s": active_spend_s,
             "budget_s": budget_s,
+            # T-7705: sub-scores + provenance; null = unknown (old tickets).
+            "appetite_value": (subscores or {}).get("appetite_value"),
+            "appetite_alignment": (subscores or {}).get("appetite_alignment"),
+            "appetite_reversibility": (subscores or {}).get("appetite_reversibility"),
+            "appetite_source": appetite_source,
+            # Boundary marker: "work" = merge waits excluded (PR #2578 cutover).
+            "spend_unit": "work",
         }
         with shard.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, sort_keys=True) + "\n")
@@ -641,6 +677,14 @@ def _appetite_band_budget(policy: "AppetitePolicy", appetite: int) -> int | None
         if key in bands:
             try:
                 return int(bands[key])
+            except (TypeError, ValueError):
+                return None
+    # T-3430: band-keyed ranges ("1-3"), as the policy file documents.
+    for key, value in bands.items():
+        m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", str(key))
+        if m and int(m.group(1)) <= appetite <= int(m.group(2)):
+            try:
+                return int(value)
             except (TypeError, ValueError):
                 return None
     return None
@@ -1584,12 +1628,13 @@ _OTHER_REPO_MARKERS = (
     "claude-config",
     "pantheon-public",
     "pantheon-pwa",
-    # T-3983: specialist's specialist seat writes deliverables into these two
+    # T-3983: the specialist seat writes deliverables into a sibling
+    # repo.
     # Recurring false-reopen shape (T-3972 + T-3926): a resolve-note names a
     # `notes/2026-...-...md` path that lives in brand-site, but the top-dir
     # `notes/` collides with pantheon-config's own — top-dir guard fooled, and
     # the sibling isn't named in this tuple so the line-marker guard never
-    # fired either. Naming both here closes the collision class the same way
+    # fired either. Naming it here closes the collision class the same way
     # claude-config was closed for T-1443.
     "brand-site",
 )

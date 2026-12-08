@@ -41,8 +41,9 @@ recovery-self backoff file (recovery_self_alert_backoff.json) is pruned on every
 the daily tier / episode gap are dropped, which never changes a send decision) and written atomically.
 (3) Rebase-edge AMBIGUOUS pages (delivery_rebase_controller, all eight sites) carry the episode id in the
 subject (T-6024), so distinct episodes get distinct backoff keys; one episode re-driven each cycle still
-shares one key, bounded by the recovery-self backoff. The other rebase-edge subjects (ABORT-FAILED, EXHAUSTED,
-ADD_ADD, vanished, ...) stay constant and share one window. (4) Registry detectors'
+shares one key, bounded by the recovery-self backoff. Since T-6830 every other rebase-edge subject (ABORT-FAILED,
+EXHAUSTED, ADD_ADD, vanished, ...) carries the episode id too; a checkout-wide fault (e.g. abort failing) therefore
+pages once per affected episode, bounded by per-key backoff. (4) Registry detectors'
 sample-freshness domains (org076_store_runner, ``org076_sample_freshness.spec_for(..., detector=)``,
 candidates=(watchman,)) also get the Recovery any_live fallback; the registry DropDetector specs themselves
 keep ``any_live_fallback=()``.
@@ -69,12 +70,12 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools import recovery_watcher  # noqa: E402
+from tools import recovery_watcher, repair_evidence  # noqa: E402
 
 LIVE_PANE_STATES = frozenset(("idle", "busy"))
 VOCAB_PREFIX = "org076-"
@@ -92,37 +93,52 @@ def _log(msg: str) -> None:
     print(f"[org076_ports] {msg}", file=sys.stderr)
 
 
-def liveness_reason(candidate, *, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_DIR,
-                    clock: Callable[[], float] = time.time) -> "tuple[bool, str]":
-    """(live, reason) for one repair candidate. Read-only, no side effects, never raises."""
+LIVE, DOWN, UNKNOWN = "live", "down", "unknown"  # T-6789 tri-state liveness reading
+
+
+def liveness_state(candidate, *, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_DIR,
+                   clock: Callable[[], float] = time.time) -> "tuple[str, str]":
+    """(LIVE | DOWN | UNKNOWN, reason) for one repair candidate (T-6789). Read-only, never raises.
+
+    DOWN only when the evidence is trustworthy (fresh valid heartbeat AND fresh valid record) and
+    the seat state says down. UNKNOWN is anything about the evidence itself: dir unreadable,
+    heartbeat missing/invalid/stale/future-skewed, record missing/invalid/stale, any exception."""
     try:
         # health_export names each file <persona>.json and checks record persona == file name, so the
         # lookup is by the candidate's NAME only (never by account: another persona must not match).
         records, _invalid, exporter_at = recovery_watcher.load_health(Path(health_dir), frozenset({candidate.name}))
         now = clock()
         if exporter_at is None:
-            return False, "export heartbeat missing or invalid"
+            return UNKNOWN, "export heartbeat missing or invalid"
         if now - exporter_at > recovery_watcher.EXPORT_STALE_S:
-            return False, "export heartbeat stale"
+            return UNKNOWN, "export heartbeat stale"
         if exporter_at - now > recovery_watcher.EXPORT_FUTURE_SKEW_S:
-            return False, "export heartbeat in the future"
+            return UNKNOWN, "export heartbeat in the future"
         rec = records.get(candidate.name)
         if rec is None:
-            return False, "no valid record"
+            return UNKNOWN, "no valid record"
         if now - rec["exported_at"] > recovery_watcher.EXPORT_STALE_S:
-            return False, "record stale"
+            return UNKNOWN, "record stale"
         if rec.get("expected_down") is True:
-            return False, "expected_down"
+            return DOWN, "expected_down"
         if rec.get("seat_state") != "active":
-            return False, f"seat_state={rec.get('seat_state')}"
+            return DOWN, f"seat_state={rec.get('seat_state')}"
         if rec.get("pane_state") not in LIVE_PANE_STATES:
-            return False, f"pane_state={rec.get('pane_state')}"
+            return DOWN, f"pane_state={rec.get('pane_state')}"
         if rec.get("consume_unit") == "failed":
-            return False, "consume_unit=failed"
-        return True, "live"
-    except Exception as exc:  # noqa: BLE001 - fail toward not-live (page), never crash the cycle
+            return DOWN, "consume_unit=failed"
+        return LIVE, "live"
+    except Exception as exc:  # noqa: BLE001 - never crash the cycle
         _log(f"liveness({getattr(candidate, 'name', '?')}) failed: {type(exc).__name__}: {exc}")
-        return False, f"error {type(exc).__name__}"
+        return UNKNOWN, f"error {type(exc).__name__}"
+
+
+def liveness_reason(candidate, *, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_DIR,
+                    clock: Callable[[], float] = time.time) -> "tuple[bool, str]":
+    """(live, reason) for one repair candidate. Read-only, no side effects, never raises.
+    Bool API unchanged (T-6789): every fault, including UNKNOWN, collapses to not-live."""
+    state, why = liveness_state(candidate, health_dir=health_dir, clock=clock)
+    return state == LIVE, why
 
 
 def make_liveness(*, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_DIR,
@@ -133,6 +149,20 @@ def make_liveness(*, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_
         if not ok:
             _log(f"{getattr(candidate, 'name', '?')} not live: {why}")
         return ok
+    return liveness
+
+
+def make_liveness_tristate(*, health_dir: "Path | str" = recovery_watcher.DEFAULT_HEALTH_DIR,
+                           clock: Callable[[], float] = time.time) -> Callable[..., Any]:
+    """T-6789: ``Ports.liveness`` returning True / False / ``repair_evidence.UNKNOWN`` (falsy).
+    Boolean consumers see exactly ``make_liveness``'s answer; ``resolve_route`` additionally tags a
+    page route ``unknown`` so the store can tell a reader fault from a seat that is really down."""
+    def liveness(candidate):
+        state, why = liveness_state(candidate, health_dir=health_dir, clock=clock)
+        if state == LIVE:
+            return True
+        _log(f"{getattr(candidate, 'name', '?')} not live ({state}): {why}")
+        return repair_evidence.Unknown(why) if state == UNKNOWN else False
     return liveness
 
 

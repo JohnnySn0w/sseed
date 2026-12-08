@@ -16,7 +16,7 @@ The agent itself decides — mid-session, in-band — that it needs a fresh sess
 
 **Do NOT use this for** the unattended/scheduled paths — those already exist and should NOT be hand-fired:
 - **Context-decay or api-health restart** → the monitor writes a tombstone, the drain consumes it (`context_fill_monitor.py` → `restart_drain.py`). Scheduled, hands-off; don't race it with a manual self-restart.
-- **Max-window cap-hit** → `tools/ho_resumer.py` + `pantheon-ho-resumer.timer` (separate trigger/state; see [`auto-resume-operator-runbook.md`](auto-resume-operator-runbook.md)).
+- **Max-window cap-hit** → the runtime controller (`pantheon-runtime-controller@<seat>`) on control-plane seats: it records the cooldown, ends the session and starts the next viable runtime. `tools/ho_resumer.py` and `pantheon-ho-resumer.timer` are retired (T-5435).
 - **Restarting a *different* agent** → fire `handoff_and_restart.sh` against its pane directly; no self-restart wrapper needed (you don't die when you restart someone else).
 
 ## The core problem this solves
@@ -80,7 +80,7 @@ All three derive collision-free transient unit names (`recovery-self-restart`, `
 - **Transient unit name collision.** `systemd-run` reuses the fixed unit name `recovery-self-restart`; a *failed* prior instance blocks re-launch. The wrapper `reset-failed`s it first — if you bypass the wrapper, do the same.
 - **Stale/missing `HANDOFF.md`.** Warn-only in the wrapper (it kicks regardless), but the fresh session resumes on stale state. Pre-condition exists for this reason — refresh first, every time.
 - **Fired the wrong path.** If the agent is capped or 400ing, this on-demand wrapper is the wrong tool — see Boundary; the monitor/drain or the runtime controller own those.
-- **Self-inflicted bridge kill while "testing."** Do NOT spawn a second `claude` (even `--bare`) to reproduce or stage this — ANY second claude takes the Telegram token and kills the live bridge. The wrapper is the only safe self-restart path. (Self-inflicted twice; see [[feedback_no_second_claude_with_telegram_plugin]].)
+- **Self-inflicted bridge kill while "testing."** Do NOT spawn a second `claude` (even `--bare`) to reproduce or stage this — ANY second claude takes the Telegram token and kills the live bridge. The wrapper is the only safe self-restart path. (Self-inflicted twice; see `../../bugs/harness-swap-bench-second-claude-live-poller-blank-pane.md`.)
 
 ## Boundary
 

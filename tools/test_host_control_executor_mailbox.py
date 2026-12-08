@@ -733,7 +733,8 @@ class RealPlanTests(unittest.TestCase):
             sorted(
                 [
                     (p, h)
-                    for p in ("specialist", "artisan", "mason", "archivist", "orchestrator", "recovery")
+                    # herald (T-7517): family_denied like its claude peers; descriptive, no grant.
+                    for p in ("specialist", "artisan", "herald", "mason", "archivist", "orchestrator", "recovery")
                     for h in harnesses
                 ]
                 + [("codex", "codex")]

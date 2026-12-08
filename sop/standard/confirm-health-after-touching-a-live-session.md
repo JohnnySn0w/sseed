@@ -1,6 +1,6 @@
 ---
 title: Confirm health after touching a live session
-status: Adopted 2026-10-05 by Recovery (recovery) per T-4568, promoting Recovery's private memory pin `feedback_confirm_health_after_touching_live_sessions` (2026-05-22) under ORG-012 §6. Six SOPs plus bugs/ and knowledge/ cited the pin as the authority for a verification step, but no other seat could read it (the T-0872 class). Below-goal-level methodology; adopt-and-proceed (msg-3733 principles-as-ratification).
+status: Adopted 2026-10-05 by Recovery (recovery) per T-4568, promoting a Recovery-private memory pin (2026-05-22) under ORG-012 §6. Six SOPs plus bugs/ and knowledge/ cited the pin as the authority for a verification step, but no other seat could read it (the T-0872 class). Below-goal-level methodology; adopt-and-proceed (msg-3733 principles-as-ratification).
 ---
 
 # Confirm health after touching a live session
@@ -37,6 +37,7 @@ After you run anything against ANOTHER seat's live session, it is on you to show
 - **Checking the wrong principal.** Run the check as the seat's own account. A capture from your own account can fail on permissions and read as "down" (a false alarm), or read a different tmux server.
 - **Running the checker in a mode that acts.** `verify_startup.sh` without `--no-dewedge` on another seat can send a keystroke.
 - **Reading one surface.** An active unit with a dead Telegram child is a dark seat. For a comms seat, check the channel too.
+- **rc 0 on a usage-capped runtime** *(interim until T-7350)*. A seat parked on a usage-capped codex runtime answers every input with `You've hit your usage limit` and does no work, yet `verify_startup.sh --no-dewedge` returns 0. If the seat is on a codex runtime, read the pane tail for that line before reporting healthy; if it is there, the seat is dark (`sop/remediation/control-plane-seat-dead-or-wedged.md` S6).
 
 ## Boundary
 
@@ -45,6 +46,6 @@ After you run anything against ANOTHER seat's live session, it is on you to show
 
 ## Cross-references
 
-- Origin: Recovery memory pin `feedback_confirm_health_after_touching_live_sessions` (2026-05-22), now a pointer to this SOP. T-4568 (ORG-012 §6 sweep item S10, specialist).
+- Origin: a Recovery-private memory pin (2026-05-22), now a pointer to this SOP. T-4568 (ORG-012 §6 sweep item S10, specialist).
 - Cited from: `sop/remediation/agent-spend-limit-wedge.md`, `persona-daemon-liveness-recovery.md`, `telegram-plugin-mcp-drop-recovery.md`, `acp-bridge-recovery.md`, `agent-oauth-relogin.md`, `sop/standard/agent-autonomy-act-vs-park.md`, `knowledge/infra-abstractions/reactive.md`, and `bugs/heavy-build-on-live-ci-runner-container-starves-it-offline-while-busy.md`.
 - `tools/verify_startup.sh` (T-0728): the health check.

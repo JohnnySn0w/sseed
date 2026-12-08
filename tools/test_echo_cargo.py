@@ -11,6 +11,7 @@ WRAPPER = Path(__file__).resolve().parent / "echo-cargo.sh"
 FAKE_CARGO = """#!/usr/bin/env bash
 echo "TARGET=${CARGO_TARGET_DIR:-}"
 echo "UMASK=$(umask)"
+echo "INCREMENTAL=${CARGO_INCREMENTAL-unset}"
 echo "ARGS=$*"
 """
 
@@ -44,6 +45,22 @@ class EchoCargoWrapperTest(unittest.TestCase):
         self.assertIn(f"TARGET={self.shared}", r.stdout)
         self.assertIn("UMASK=0002", r.stdout)
         self.assertIn("ARGS=test -p echo-core", r.stdout)
+
+    def test_incremental_off_on_the_shared_target_T7464(self):
+        r = self._run("build")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("INCREMENTAL=0", r.stdout)
+
+    def test_inherited_incremental_wins_T7464(self):
+        r = self._run("build", CARGO_INCREMENTAL="1")
+        self.assertIn("INCREMENTAL=1", r.stdout)
+
+    def test_private_target_keeps_cargo_default_incremental_T7464(self):
+        own = Path(self.tmp.name) / "private-target"
+        own.mkdir()
+        env_over = {"CARGO_TARGET_DIR": str(own)}
+        r = self._run("build", **env_over)
+        self.assertIn("INCREMENTAL=unset", r.stdout)
 
     def test_adopt_runs_before_cargo_on_the_shared_target(self):
         r = self._run("build")
@@ -126,10 +143,43 @@ class EchoCargoWrapperTest(unittest.TestCase):
         r = self._run("build", PANTHEON_ECHO_PRUNE_TOOL=str(prune))
         self.assertEqual(r.returncode, 7)
         args = log.read_text()
-        self.assertIn("--max-gb 16", args)
-        self.assertIn("--min-free-gb 24", args)
+        self.assertIn("--superseded-hours 6", args)
         self.assertIn("--lock-timeout 0.2", args)
-        self.assertIn("--ineffective-state", args)
+        self.assertNotIn("--max-gb", args)
+        self.assertNotIn("--min-free-gb", args)
+        self.assertNotIn("--ineffective-state", args)
+
+    def test_successful_release_artifact_survives_host_floor_pressure_T7500(self):
+        cargo = self.bin / "cargo"
+        cargo.write_text(
+            '#!/usr/bin/env bash\n'
+            '[[ "$1" == metadata ]] && exit 1\n'
+            'mkdir -p "$CARGO_TARGET_DIR/release/.fingerprint"\n'
+            'touch "$CARGO_TARGET_DIR/release/.cargo-lock"\n'
+            'printf "new binary" > "$CARGO_TARGET_DIR/release/echo"\n'
+        )
+        root = Path(self.tmp.name)
+        prune = root / "prune.py"
+        prune.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(WRAPPER.parent.parent)!r})\n"
+            "from tools import echo_target_prune\n"
+            "echo_target_prune._available_bytes = lambda _: 0\n"
+            "echo_target_prune.cargo_process_running = lambda: None\n"
+            "sys.exit(echo_target_prune.main())\n"
+        )
+        state = root / "prune-state.json"
+        state.write_text('{"consecutive": 1, "last_status": "ineffective"}\n')
+        prior_state = state.read_text()
+        result = self._run(
+            "build", "--release", "-p", "echo", "--bin", "echo",
+            PANTHEON_ECHO_PRUNE_TOOL=str(prune), PANTHEON_ECHO_PRUNE_STATE=str(state),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("TOTAL freed", result.stderr)
+        self.assertTrue((self.shared / "release/echo").is_file(), result.stderr)
+        self.assertEqual((self.shared / "release/echo").read_text(), "new binary")
+        self.assertEqual(state.read_text(), prior_state)
 
     def test_successful_cargo_stays_success_when_post_build_pruner_fails_T6637(self):
         cargo = self.bin / "cargo"

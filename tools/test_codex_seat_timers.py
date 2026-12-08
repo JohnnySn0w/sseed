@@ -92,14 +92,15 @@ class ExpectedUnitsTests(unittest.TestCase):
                                       sweep.load_expected_units())
         self.recovery = {e["unit"]: e["enabled"] for e in merged["recovery"]}
 
-    def test_recovery_expects_templates_and_the_consultant_instances(self) -> None:
-        for stem in UNITS:
-            self.assertIs(self.recovery[f"{stem}@.service"], False)
-            self.assertIs(self.recovery[f"{stem}@.timer"], False)
-            self.assertIs(self.recovery[f"{stem}@codex.timer"], True)
-
-    def test_watchman_is_not_expected_before_its_soak(self) -> None:
-        self.assertFalse([u for u in self.recovery if "codex-fallback" in u])
+    def test_recovery_expects_checkpoints_for_every_listed_seat_and_no_rotate_units(self) -> None:
+        """T-7553 (orchestrator ruling 2026-12-04): every listed seat is controller-owned, so recovery expects
+        the checkpoint template + one instance per account, and no rotate unit at all."""
+        ckpt = "pantheon-codex-handoff-checkpoint"
+        self.assertIs(self.recovery[f"{ckpt}@.service"], False)
+        self.assertIs(self.recovery[f"{ckpt}@.timer"], False)
+        for account in ("codex", "agent-specialist", "codex-fallback"):
+            self.assertIs(self.recovery[f"{ckpt}@{account}.timer"], True)
+        self.assertFalse([u for u in self.recovery if u.startswith("pantheon-codex-thread-rotate")])
 
     def test_expected_instances_match_the_manifest_gate(self) -> None:
         from tools import persona_installer as pim
@@ -107,10 +108,11 @@ class ExpectedUnitsTests(unittest.TestCase):
         live = pim.Manifest.load(REPO / "instance.yaml")
         cfg = live.installer["codex_seat_timers"]
         accounts = {live.binding(p).account for p in cfg["personas"]}
+        bespoke = {live.binding(p).account for p in cfg["personas"] if pim._codex_seat_is_bespoke(p)}
         for stem in UNITS:
             expected = {u.split("@")[1][: -len(".timer")] for u in self.recovery
                         if u.startswith(f"{stem}@") and u.endswith(".timer") and u != f"{stem}@.timer"}
-            self.assertEqual(expected, accounts)
+            self.assertEqual(expected, bespoke if stem.endswith("thread-rotate") else accounts, stem)
 
     def test_every_expected_unit_has_a_template(self) -> None:
         for unit in self.recovery:

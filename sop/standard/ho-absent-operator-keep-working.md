@@ -78,7 +78,7 @@ The difference: terminal names the specific items + the shelving state; anti-pat
 
 - **ADR ORG-011** (revised 2026-05-11) — the architecture this SOP pairs with.
 - **`rulebook/policies/trust-posture.md`** — the autonomy bar that defines "genuinely needs the operator's input."
-- **`feedback_drift_to_passive_smell_test.md`** (memory pin) — the prose discipline that fires the queue-check on every turn while ORG-011 Path 1 is in flight.
+- **Passive-drift smell test** — default-to-passive is a strong attractor when nothing inbound prompts you; the prose discipline is to run the queue-check on every turn while ORG-011 Path 1 is in flight.
 - **D8 (HO self-discipline)** — the directive this SOP operationalizes.
 - **D1 (the operator's bandwidth)** — the WHY: idle HO blocks the entire org; the SOP keeps the chain absorbing variance instead of routing it all upward.
 - **Lessons:** [`lessons/structural-enforcement-retires-the-prose-rule.md`](../../lessons/structural-enforcement-retires-the-prose-rule.md) (frames the prose-vs-structure layering); [`lessons/instruction-fidelity-collapse-discipline-vs-architecture.md`](../../lessons/instruction-fidelity-collapse-discipline-vs-architecture.md) (the antecedent the SOP layers against).

@@ -51,6 +51,7 @@ from typing import Any, Callable, Collection, Iterator, Literal, Mapping, NamedT
 
 from tools import codex_modal
 from tools import chronicle
+from tools import runtime_credential_gate as _credential_gate
 from tools import handoff_first
 from tools import harness_launch_spec
 from tools import tmux_target
@@ -307,6 +308,11 @@ class RuntimeStart:
     #: T-6511: True only when the controller ATTACHED to an already-live pane (nothing was started).
     #: Attach rewrites runtime.json with a fresh ``started_at``, so it is not evidence of a relaunch.
     attached: bool = False
+    #: T-7917: the harness-native session/thread id of the process THIS call launched: a uuid4 minted per
+    #: launch and passed to claude as ``--session-id``; for a controller-owned codex app-server seat,
+    #: the readiness receipt's thread id (set once ready). None for an attach and for a launch with no
+    #: knowable id (TUI codex), which keep the Chronicle's heuristic resolver.
+    native_session_id: str | None = None
 
 
 class RuntimeReplacementError(RuntimeError):
@@ -555,6 +561,9 @@ class TmuxRuntimeContext:
 
     socket: str | None = None
     scope_unit: str = TMUX_RUNTIME_SCOPE_UNIT
+    # T-6886: set ONLY by bringup_acceptance drivers whose executable is their own
+    # stand-in; opts the runtime's adapters out of the controller-owned codex route.
+    disposable_stand_in: bool = False
 
     def tmux_socket_args(self) -> tuple[str, ...]:
         return ("-L", self.socket) if self.socket else ()
@@ -1452,6 +1461,7 @@ def _runtime_payload(
     source_provenance: RuntimeSourceProvenance | None = None,
     provider_completion: Mapping[str, str] | None = None,
     session_observed_at: datetime | None = None,
+    native_session_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     launch = binding.launch
     target = binding.controller.tmux
@@ -1499,6 +1509,11 @@ def _runtime_payload(
         payload["provider_completion"] = dict(provider_completion)
     if session_id is not None and session_observed_at is not None:
         payload["session_observed_at"] = _iso(session_observed_at)
+    if native_session_ids:
+        # T-7917: what the Chronicle archives at this runtime's end (session_chronicle.recorded_native_ids),
+        # with the cwd it was launched in. Written together, only when an id is known.
+        payload["native_session_ids"] = list(native_session_ids)
+        payload["launch_cwd"] = str(binding.launch_cwd)
     return payload
 
 
@@ -1847,8 +1862,11 @@ def _cleanup_failed_created_runtime(
     from tools import harness as harness_cli
     session = binding.controller.tmux.session
     pane_pid, pane_command = harness_cli._tmux_pane_identity(session)
-    harness_cli._graceful_controller_owned_shutdown(session, pane_pid, pane_command)
+    report = harness_cli._graceful_controller_owned_shutdown(session, pane_pid, pane_command)
     _stop_created_scope_best_effort(started.scope_unit)
+    # T-7631: an orphan in the pane's process group is reported, never signalled; the caller
+    # records it in the controller evidence so it is visible rather than silent.
+    return report if isinstance(report, str) else ""
 
 
 def _wait_for_live_runtime(
@@ -2055,6 +2073,23 @@ def _session_chronicle_runner(argv: Sequence[str], *, timeout: float) -> dict[st
 _SESSION_CHRONICLE_RUNNER: Callable[..., dict[str, Any]] = _session_chronicle_runner
 
 
+def _outgoing_harness_and_cwd(
+    incoming: "PersonaBinding", state_root: Path | None,
+) -> tuple[str | None, str | None]:
+    """T-7917: (harness, cwd) of the session an H1 call ends, from the OUTGOING runtime.json record.
+    The harness is the record's. The cwd is the record's ``launch_cwd`` when it has one; a legacy record
+    without it falls back to the incoming binding's cwd only when the harness did not change (as before),
+    and to nothing across a harness change. No record names no session, so neither is passed."""
+    record = _read_json(_persona_state(incoming.persona, state_root) / "runtime.json")
+    harness = record.get("harness") if isinstance(record.get("harness"), str) and record.get("harness") else None
+    if harness is None:
+        return None, None
+    recorded = record.get("launch_cwd")
+    if isinstance(recorded, str) and recorded:
+        return harness, recorded
+    return harness, (str(incoming.launch_cwd) if harness == incoming.launch.harness else None)
+
+
 def _session_chronicle_end(
     binding: "PersonaBinding",
     *,
@@ -2062,8 +2097,13 @@ def _session_chronicle_end(
     context: TmuxRuntimeContext | None = None,
     state_root: Path | None = None,
     stage_if_dead: bool = False,
+    incoming: bool = False,
 ) -> dict[str, Any]:
     """T-5016: archive the session that is ending in ``binding``'s pane.
+
+    ``incoming`` (T-7917, H1): ``binding`` is the runtime ABOUT to start, not the one that ended, so its
+    harness and cwd must not describe the ending session. The harness and cwd come from the OUTGOING
+    runtime.json record instead (and the duty archives that record's recorded native id).
 
     ``stage_if_dead`` (H2, review M1): the duty does nothing while the pane runs
     a live process, so a post-death call can never take a live session's tap.
@@ -2076,15 +2116,17 @@ def _session_chronicle_end(
     if os.environ.get(SESSION_CHRONICLE_HOOKS_ENV, "on") == "off":
         return {"status": "disabled"}
     try:
+        harness, cwd = (_outgoing_harness_and_cwd(binding, state_root) if incoming
+                        else (str(binding.launch.harness), str(binding.launch_cwd)))
         argv = [
             sys.executable, str(SESSION_CHRONICLE_TOOL), "session-end",
             "--persona", binding.persona,
             "--cause", cause,
             "--account-home", str(binding.account_home),
-            "--harness", str(binding.launch.harness),
+            *(["--harness", harness] if harness else []),
             "--tmux-target", _target_text(binding.controller.tmux),
             "--persona-state-dir", str(_state_root(state_root)),
-            "--cwd", str(binding.launch_cwd),
+            *(["--cwd", cwd] if cwd else []),
             "--stage",
             "--entrypoint", f"runtime_controller:{cause}",
         ]
@@ -2158,6 +2200,188 @@ def _session_chronicle_rearm(
             pass
 
 
+WRAPPER_STOP_REFUSAL_SCHEMA = "pantheon-runtime-wrapper-stop-refusals/v1"
+#: T-7639 condition 1: consecutive refused graceful stops before ONE escalation (cadence-remediation-design)
+WRAPPER_STOP_ESCALATE_AFTER = 3
+
+
+def _wrapper_stop_refusals_path(persona: str, state_root: Path | None) -> Path:
+    return _persona_state(persona, state_root) / "wrapper-stop-refusals.json"
+
+
+def _record_wrapper_stop_refusal(persona: str, reason: str, *, state_root: Path | None) -> dict[str, Any]:
+    """T-7639: count a refused graceful stop, record it in controller evidence, and route ONE alert when
+    the run reaches WRAPPER_STOP_ESCALATE_AFTER (edge-triggered; the durable flag is written before the
+    alert, as in _alert_readiness_timeout_once). Never raises into the start path."""
+    out: dict[str, Any] = {"consecutive": 0, "escalated": False, "alert_routed": False}
+    try:
+        path = _wrapper_stop_refusals_path(persona, state_root)
+        prior = _read_json(path)
+        if prior.get("schema") != WRAPPER_STOP_REFUSAL_SCHEMA:
+            prior = {}
+        record = {
+            "schema": WRAPPER_STOP_REFUSAL_SCHEMA,
+            "consecutive": int(prior.get("consecutive") or 0) + 1,
+            "escalated": bool(prior.get("escalated")),
+            "last_reason": reason[:300],
+            "last_at": _iso(_utc_now()),
+        }
+        escalate = record["consecutive"] >= WRAPPER_STOP_ESCALATE_AFTER and not record["escalated"]
+        if escalate:
+            record["escalated"] = True
+        _atomic_json(path, record)
+        out.update(consecutive=record["consecutive"], escalated=record["escalated"])
+        try:
+            _append_controller_evidence(persona, "codex_wrapper_stop_refused", {
+                "reason": reason[:500], "consecutive": record["consecutive"], "escalating": escalate,
+            }, state_root=state_root)
+        except Exception:  # noqa: BLE001 -- evidence is best-effort here
+            pass
+        if escalate:
+            msg = (f"runtime-controller {persona}: {record['consecutive']} consecutive refusals to stop the live "
+                   f"codex wrapper before a respawn (T-7639); the old runtime keeps serving and every replace is "
+                   f"refused until the wrapper exits. Last reason: {record['last_reason']}. "
+                   f"Inspect controller-evidence.jsonl codex_wrapper_stop_refused.")
+            try:
+                _route_failure_alert(persona, msg[:1500], f"controller-wrapper-stop ({persona})")
+                out["alert_routed"] = True
+            except Exception as exc:  # noqa: BLE001
+                out["alert_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    except Exception as exc:  # noqa: BLE001
+        out["record_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return out
+
+
+def _clear_wrapper_stop_refusals(persona: str, *, state_root: Path | None) -> None:
+    """A clean stop (or no wrapper to stop) ends the episode and re-arms the next escalation."""
+    try:
+        _wrapper_stop_refusals_path(persona, state_root).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _pid_running(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    """T-7639: True when ``pid`` exists and is not a zombie/dead entry (state Z/X). An unreadable stat
+    for a pid that exists (EACCES) is treated as running: unknown must not read as 'nothing there'."""
+    try:
+        tail = (proc_root / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return tail[0] not in ("Z", "X", "x")
+
+
+def _stop_live_codex_wrapper_before_respawn(
+    binding: "PersonaBinding",
+    *,
+    replace: bool,
+    context: TmuxRuntimeContext | None = None,
+    state_root: Path | None = None,
+    already_stopped: bool = False,
+) -> bool:
+    """T-7639 gap 1. True when a live controller-owned codex wrapper was stopped gracefully (the caller
+    must then launch fresh); False when there is nothing to stop (no target to respawn over, or the live
+    pane is not the wrapper: a claude pane keeps today's respawn-pane -k). Reuses T-6180's pidfd-pinned
+    harness._graceful_controller_owned_shutdown: SIGTERM, Supervisor.shutdown's cleanup, session
+    disappearance as the receipt, timeout = HOLD. A HOLD, a refusal or an unreadable pane identity raises
+    RuntimeError: the start fails closed, nothing is respawned, there is no kill-session or SIGKILL
+    fallback, and the refusal is counted (one escalation after WRAPPER_STOP_ESCALATE_AFTER).
+    The refusal counter's read-modify-write is unlocked and a crash between its write and the alert
+    loses that page; both match the _alert_readiness_timeout_once precedent (review N1).
+    A non-default tmux socket is skipped (the T-6180 identity proof reads the default socket only)."""
+    if context is not None and context.tmux_socket_args():
+        return False
+    target = binding.controller.tmux
+    if not (replace or _target_known(target, **_context_kwargs(context))):
+        return False
+    from tools import harness as harness_cli
+    session = target.session
+    persona = binding.persona
+    # The pane's pid through this module's own tmux seam: no live pane process means nothing to stop
+    # (today's respawn path). A live pid whose argv cannot be read is unknown: refuse, never guess.
+    live_pid = _pane_process_pid(target, context=context)
+    if live_pid is None or not _pid_running(live_pid):
+        # T-7639 review B2: tmux keeps #{pane_pid} on a DEAD pane (remain-on-exit, or the instant after a
+        # clean stop), so a missing/zombie pid is nothing to stop: today's respawn-pane -k revives it.
+        return False
+    argv = _read_pane_cmdline(live_pid)
+    if argv is None and not _pid_running(live_pid):
+        return False                            # it exited between the two reads: nothing to stop (review nit)
+    if argv is None:
+        reason = f"live pane pid {live_pid} argv unreadable before respawn"
+        _record_wrapper_stop_refusal(persona, reason, state_root=state_root)
+        raise RuntimeError(f"T-7639: respawn refused: {reason}")
+    if not harness_cli._is_controller_owned_wrapper_argv(tuple(argv)):
+        _clear_wrapper_stop_refusals(persona, state_root=state_root)
+        return False
+    if already_stopped:  # the re-entry after a clean stop found a wrapper again: never stop-loop, never -k it
+        reason = f"a controller-owned wrapper (pid {live_pid}) is live again right after a clean stop"
+        _record_wrapper_stop_refusal(persona, reason, state_root=state_root)
+        raise RuntimeError(f"T-7639: respawn refused: {reason}")
+    try:
+        # T-6180's identity proof re-reads the pane (pid + start command) and pins it by pidfd
+        pane_pid, pane_command = harness_cli._tmux_pane_identity(session)
+        if pane_pid != live_pid:
+            raise RuntimeError(f"pane pid changed from {live_pid} to {pane_pid} before the stop")
+        harness_cli._graceful_controller_owned_shutdown(session, pane_pid, pane_command)
+    except Exception as exc:  # noqa: BLE001 -- HarnessStateError (HOLD/refusal) or an OS error
+        reason = f"graceful wrapper stop refused/held (pid {live_pid}): {type(exc).__name__}: {exc}"
+        _record_wrapper_stop_refusal(persona, reason, state_root=state_root)
+        raise RuntimeError(f"T-7639: respawn refused: {reason}") from exc
+    _clear_wrapper_stop_refusals(persona, state_root=state_root)
+    try:
+        _append_controller_evidence(persona, "codex_wrapper_stopped_before_respawn",
+                                    {"pane_pid": live_pid}, state_root=state_root)
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _mint_native_session_id(binding: "PersonaBinding") -> str | None:
+    """T-7917: a fresh claude session id for ONE launch, or None for any other harness. Minted inside
+    ``_start_runtime`` on every call, so each process actually launched (a respawn, a retry after a
+    failed readiness check, a fallback return) carries its own id: claude refuses an id that already
+    has a transcript, and runtime.json must name the argv of the process that really runs."""
+    return str(uuid.uuid4()) if binding.launch.harness == "claude" else None
+
+
+def _with_ready_native_session_id(
+    runtime_start: RuntimeStart, adapter: Any,
+) -> RuntimeStart:
+    """T-7917: once a controller-owned codex app-server seat is input-ready, record the thread id from its
+    validated readiness receipt. A launch that already carries an id, an attach, and an adapter without an
+    app-server route (TUI codex, test fakes) return ``runtime_start`` unchanged."""
+    if isinstance(runtime_start.native_session_id, str) or runtime_start.attached is True:
+        return runtime_start
+    reader = getattr(adapter, "appserver_ready_thread_id", None)
+    thread_id = reader() if callable(reader) else None
+    if isinstance(thread_id, str) and thread_id:
+        return dataclasses.replace(runtime_start, native_session_id=thread_id)
+    return runtime_start
+
+
+def _native_session_ids_for_record(
+    binding: "PersonaBinding", runtime_start: RuntimeStart, *, state_root: Path | None,
+    adapter: Any = None,
+) -> list[str]:
+    """T-7917: the ids runtime.json records for the runtime ``runtime_start`` describes. A launch records
+    its own id. An ATTACH launched nothing, so it carries forward the prior record's ids when that record
+    is this same runtime (``_state_matches``), exactly as the validated session pair is preserved."""
+    runtime_start = _with_ready_native_session_id(runtime_start, adapter)
+    if isinstance(runtime_start.native_session_id, str) and runtime_start.native_session_id:
+        return [runtime_start.native_session_id]
+    if runtime_start.attached is True:
+        prior = _read_json(_persona_state(binding.persona, state_root) / "runtime.json")
+        if _state_matches(binding, prior):
+            raw = prior.get("native_session_ids")
+            if isinstance(raw, list):
+                return [i for i in raw if isinstance(i, str) and i]
+    return []
+
+
 def _start_runtime(
     binding: "PersonaBinding",
     adapter: "PantheonHarnessAdapter",
@@ -2165,6 +2389,7 @@ def _start_runtime(
     replace: bool,
     context: TmuxRuntimeContext | None = None,
     state_root: Path | None = None,
+    _wrapper_stopped: bool = False,
 ) -> RuntimeStart:
     # ORG-106 L3a: the lowest tmux launch primitive. Every launch in this module funnels
     # here, so a deep-sleeping seat cannot be started even by a path that skipped the
@@ -2173,6 +2398,10 @@ def _start_runtime(
     target = binding.controller.tmux
     spec = adapter.build_interactive_launch(target, cwd=binding.launch_cwd)
     launch_argv = tuple(spec.argv) + _statusline_launch_args(binding, adapter, state_root=state_root)
+    # T-7917: the id this launch's process carries, minted per call (see _mint_native_session_id).
+    native_session_id = _mint_native_session_id(binding)
+    if native_session_id is not None:
+        launch_argv += ("--session-id", native_session_id)
     # T-4533: claude seats load the fleet-usage mod structurally (seat-set keys win).
     launch_env = dict(spec.env)
     if binding.launch.harness == "claude":
@@ -2193,7 +2422,7 @@ def _start_runtime(
             raise RuntimeError("cannot replace a tmux target without a live server")
         # T-5016 H1 (no server, so no live pane): reconcile the session the dead
         # server's pane last ran. Runs after this branch's preflight (review M2).
-        _session_chronicle_end(binding, cause="start", context=context, state_root=state_root)
+        _session_chronicle_end(binding, cause="start", context=context, state_root=state_root, incoming=True)
         _prepare_runtime_scope(scope_unit)
         result = _start_new_server_in_scope(
             target,
@@ -2206,11 +2435,20 @@ def _start_runtime(
         if result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip() or "tmux launch failed"
             raise RuntimeError(detail)
-        return RuntimeStart(scope_unit=scope_unit, created_scope=True)
+        return RuntimeStart(scope_unit=scope_unit, created_scope=True, native_session_id=native_session_id)
     if not _pid_in_scope(server_pid, scope_unit):
         raise RuntimeError(
             "default tmux server is not owned by the Pantheon runtime scope"
         )
+    # T-7639 gap 1: respawn-pane -k over a live controller-owned codex wrapper kills it without its
+    # cleanup (any non-HUP death orphans the app-server). After the preflight (a refused start touches
+    # nothing), stop it gracefully FIRST. A clean stop ends the session and maybe the tmux server, so
+    # the start is re-entered once as a fresh launch (the spec, and the codex launch rotation, are
+    # rebuilt against a runtime that is now down); the re-entry refuses if a wrapper is still live.
+    if _stop_live_codex_wrapper_before_respawn(binding, replace=replace, context=context, state_root=state_root,
+                                               already_stopped=_wrapper_stopped):
+        return _start_runtime(binding, adapter, replace=False, context=context, state_root=state_root,
+                              _wrapper_stopped=True)
     command_argv = _runtime_command_argv(
         launch_argv,
         scoped_env,
@@ -2218,7 +2456,7 @@ def _start_runtime(
     # T-5016 H1: whatever (re)starts this pane ends the session recorded in it;
     # archive that session first (fail-open, bounded, a no-op once archived).
     # After the preflight above (review M2), so a refused start never touches it.
-    chronicle_end = _session_chronicle_end(binding, cause="start", context=context, state_root=state_root)
+    chronicle_end = _session_chronicle_end(binding, cause="start", context=context, state_root=state_root, incoming=True)
     try:
         if replace:
             result = _run_tmux(
@@ -2280,7 +2518,7 @@ def _start_runtime(
         # old session may still be running in the pane, so give it its tap back
         # too. A no-op unless H1 actually closed a tap.
         _session_chronicle_rearm(binding, chronicle_end, context=context)
-    return RuntimeStart(scope_unit=scope_unit, created_scope=False)
+    return RuntimeStart(scope_unit=scope_unit, created_scope=False, native_session_id=native_session_id)
 
 
 def _verify_started_runtime(
@@ -2706,6 +2944,17 @@ def _raise_for_provider_completion_assessment(
             pane_may_be_mutated=True,
             readiness_evidence=evidence,
         )
+    if assessment.status == "authentication-loss":
+        raise RuntimeOperationalFailure(
+            "runtime provider completion detected authentication loss",
+            failure_class="authentication-loss",
+            cause=assessment.cause or "provider-completion-authentication-loss",
+            binding_runtime=_runtime_ref(binding),
+            runtime_start=started,
+            created_scope=started.created_scope,
+            pane_may_be_mutated=True,
+            readiness_evidence=evidence,
+        )
     raise RuntimeOperationalFailure(
         "runtime provider completion was not proven",
         failure_class="operational-readiness",
@@ -2800,7 +3049,9 @@ def _assess_provider_completion_after_input_ready(
         probe=probe,
         samples=(),
     )
-    if pre_submit.status == "subscription-cap":
+    # T-7455: a baseline already showing authentication loss is terminal too;
+    # a nonce submitted to a no-credential pane can never be echoed.
+    if pre_submit.status in ("subscription-cap", "authentication-loss"):
         return pre_submit
     handle = RuntimeHandle(
         profile=binding.launch,
@@ -2876,7 +3127,9 @@ def _assess_provider_completion_after_input_ready(
             probe=probe,
             samples=tuple(samples),
         )
-        if last.status in ("provider-completed", "subscription-cap", "operational-readiness"):
+        if last.status in (
+            "provider-completed", "subscription-cap", "authentication-loss", "operational-readiness",
+        ):
             return finish(last)
         captures_since_submit += 1
         if watching_for_swallow and captures_since_submit >= resubmit_after:
@@ -3143,8 +3396,9 @@ def _verify_runtime_input_ready(
     # The window rides on the failure's evidence instead.
     receiver_window = _candidate_receiver_window_or_unknown(
         binding, launched_at=launched_at, now=_utc_now())
+    orphan_report = ""
     if started.created_scope:
-        _cleanup_failed_created_runtime(binding, started, context=context)
+        orphan_report = _cleanup_failed_created_runtime(binding, started, context=context)
     # T-6017: the old hash-only row made two identical timeout panes impossible
     # to diagnose.  Evidence is internal, but reuse the existing pane redactor
     # and cap before persistence so a boot screen cannot turn the JSONL into an
@@ -3167,6 +3421,7 @@ def _verify_runtime_input_ready(
         "pane_text_redacted": True,
         "pane_text_truncated": pane_text_truncated,
         **(receiver_window or {}),
+        **({"orphan_report": orphan_report} if isinstance(orphan_report, str) and orphan_report else {}),
     }
     evidence_row = dict(evidence)
     evidence_row["readiness_event"] = evidence_row.pop("event")
@@ -3584,8 +3839,9 @@ def _run_post_start_commands(
     """Run the binding's declared post-runtime-start commands (T-2606 / PRE-4).
 
     Called once per actual runtime start -- first start AND every restart
-    alike, since the callers (``ensure_runtime`` and, since T-4156,
-    ``_controller_start_runtime``, both via ``_run_and_assess_post_start``)
+    alike, since the callers (``ensure_runtime``, ``_replace_runtime``, and,
+    since T-4156, ``_controller_start_runtime``, all via
+    ``_run_and_assess_post_start``)
     only reach this from the branch that just called ``_start_runtime`` --
     never on a plain reuse/attach of an already-live pane. Persona-neutral: every command, and whether the
     binding has any at all, comes from the manifest via
@@ -3796,13 +4052,14 @@ def _run_and_assess_post_start(
     """Run ``binding.controller.post_start`` after a REAL runtime start, then
     assess the pane (T-4156).
 
-    The single shared post-start step for BOTH start paths -- the consume
-    path (``ensure_runtime``) and the stateless controller's start branch
-    (``_controller_start_runtime``) -- so a swap-on-death relaunch gets the
-    same post-launch duties (pane log, Telegram 409 re-assert, boot kick) as
-    a fresh bootstrap, and the two paths cannot drift apart again. Never
-    call this on an attach/reuse of an already-live pane: nothing was
-    started there, so there is nothing to arm or kick.
+    The single shared post-start step for every real-start path -- the consume
+    path (``ensure_runtime``), a planned/forced/operator replacement
+    (``_replace_runtime``), and the stateless controller's start branch
+    (``_controller_start_runtime``) -- so every relaunch gets the same
+    post-launch duties (pane log, Telegram 409 re-assert, boot kick) as a
+    fresh bootstrap, and the paths cannot drift apart again. Never call this
+    on an attach/reuse of an already-live pane: nothing was started there, so
+    there is nothing to arm or kick.
 
     Policy (unchanged from the pre-extraction ``ensure_runtime`` body):
       - the commands themselves are FAIL-OPEN (``_run_post_start_commands``'
@@ -4035,6 +4292,8 @@ def ensure_runtime(
             source_provenance=provenance,
             provider_completion=_provider_completion_evidence(provider_completion),
             session_observed_at=session[1] if session else None,
+            native_session_ids=_native_session_ids_for_record(
+                binding, runtime_start, state_root=state_root, adapter=adapter),
         ),
     )
     _note_launch_breach(binding.persona, _runtime_ref(binding), state_root=state_root)
@@ -5011,6 +5270,10 @@ def _rehydrate_recorded_runtime_selection(
             started_at=boundary,
             source_provenance=source,
             provider_completion={"provider_completion_status": "not-applicable"},
+            native_session_ids=(
+                _native_session_ids_for_record(
+                    selected_binding, started, state_root=state_root, adapter=adapter)
+                if started is not None else None),
         ),
     )
     _append_controller_evidence(
@@ -5365,11 +5628,7 @@ def _matching_recorded_runtime_selection(
             # pane is gone now, so never rehydrate (launch) the anchor past the
             # selection loop's cooldown checks. Fall through to that loop.
             return None
-        if _managed_receiver_dies_with_runtime(selected_binding):
-            # T-6032: the receiver-present proof required by recorded rehydrate
-            # is impossible once this pane is dead. Let the ordinary viability
-            # loop launch the runtime and establish its receiver together.
-            return None
+        # T-6784: the held check precedes T-6032 so a held runtime-owned claude seat still records skipped_held.
         if _runtime_ref(selected_binding) in load_holds(selected_binding.persona, state_root=state_root):
             # T-5021: rehydrate LAUNCHES the recorded runtime; a held one never is.
             # Fall through to the initial-viability loop, which skips held runtimes.
@@ -5379,6 +5638,11 @@ def _matching_recorded_runtime_selection(
                 {"runtime": _runtime_ref(selected_binding)},
                 state_root=state_root,
             )
+            return None
+        if _managed_receiver_dies_with_runtime(selected_binding):
+            # T-6032: the receiver-present proof required by recorded rehydrate
+            # is impossible once this pane is dead. Let the ordinary viability
+            # loop launch the runtime and establish its receiver together.
             return None
         if _controller_cooldown_skip(selected_binding, state_root=state_root, now=now) is not None:
             # REBOUND 1 MINOR 1: rehydrate LAUNCHES the recorded runtime; one the
@@ -5635,6 +5899,23 @@ def ensure_viable_runtime(
                     failure_class=None,
                     cause="operator-hold",
                     readiness={},
+                    teardown={},
+                    receiver={},
+                    cooldown={"opened": "false"},
+                    source_provenance={},
+                )
+            )
+            continue
+        credential_skip = _fallback_credential_skip(candidate, ordered)
+        if credential_skip is not None:
+            attempts.append(
+                _viability_attempt(
+                    sequence=len(attempts) + 1,
+                    binding=candidate,
+                    status="skipped-held",
+                    failure_class=None,
+                    cause=credential_skip,
+                    readiness={"credential_gate": credential_skip.split(":", 1)[-1]},
                     teardown={},
                     receiver={},
                     cooldown={"opened": "false"},
@@ -7813,6 +8094,7 @@ def begin_planned_transition(
     message_id: str | None,
     primary_resets_at: str | None,
     quota_evidence: Mapping[str, str] | None,
+    live_match_basis: str | None = None,
     state_root: Path | None = None,
 ) -> PlannedTransitionBeginResult:
     """Begin the planned-quota barrier without executing the cooperative swap."""
@@ -7864,18 +8146,21 @@ def begin_planned_transition(
     if message_id:
         state["message_id"] = message_id
     _atomic_json(_transition_path(persona, state_root), state)
+    opened_evidence = {
+        "trigger": "planned-quota",
+        "outgoing_harness": outgoing_harness,
+        "outgoing_profile": outgoing_profile,
+        "incoming_harness": incoming_harness,
+        "incoming_profile": incoming_profile,
+        "message_id": message_id,
+        "primary_resets_at": primary_resets_at,
+    }
+    if live_match_basis is not None:
+        opened_evidence["live_match_basis"] = live_match_basis
     _append_controller_evidence(
         persona,
         "planned_transition_barrier_started",
-        {
-            "trigger": "planned-quota",
-            "outgoing_harness": outgoing_harness,
-            "outgoing_profile": outgoing_profile,
-            "incoming_harness": incoming_harness,
-            "incoming_profile": incoming_profile,
-            "message_id": message_id,
-            "primary_resets_at": primary_resets_at,
-        },
+        opened_evidence,
         state_root=state_root,
     )
     return PlannedTransitionBeginResult(
@@ -8276,7 +8561,12 @@ def _replace_runtime(
 ) -> RuntimeHandle:
     from tools.persona_bringup import build_adapter
 
-    adapter = build_adapter(target, harness_home=target.account_home)
+    if context is not None and context.disposable_stand_in:
+        adapter = build_adapter(
+            target, harness_home=target.account_home, disposable_stand_in=True,
+        )
+    else:
+        adapter = build_adapter(target, harness_home=target.account_home)
     boundary = _utc_now()
     runtime_start = _start_runtime(
         target,
@@ -8299,6 +8589,13 @@ def _replace_runtime(
         except RuntimeError:
             _clear_stale_runtime_state(target.persona, state_root=state_root)
             raise
+        _run_and_assess_post_start(
+            target,
+            runtime_start,
+            adapter,
+            state_root=state_root,
+            context=context,
+        )
         started = _utc_now()
         session = _runtime_record_session_observation(
             target, runtime_start, boundary_at=boundary, state_root=state_root
@@ -8316,6 +8613,8 @@ def _replace_runtime(
                 runtime_scope_unit=runtime_start.scope_unit,
                 source_provenance=provenance,
                 session_observed_at=session[1] if session else None,
+                native_session_ids=_native_session_ids_for_record(
+                    target, runtime_start, state_root=state_root, adapter=adapter),
             ),
         )
         handle = RuntimeHandle(
@@ -9739,6 +10038,10 @@ def _planned_handoff_step(
         ):
             problem = "model-authored handoff has not changed since request"
     if problem is None:
+        # T-7432: the outgoing codex seat acked a fresh HANDOFF; record it for launch rotation.
+        from tools import codex_rotation_ack
+        codex_rotation_ack.record_ack_if_codex(
+            current.profile.harness, target.account_home, handoff_path=source)
         return handoff_text
     count = int(state.get("handoff_rerequest_count") or 0)
     window_start = requested_at
@@ -11879,25 +12182,93 @@ def _replace_cli_value(argv: list[str], flag: str, value: str) -> None:
     argv[index + 1] = value
 
 
+# T-7465: profiles whose Claude auth IS the OAuth file; any other profile (API key,
+# backend override) must not read "healthy" off that file.
+_AUTH_LOSS_OAUTH_FILE_PROFILES = frozenset({"interactive-subscription"})
+# T-7465: the only pattern whose server-side cause the file can clear. account-disabled,
+# login-required (incl. revoked OAuth token) leave the file reading OK.
+_AUTH_LOSS_TRANSIENT_PATTERN = "http-401"
+
+
+def _authentication_loss_credential_verdict(
+    persona: str, binding: "PersonaBinding"
+) -> tuple[str, str]:
+    """T-7465: file-read classification of the seat's own Claude credential.
+
+    Reuses credential_expiry_monitor.classify() (pure file read; the controller runs
+    AS the seat account, so it reads its own credential, never via sudo). Returns
+    (verdict, reason); only verdict "OK" means healthy. Never raises, and never
+    returns credential contents: the reason is the classifier's fixed strings,
+    flattened and bounded.
+    """
+    try:
+        import getpass
+
+        from tools import credential_expiry_monitor as cem
+
+        harness = getattr(binding.launch, "harness", None)
+        profile = getattr(binding.launch, "profile", None)
+        if harness != "claude" or profile not in _AUTH_LOSS_OAUTH_FILE_PROFILES:
+            return "UNKNOWN", f"runtime {harness}/{profile} does not authenticate from the OAuth credential file"
+        user = getpass.getuser()
+        if binding.account != user:
+            return "UNKNOWN", "seat account differs from the controller user; credential not read"
+        verdict, reason = cem.classify(persona, {"sudo_user": user})
+        return str(verdict), " ".join(str(reason).split())[:160]
+    except Exception as exc:  # noqa: BLE001 -- dispatch must never become a launch gate
+        return "UNKNOWN", f"classifier error ({type(exc).__name__})"
+
+
 def _authentication_loss_ticket_argv(
-    argv: Sequence[str], persona: str, binding: "PersonaBinding"
+    argv: Sequence[str],
+    persona: str,
+    binding: "PersonaBinding",
+    credential_verdict: tuple[str, str] | None = None,
+    pattern_id: str | None = None,
 ) -> list[str]:
-    """Specialize episode_store's generic repair ticket without weakening its delivery contract."""
+    """Specialize episode_store's generic repair ticket without weakening its delivery contract.
+
+    T-7465: a credential that reads healthy (verdict OK) makes the launch-time signal a
+    probable transient 401, so the ticket asks the system orchestrator to verify and
+    clear, not to contact the operator. Any other or unknown verdict keeps the human step.
+    """
     out = list(argv)
     runtime_ref = _binding_runtime_ref(binding)
-    title = f"Recover {persona} {runtime_ref} provider login"
-    ask = (
-        f"HC recorded a corroborated, sticky authentication_loss marker for affected seat "
-        f"{persona}, runtime {runtime_ref}. Claim this from the system-orchestrator pool; "
-        "contact the operator so he is ready for the provider browser authorization, inform the "
-        "affected seat, then use HC's existing operator swap via proactive_swap_init.py to "
-        f"enter {runtime_ref} with an exact correlation id and completion receipt. Complete "
-        "the /login handshake with the operator. Independently verify the replacement credential "
-        "and operator-channel delivery, then clear the sticky marker with tools/harness.py, "
-        "verify startup and mailbox continuity, and resolve this ticket. Never create, copy, "
-        "reveal, or revoke credentials; never build a second launcher or receiver handoff; "
-        "and never clear or resolve merely because the pane signal disappeared."
-    )
+    verdict, reason = credential_verdict or ("UNKNOWN", "credential not checked")
+    evidence = f" Credential check: {verdict} ({reason}); pattern: {pattern_id or 'unknown'}."
+    if verdict == "OK" and pattern_id == _AUTH_LOSS_TRANSIENT_PATTERN:
+        title = (
+            f"Check {persona} {runtime_ref} auth-loss: healthy credential, "
+            "likely transient 401"
+        )
+        ask = (
+            f"HC recorded a sticky authentication_loss marker for affected seat {persona}, "
+            f"runtime {runtime_ref}, but its credential file reads healthy, so this is "
+            f"likely a transient 401.{evidence} Claim this from the system-orchestrator "
+            "pool. A file read cannot prove the login works, so verify LIVE: clear the sticky "
+            f"marker with tools/harness.py {persona} clear-cooldown {runtime_ref} --reason "
+            "\"T-7465 transient 401 with healthy credential file\", then confirm the seat "
+            "relaunches authenticated (a real turn completes and no new authentication_loss "
+            "marker is recorded), verify startup and mailbox continuity, and resolve this "
+            "ticket. Do not involve the operator unless the 401 recurs or the credential reads "
+            "dead; then treat the credential as dead, contact the operator, and use the recovery "
+            "route in sop/remediation/agent-oauth-relogin.md. Never create, copy, reveal, or revoke "
+            "credentials, and never clear or resolve merely because the pane signal disappeared."
+        )
+    else:
+        title = f"Recover {persona} {runtime_ref} provider login"
+        ask = (
+            f"HC recorded a corroborated, sticky authentication_loss marker for affected seat "
+            f"{persona}, runtime {runtime_ref}.{evidence} Claim this from the system-orchestrator pool; "
+            "contact the operator so he is ready for the provider browser authorization, inform the "
+            "affected seat, then use HC's existing operator swap via proactive_swap_init.py to "
+            f"enter {runtime_ref} with an exact correlation id and completion receipt. Complete "
+            "the /login handshake with the operator. Independently verify the replacement credential "
+            "and operator-channel delivery, then clear the sticky marker with tools/harness.py, "
+            "verify startup and mailbox continuity, and resolve this ticket. Never create, copy, "
+            "reveal, or revoke credentials; never build a second launcher or receiver handoff; "
+            "and never clear or resolve merely because the pane signal disappeared."
+        )
     _replace_cli_value(out, "--title", title[:100])
     _replace_cli_value(out, "--ask", ask)
     _replace_cli_value(out, "--serves", "reliable re-authentication dispatch after provider credential loss")
@@ -11935,14 +12306,22 @@ def _authentication_loss_spec(persona: str, binding: "PersonaBinding"):
     )
 
 
-def _authentication_loss_ports(persona: str, binding: "PersonaBinding", ports=None):
+def _authentication_loss_ports(
+    persona: str,
+    binding: "PersonaBinding",
+    ports=None,
+    classifier_evidence: Mapping[str, Any] | None = None,
+):
     from tools import episode_store
 
     effective = ports or episode_store.Ports(repo=Path(__file__).resolve().parent.parent)
     base_filer = effective.filer or episode_store._make_default_filer(effective.resolved_repo())
     return dataclasses.replace(
         effective,
-        filer=lambda argv: base_filer(_authentication_loss_ticket_argv(argv, persona, binding)),
+        filer=lambda argv: base_filer(_authentication_loss_ticket_argv(
+            argv, persona, binding, _authentication_loss_credential_verdict(persona, binding),
+            (classifier_evidence or {}).get("pattern_id"),
+        )),
     )
 
 
@@ -11965,7 +12344,7 @@ def _dispatch_authentication_loss_ticket(
     return episode_store.observe(
         spec,
         verdict,
-        ports=_authentication_loss_ports(persona, binding, ports),
+        ports=_authentication_loss_ports(persona, binding, ports, classifier_evidence),
         state_dir=_authentication_loss_state_dir(persona, state_root=state_root),
     )
 
@@ -12051,6 +12430,29 @@ def _run_authentication_loss_dispatch(
         )
 
 
+def _fallback_credential_skip(
+    binding: "PersonaBinding", candidates: Sequence["PersonaBinding"]
+) -> str | None:
+    """T-7654 (T-7592 4th finding): skip reason for a DECLARED FALLBACK whose credential does
+    not prove a sign-in, else None. Declared = the runtime ref is in the seat policy's
+    ``fallbacks`` (own policy or any sibling candidate's), so it does not depend on the
+    position in a partial candidate list. The primary is deliberately exempt: a fresh seat's
+    first /login happens in its live pane. Read-only (stat + read, no network); any fault,
+    including the gate itself raising, is a skip (fail closed)."""
+    try:
+        ref = _binding_runtime_ref(binding)
+        declared: set[str] = set()
+        for item in (binding, *candidates):
+            policy = getattr(getattr(item, "controller", None), "policy", None)
+            declared.update(str(r) for r in (getattr(policy, "fallbacks", ()) or ()))
+        if ref not in declared:
+            return None
+        verdict = _credential_gate.binding_verdict(binding)
+        return None if verdict.selectable else verdict.skip_reason
+    except Exception as exc:  # noqa: BLE001 -- unknown must not stand in for "signed in"
+        return f"{_credential_gate.GATE_NAME}:probe-error-{type(exc).__name__}"
+
+
 def _select_viable_runtime(
     persona: str,
     candidates: Sequence["PersonaBinding"],
@@ -12090,6 +12492,10 @@ def _select_viable_runtime(
         ref = _binding_runtime_ref(binding)
         if ref in holds:
             skipped.append({"runtime": ref, "reason": "held"})
+            continue
+        credential_skip = _fallback_credential_skip(binding, candidates)
+        if credential_skip is not None:
+            skipped.append({"runtime": ref, "reason": credential_skip})
             continue
         attempt = load_last_attempt(persona, _binding_runtime_slug(binding), state_root=state_root)
         if _runtime_blocked_record(attempt):
@@ -13481,12 +13887,15 @@ def _complete_prior_harness_receiver_after_start(
     deadline (`PRIOR_RECEIVER_POST_INNER_TIMEOUT_SECONDS`) clearly shorter than
     the outer subprocess timeout, so the outer kill cannot land mid-restore.
 
-    Called AFTER `_run_and_assess_post_start`, i.e. only once the new claude
-    runtime is input-ready and has passed the post-hook cap assessment. A
-    watchdog restored before that assessment would stay enabled if the
-    assessment then swapped the seat back to codex (the controller's
-    codex launch runs no claude-to-codex PRE), and the watchdog self-restarts
-    a session whose claude child is absent.
+    Start path: called AFTER `_run_and_assess_post_start`, once the new claude
+    runtime is input-ready and past the post-hook cap assessment. Attach path
+    (T-7540): called right after the attach PRE heal, on a live pane that
+    already matches the selected claude binding. Restoring the watchdog before
+    a later swap back to codex is safe: since T-4184 every controller codex
+    launch runs `_quiesce_prior_harness_receiver_before_start` (fresh start,
+    respawn and the codex-attach heal), and its only skip ("no claude evidence
+    AND a pending snapshot") cannot apply once this POST has completed the
+    snapshot. The bridge's own claude-presence proof still gates the restore.
 
     FAIL-OPEN, NEVER RAISES: claude is already running with its own receiver,
     so a failure here is degraded (watchdog still off, snapshot pending), not
@@ -14336,13 +14745,25 @@ def _controller_start_runtime(
             # poller running under this (selected, already live) claude pane.
             # Probe it and stop it; never refuse the attach (claude is up), a
             # failed stop only alerts. No-op for non-comms/codex bindings.
-            _stop_prior_harness_receiver_before_start(
+            attach_pre_receipt = _stop_prior_harness_receiver_before_start(
                 binding,
                 live_argv=argv,
                 state_root=state_root,
                 backend=receiver_backend,
                 probe=True,
                 refusal="alert-only",
+            )
+            # T-7540: the POST half of a codex-to-claude handoff must run on attach
+            # too. 2026-11-29 recovery: the PRE above stopped the codex poller, the
+            # controller attached to the already-live claude pane, and the POST
+            # (restore watchdog units, complete the receiver-topology snapshot) never
+            # ran: the watchdog stayed off for 4 days and the pending snapshot made
+            # the next claude-to-codex switch skip quiescing it. The live pane already
+            # matches the selected claude binding (input-ready), which is the
+            # precondition the POST documents. Gated on a pending snapshot, fail-open,
+            # never raises; a no-op for codex and non-comms bindings.
+            _complete_prior_harness_receiver_after_start(
+                binding, attach_pre_receipt, state_root=state_root, backend=receiver_backend
             )
             # T-4184 mirror heal: attaching to a live codex pane of a comms
             # persona quiesces the claude side and starts the codex poller if
@@ -14415,6 +14836,8 @@ def _controller_start_runtime(
     )
     _verify_started_runtime(binding, runtime_start, state_root=state_root)
     _verify_runtime_input_ready(binding, runtime_start, state_root=state_root, adapter=adapter)
+    # T-7917: a controller-owned codex app-server seat is ready, so its thread id is known.
+    runtime_start = _with_ready_native_session_id(runtime_start, adapter)
     # T-6235: input-ready proves only that the local TUI can accept keys.  A
     # fallback-return launch can pass that transport gate while Claude is
     # blocked behind its monthly-spend-limit adjustment modal.  Require the
@@ -14953,6 +15376,13 @@ def dbus_health_properties(
         viability_status = "viable"
     elif earliest is not None:
         viability_status = "cooldown-hold"
+    elif any(str(x.get("reason", "")).startswith(_credential_gate.GATE_NAME) for x in _skipped) and all(
+        str(x.get("reason", "")).split(":", 1)[0]
+        in {"held", "runtime-blocked", "authentication-loss", _credential_gate.GATE_NAME}
+        for x in _skipped
+    ):
+        # T-7654: awaiting an operator sign-in, not exhausted (the controller sleeps in-process).
+        viability_status = "all-held"
     else:
         viability_status = "exhausted"
 
@@ -15083,6 +15513,8 @@ def _persist_runtime_record_on_launch(
             runtime_scope_unit=runtime_start.scope_unit,
             source_provenance=provenance,
             session_observed_at=session[1] if session else None,
+            native_session_ids=_native_session_ids_for_record(
+                binding, runtime_start, state_root=state_root),
         ),
     )
     return "persisted"
@@ -15367,7 +15799,16 @@ def controller_main(
                     load_last_attempt(persona, _binding_runtime_slug(binding), state_root=state_root)
                 )
             }
-            operator_wait_refs = blocked_refs | authentication_loss_refs
+            # T-7654: a credential-gated declared fallback is operator-wait too (the operator
+            # signs it in); without this a held/blocked primary + unsigned fallback returned 1
+            # and crash-looped the unit (reviewer BLOCKER, T-5021/T-5028/T-6444 regression).
+            credential_gated_refs = {
+                str(row.get("runtime"))
+                for row in skipped
+                if str(row.get("reason", "")).startswith(_credential_gate.GATE_NAME)
+                and str(row.get("runtime")) not in holds
+            }
+            operator_wait_refs = blocked_refs | authentication_loss_refs | credential_gated_refs
             if earliest is None and held_refs and all(
                 ref in holds or ref in operator_wait_refs for ref in held_refs
             ):
@@ -15387,7 +15828,9 @@ def controller_main(
                         f"({', '.join(held_refs)}); sleeping {sleep_seconds:g}s"
                         + (f" (runtime_blocked: {', '.join(sorted(blocked_refs))})" if blocked_refs else "")
                         + (f" (authentication_loss: {', '.join(sorted(authentication_loss_refs))})"
-                           if authentication_loss_refs else ""),
+                           if authentication_loss_refs else "")
+                        + (f" (fallback-credential-gate: {', '.join(sorted(credential_gated_refs))})"
+                           if credential_gated_refs else ""),
                         file=sys.stderr,
                     )
                 except Exception:  # noqa: BLE001 -- a closed log pipe must not abort
@@ -15938,6 +16381,7 @@ def _argv_harness_hit(argv: Sequence[str], binding: "PersonaBinding") -> bool:
 
 _MODEL_FLAGS = ("--model", "-m")
 _CONFIG_FLAGS = ("--config", "-c")
+_PROFILE_FLAGS = ("--profile", "-p")
 
 
 def _explicit_argv_models(argv: Sequence[str]) -> list[str]:
@@ -15972,8 +16416,10 @@ def _argv_explicit_model_signals(argv: Sequence[str]) -> tuple[list[str], bool]:
 
     Recognises `--model X`, `--model=X`, `-m X`, `-m=X`, glued `-mX`, and codex config
     overrides `-c model=X` / `--config model=X` (also `-c=model=X`, `--config=model=X`,
-    glued `-cmodel=X`), quotes stripped. ``malformed`` is True when a model/config flag has
-    no usable value (trailing, or followed by another flag): the model is then unknown."""
+    glued `-cmodel=X`), quotes stripped. A config profile can set the model without naming
+    it in argv, and an unresolved shell expression can hide the effective config override;
+    both are unknown. ``malformed`` is True when model evidence has no usable value (a
+    trailing flag, a following flag, a profile, or an unresolved expression)."""
     values: list[str] = []
     malformed = False
 
@@ -15985,6 +16431,9 @@ def _argv_explicit_model_signals(argv: Sequence[str]) -> tuple[list[str], bool]:
     def take_config(kv: str | None) -> None:
         nonlocal malformed
         if kv is None:
+            malformed = True
+            return
+        if "$" in kv or "`" in kv:
             malformed = True
             return
         value, bad = _config_override_model(kv)
@@ -16005,6 +16454,17 @@ def _argv_explicit_model_signals(argv: Sequence[str]) -> tuple[list[str], bool]:
             values.append(arg[len("-m="):])
         elif arg.startswith("-m") and not arg.startswith("--") and len(arg) > 2:
             values.append(arg[2:])
+        elif arg in _PROFILE_FLAGS:
+            # Even a well-formed profile name is insufficient model evidence:
+            # resolving it requires the effective Codex config, which this
+            # proc-argv-only safety gate deliberately does not guess.
+            malformed = True
+        elif arg.startswith("--profile="):
+            malformed = True
+        elif arg.startswith("-p="):
+            malformed = True
+        elif arg.startswith("-p") and not arg.startswith("--") and len(arg) > 2:
+            malformed = True
         elif arg in _CONFIG_FLAGS:
             take_config(take_next(index))
         elif arg.startswith("--config="):
@@ -16023,7 +16483,8 @@ def _argv_model_evidence(argv: Sequence[str], binding: "PersonaBinding") -> str:
     absence is not evidence against the binding -- but an explicit different model
     flag IS, and wins over any incidental substring hit.  T-6683: glued `-m<x>`, codex
     `-c model=<x>` overrides and ANY differing explicit value read as contradicted, and a
-    model flag with no usable value reads as unknown; only a clean no-signal argv is absent."""
+    model flag with no usable value, a profile selector, or an unresolved config expression
+    reads as unknown; only a clean no-signal argv is absent."""
     model = binding.launch.model
     if not model:
         return "positive"
@@ -16103,6 +16564,62 @@ def _match_live_binding_for_reconcile(
     return _match_live_binding(bindings, model_optional_if_sole_harness=True, **kwargs)
 
 
+def _proc_start_utc(pid: int, *, proc_root: Path) -> datetime | None:
+    """When process ``pid`` started (UTC), from <proc_root>/<pid>/stat and <proc_root>/stat btime; None when
+    either is unreadable (the caller then proves nothing)."""
+    try:
+        stat_text = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+        ticks = int(stat_text.rsplit(")", 1)[1].split()[19])
+        btime = next(int(line.split()[1]) for line in (proc_root / "stat").read_text().splitlines()
+                     if line.startswith("btime "))
+        return datetime.fromtimestamp(btime + ticks / os.sysconf("SC_CLK_TCK"), tz=timezone.utc)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _argv_session_id(argv: Sequence[str] | None) -> str | None:
+    """The uuid after ``--session-id`` (or in ``--session-id=<uuid>``) in a live launch argv."""
+    items = list(argv or ())
+    for index, item in enumerate(items):
+        if item == "--":
+            break
+        value = items[index + 1] if item == "--session-id" and index + 1 < len(items) else (
+            item.split("=", 1)[1] if item.startswith("--session-id=") else None)
+        if value is not None:
+            try:
+                return value if str(uuid.UUID(value)) == value.lower() else None
+            except ValueError:
+                return None
+    return None
+
+
+def _reconciled_native_session_ids(
+    binding: "PersonaBinding", prior: Mapping[str, Any], live_argv: Sequence[str] | None, pid: int,
+    *, proc_root: Path,
+) -> list[str] | None:
+    """T-7917: the native ids a reconcile may write for the LIVE runtime, or None (the legacy heuristic).
+    Proven identity, in order:
+    1. the live process's own argv names its ``--session-id`` (every controller claude launch since T-7917);
+    2. the prior record is this same runtime: same harness and tmux target, it carries ids, and it was
+       written no earlier than this process started (a record of an EARLIER process predates it).
+    Anything else (no argv id, no prior ids, a record older than the process, an unreadable process start)
+    proves nothing and is left to the legacy heuristic."""
+    from_argv = _argv_session_id(live_argv)
+    if from_argv:
+        return [from_argv]
+    raw = prior.get("native_session_ids")
+    ids = [i for i in raw if isinstance(i, str) and i] if isinstance(raw, list) else []
+    if not ids or prior.get("harness") != binding.launch.harness:
+        return None
+    if prior.get("tmux_target") != _target_text(binding.controller.tmux):
+        return None
+    wrote = _parse_iso_or_none(prior.get("started_at"))
+    proc_started = _proc_start_utc(pid, proc_root=proc_root)
+    if wrote is None or proc_started is None or wrote < proc_started - timedelta(seconds=5):
+        return None
+    return ids
+
+
 def reconcile_runtime_record(
     persona: str,
     *,
@@ -16159,6 +16676,8 @@ def reconcile_runtime_record(
         started_at=started,
         runtime_scope_unit=(context.scope_unit if context is not None else TMUX_RUNTIME_SCOPE_UNIT),
         source_provenance=provenance,
+        native_session_ids=_reconciled_native_session_ids(
+            binding, current, _argv, pid, proc_root=proc_root),
     )
     # Honest marker: this is an out-of-band REPAIR of the record, not a fresh launch.
     payload["last_structural_event"] = "record_reconciled"

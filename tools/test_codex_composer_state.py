@@ -335,9 +335,12 @@ class RegionBoundaryTest(unittest.TestCase):
             text = read(name)
             if ESC not in text or "onboarding_trust" in name:
                 continue
-            last = [ln for ln in cc._ANY_ESC_RE.sub("", text).splitlines() if ln.strip()][-1]
+            nonblank = [ln for ln in cc._ANY_ESC_RE.sub("", text).splitlines() if ln.strip()]
+            if len(nonblank) >= 2 and cc._HINT_ROW_RE.match(nonblank[-1]):
+                nonblank = nonblank[:-1]  # T-7393: codex 0.172 idle hint row under the footer
             with self.subTest(name):
-                self.assertIsNotNone(cc._FOOTER_RE.match(last), last)
+                # T-7467: a wrapped titled footer ends in a continuation row; judge the block.
+                self.assertIsNotNone(cc._footer_block_start(nonblank), nonblank[-1])
             checked += 1
         self.assertGreaterEqual(checked, 5)
 

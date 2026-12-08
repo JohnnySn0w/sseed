@@ -28,6 +28,6 @@ This is the **`incidents/2026-06-09-push-block-misdiagnosis`** shape verbatim �
 - `lessons/2026-07-28-failure-presents-as-absence.md` — sibling deep-shape (absence is unfalsifiable).
 - `lessons/2026-07-28-name-the-other-hypothesis-before-asserting-a-state.md` — sibling (competing-hypothesis discipline).
 - `incidents/corpus-analysis-mast-2026-08-06.md` §Method note — where this lesson was first stated inline, from the same T-2476 work.
-- HO auto-memory `feedback_verify_negative_claims_from_logs` — Orchestrator's narrower, logs-specific version of the same discipline (know the success-path signature; prefer datastore ground-truth); this lesson generalizes it from logs to *any* primary source and from HO to *any* dispatcher.
+- Orchestrator's per-seat rule "verify negative claims from logs": the narrower, logs-specific version of the same discipline (know the success-path signature; prefer datastore ground-truth); this lesson generalizes it from logs to *any* primary source and from HO to *any* dispatcher.
 - `rulebook/principles.md` §P7 (minimal-cost verification) — why re-deriving is the right call: the check is one fetch.
 - Source of the live instance: MAST, arXiv:2503.13657. Proposal: T-2508 (Specialist). Placement: Orchestrator.

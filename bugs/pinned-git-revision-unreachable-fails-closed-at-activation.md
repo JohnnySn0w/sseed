@@ -114,4 +114,3 @@ A bugged binding prints `FAIL ... fatal: path '<path>' exists on disk, but not i
 
 - Full v2 verdict: `/tmp/claude-1000/-home-claude/9554c38b-318c-4867-be3f-29391913b770/scratchpad/t3338-v2-review-verdict.md` (session-local, non-durable). Ticket-side annotations at `tickets/done/T-3338.md` when Consultant resolves — search for "V2 POSTIMPL REVIEWER" and "V3 POSTIMPL REVIEWER APPROVE" for the audit chain.
 
-Related pins: [[reference_cross_persona_identity_surface_review_via_bundle]] (how these reviews get done cross-account).

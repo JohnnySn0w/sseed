@@ -27,12 +27,14 @@ DBUS_DAEMON = shutil.which("dbus-daemon")
 BUS_NAMES = {
     "host-substrate": "org.pantheon.HealthFixture.HostSubstrate",
     "mailbox": "org.pantheon.HealthFixture.Mailbox",
+    "pantheon-config": "org.pantheon.PantheonConfig1",
     "watch": "org.pantheon.HealthFixture.Watch",
     "germination-engine": "org.pantheon.GerminationEngine1",
 }
 OBJECT_PATHS = {
     "host-substrate": "/org/pantheon/HealthFixture/HostSubstrate",
     "mailbox": "/org/pantheon/HealthFixture/Mailbox",
+    "pantheon-config": "/org/pantheon/PantheonConfig1/Health",
     "watch": "/org/pantheon/HealthFixture/Watch",
     "germination-engine": "/org/pantheon/GerminationEngine1/Health",
 }
@@ -80,7 +82,7 @@ def _watch_repo(root: Path) -> Path:
 
 @requires_private_bus
 class ComponentHealthPrivateBusTests(unittest.TestCase):
-    def test_private_bus_getall_runs_real_provider_chain_for_all_three_components(self) -> None:
+    def test_private_bus_getall_runs_real_provider_chain_for_all_five_components(self) -> None:
         import dbus
         import dbus.bus
 
@@ -121,6 +123,14 @@ class ComponentHealthPrivateBusTests(unittest.TestCase):
         state = work / "mailbox-state.json"
         state.write_text(json.dumps({"schema": 1, "installed": [], "managed_wake": [], "attestation": None}), encoding="utf-8")
         watch_repo = _watch_repo(work)
+        pantheon_checkout = work / "pantheon-config"
+        hooks = pantheon_checkout / ".githooks"
+        hooks.mkdir(parents=True)
+        for name in ("pre-commit", "commit-msg", "pre-push"):
+            hook = hooks / name
+            hook.write_text("#!/bin/sh\n", encoding="utf-8")
+            hook.chmod(0o755)
+        shutil.copy(REPO / "instance.yaml", pantheon_checkout / "instance.yaml")
         run_state = work / "run-state"
         run_state.mkdir()
         config = work / "driver.json"
@@ -132,6 +142,7 @@ class ComponentHealthPrivateBusTests(unittest.TestCase):
             "mailbox_state": str(state),
             "watch_repo": str(watch_repo),
             "watch_run_state": str(run_state),
+            "pantheon_checkout": str(pantheon_checkout),
             "bus_names": BUS_NAMES,
             "object_paths": OBJECT_PATHS,
             "engine_observation": {"germination-engine": {"simulated": True}},
@@ -190,6 +201,13 @@ class ComponentHealthPrivateBusTests(unittest.TestCase):
                         (6, "reports-byte-sequence-clean"),
                     )}
                     self.assertEqual({str(key) for key in payload["Subcomponents"]}, expected)
+                    self.assertNotIn("evaluation", payload["Subcomponents"])
+                if component == "pantheon-config":
+                    self.assertEqual(str(payload["Status"]), "degraded")
+                    self.assertEqual(
+                        str(payload["Subcomponents"]["PC-6-attestations-current"]),
+                        "degraded",
+                    )
                     self.assertNotIn("evaluation", payload["Subcomponents"])
                 status = connection.call_blocking(
                     BUS_NAMES[component], OBJECT_PATHS[component], D.PROPERTIES_INTERFACE,

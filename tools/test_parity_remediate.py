@@ -313,12 +313,28 @@ class TestRunStatePauseVetoesRepairEndToEnd(unittest.TestCase):
         applied, _logs = self._main([])
         self.assertEqual(applied, ["artisan", "mason"])
 
-    def test_an_operator_pause_without_pause_id_is_still_repaired(self):
+    def test_an_operator_pause_without_pause_id_vetoes_the_intake_axis(self):
+        # T-6901: an operator (L1) pause holds against the inbox-consumer repair.
         rec = self._record()
         del rec["pause_id"]
         self._put(rec)
+        applied, logs = self._main([])
+        self._assert_vetoed(applied, logs)
+        self.assertEqual(applied, ["mason"])
+        self.assertTrue([m for m in logs if "operator pause (L1)" in m], logs)
+
+    def test_an_expired_operator_pause_is_repaired_again(self):
+        rec = self._record()
+        del rec["pause_id"]
+        rec.update(indefinite=False, expires="2026-11-02T11:30:00Z")
+        self._put(rec)
         applied, _logs = self._main([])
         self.assertEqual(applied, ["artisan", "mason"])
+
+    def test_unreadable_reader_stays_fail_open(self):
+        from unittest import mock
+        with mock.patch("tools.seat_state.safe_effective_for", return_value=None):
+            self.assertEqual(TestMainHonoursSeatMaintenance._run_main(self, held=set()), ["specialist", "mason"])
 
     def test_testkit_run_state_pause_is_skipped(self):
         from tools.seat_state_testkit import eff

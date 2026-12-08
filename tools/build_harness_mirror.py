@@ -171,11 +171,13 @@ not scrubbed by it; they never echo a manifest pattern or a regex error's text.
 from __future__ import annotations
 
 import argparse
+import atexit
 import difflib
 import fnmatch
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import re
 import struct
@@ -677,10 +679,10 @@ def _spliced(text: str, rx, rep: str) -> tuple:
     out, pos, n = [], 0, 0
     for mt in rx.finditer(text):
         if mt.start() == mt.end():
-            raise ManifestError("regex_subs: a zero-width match (it would insert bytes "
+            raise ManifestError("a zero-width match (it would insert bytes "
                                 "where nothing matched)")
         if _has_pua(mt.group()):
-            raise ManifestError("regex_subs: a match spans a protected literal "
+            raise ManifestError("a match spans a protected literal "
                                 "(narrow the pattern)")
         out.append(text[pos:mt.start()])
         out.append(rep)
@@ -689,7 +691,150 @@ def _spliced(text: str, rx, rep: str) -> tuple:
     return "".join(out), n
 
 
-def apply_subs(text: str, protect, subs, regex_subs=None, hits=None) -> str:
+# T-6856: wall-clock budget for ONE regex_subs rule over ONE file. A catastrophic or
+# quadratic pattern must fail the build, not wedge it. SIGALRM cannot do this: _sre only
+# checks signals in group backtracking, not in a single-repeat scan (`[a-z]+@` over a long
+# run). So every rule application runs in a killable forked worker, reused across rules and
+# files within one build, and killed when the budget is exceeded. Read at call time.
+REGEX_BUDGET_S = 5.0
+_KILL_GRACE_S = 1.0
+
+
+def _die_with_parent(parent_pid: int) -> None:
+    """Best-effort: SIGKILL this worker when the parent dies (Linux PR_SET_PDEATHSIG), then
+    close the race where the parent died before the prctl landed. Elsewhere the pipe-EOF
+    path (the parent end is closed in the child) still covers an idle worker."""
+    try:
+        import ctypes
+        import signal
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG = 1
+    except Exception:  # noqa: BLE001  (unavailable: skip, best-effort)
+        pass
+    if os.getppid() != parent_pid:
+        os._exit(0)
+
+
+def _regex_child(conn, parent_conn=None, parent_pid=None) -> None:
+    """Worker loop: (seq, pattern, replace, text) in; (seq, tag, ...) out, the seq echoed so
+    the parent can reject a stale reply (no exception pickling)."""
+    if parent_conn is not None:
+        parent_conn.close()  # inherited by fork: closing it lets us see EOF when the parent dies
+    if parent_pid is not None:
+        _die_with_parent(parent_pid)
+    while True:
+        try:
+            job = conn.recv()
+        except EOFError:
+            return
+        if job is None:
+            return
+        seq, pattern, rep, text = job
+        try:
+            out, n = _spliced(text, re.compile(pattern), rep)
+            conn.send((seq, "ok", out, n))
+        except ManifestError as exc:
+            conn.send((seq, "err", str(exc)))
+        except Exception as exc:  # noqa: BLE001  (never leave the parent waiting)
+            conn.send((seq, "err", f"internal {type(exc).__name__} in the regex worker"))
+
+
+class _RegexWorker:
+    def __init__(self):
+        if multiprocessing.current_process().daemon:
+            raise ManifestError("regex_subs need a killable worker process, which a daemonic "
+                                "process cannot start; refusing to run unbounded")
+        # NOTE: fork under a threaded parent (pytest-xdist) can emit a DeprecationWarning on
+        # newer Pythons; the child only runs _spliced, so it is accepted here.
+        try:
+            ctx = multiprocessing.get_context("fork")
+        except ValueError:
+            raise ManifestError("regex_subs need the 'fork' multiprocessing context; "
+                                "refusing to run unbounded") from None
+        self._seq = 0
+        self._poisoned = False
+        self.conn, child = ctx.Pipe()
+        self.proc = ctx.Process(target=_regex_child, args=(child, self.conn, os.getpid()),
+                                daemon=True)
+        self.proc.start()
+        child.close()
+
+    def alive(self) -> bool:
+        return not self._poisoned and self.proc.is_alive()
+
+    def run(self, pattern: str, rep: str, text: str, budget: float):
+        """('ok', out, n) | ('err', msg) | None on timeout (caller must drop the worker).
+        The budget covers pickling and transfer as well as the regex itself."""
+        self._seq += 1
+        seq = self._seq
+        try:
+            self._poisoned = True  # until a reply for THIS job is consumed
+            self.conn.send((seq, pattern, rep, text))
+            if not self.conn.poll(budget):
+                return None
+            reply = self.conn.recv()
+        except (EOFError, OSError):
+            raise ManifestError("the regex worker died unexpectedly") from None
+        if (not isinstance(reply, tuple) or len(reply) < 2 or reply[0] != seq):
+            raise ManifestError("the regex worker reply is out of sequence "
+                                "(stale or mismatched); dropping the worker")
+        self._poisoned = False
+        return reply[1:]
+
+    def close(self) -> None:
+        try:
+            self.proc.terminate()
+            self.proc.join(_KILL_GRACE_S)
+            if self.proc.is_alive():
+                self.proc.kill()
+                self.proc.join()
+        finally:
+            self.conn.close()
+            self.proc.close()
+
+
+_WORKER = None
+
+
+def _shutdown_worker() -> None:
+    global _WORKER
+    w, _WORKER = _WORKER, None
+    if w is not None:
+        w.close()
+
+
+atexit.register(_shutdown_worker)
+
+
+def _apply_rule(i: int, rs: dict, text: str, path) -> tuple:
+    """Apply regex_subs[i] to text in the worker; (output, matches)."""
+    global _WORKER
+    where_ = f" ({path})" if path else ""
+    try:
+        if _WORKER is None or not _WORKER.alive():
+            _shutdown_worker()
+            _WORKER = _RegexWorker()
+        res = _WORKER.run(rs["pattern"], rs["replace"], text, REGEX_BUDGET_S)
+    except ManifestError as exc:
+        _shutdown_worker()
+        raise ManifestError(f"regex_subs[{i}]{where_}: {exc}") from None
+    except BaseException:
+        # An interrupt between send and recv leaves a reply in flight: drop the worker so
+        # the next job can never read this job's reply.
+        _shutdown_worker()
+        raise
+    if res is None:
+        _shutdown_worker()
+        raise ManifestError(f"regex_subs[{i}]{where_}: exceeded the {REGEX_BUDGET_S}s "
+                            "wall-clock budget (catastrophic or quadratic pattern? "
+                            "narrow it)")
+    if res[0] == "err":
+        raise ManifestError(f"regex_subs[{i}]{where_}: {res[1]}")
+    return res[1], res[2]
+
+
+def apply_subs(text: str, protect, subs, regex_subs=None, hits=None,
+               path=None) -> str:
     if _has_pua(text):
         raise ManifestError("private-use-area character in a text source "
                             "(reserved for the protect mask)")
@@ -703,13 +848,14 @@ def apply_subs(text: str, protect, subs, regex_subs=None, hits=None) -> str:
         rep = sub["replace"]
         text = pat.sub(lambda m, rep=rep: rep + (m.groupdict().get("ps") or ""), text)
     for i, rs in enumerate(regex_subs or []):
-        text, n = _spliced(text, re.compile(rs["pattern"]), rs["replace"])
+        text, n = _apply_rule(i, rs, text, path)
         if hits is not None:
             hits[i] = hits.get(i, 0) + n
     for key, lit in masks:
         text = text.replace(key, lit)
     if _has_pua(text):
-        raise ManifestError("a protect sentinel survived in the output")
+        raise ManifestError(f"{path + ': ' if path else ''}a protect sentinel survived "
+                            "in the output")
     return text
 
 
@@ -972,6 +1118,13 @@ def _jpeg(d: bytes) -> str | None:
             return None                 # APP0 must be JFIF or JFXX (T-6832)
         if mk == 0xEE and (d[i + 2:i + ln][:5] != b"Adobe" or ln != 14):
             return None                 # APP14 must be Adobe, 12 payload bytes (T-6832)
+        if mk == 0xE0 and d[i + 2:i + ln][:5] == b"JFIF\x00":
+            # JFIF 1.02: 14 payload bytes (JFIF\0, version 2, units 1, densities 4,
+            # Xthumb, Ythumb at payload offsets 12, 13) + 3*Xthumb*Ythumb (T-6856)
+            if ln < 16 or ln != 16 + 3 * d[i + 2 + 12] * d[i + 2 + 13]:
+                return None
+            if d[i + 2 + 12] * d[i + 2 + 13]:
+                meta = True             # an embedded thumbnail is an unvetted image
         if mk == 0xE0 and d[i + 2:i + ln][:5] == b"JFXX\x00":
             meta = True                 # JFXX carries an embedded thumbnail: metadata
         if mk == 0xFE or (0xE1 <= mk <= 0xEF and mk != 0xEE):
@@ -1095,8 +1248,9 @@ def _ico(d: bytes) -> str | None:
 #         IEND 0 (a chunk that is the right type with a payload to smuggle is refused)
 #   JPEG  marker walk to EOI incl. entropy data, no trailing bytes; COM and every APPn
 #         except APP0 (JFIF) and APP14 (Adobe) refused as metadata; APP0 must start
-#         JFIF\0 or JFXX\0 (JFXX is refused as metadata) and APP14 must be Adobe with
-#         exactly 12 payload bytes, else the walk is refused
+#         JFIF\0 or JFXX\0 (JFXX is refused as metadata), a JFIF APP0 must be exactly
+#         16 + 3*Xthumb*Ythumb long (a non-zero thumbnail is refused as metadata), and
+#         APP14 must be Adobe with exactly 12 payload bytes, else the walk is refused
 #   GIF   block walk to the trailer; comment/plain-text/non-NETSCAPE application
 #         extensions refused as metadata
 #   WebP  RIFF size + chunk list; EXIF/XMP/ICCP refused as metadata; unknown chunks refused
@@ -1382,6 +1536,15 @@ def _vet(path: str, oid: str, data: bytes, audio: _BlobAllow, nonutf: _BlobAllow
 
 def build(src: GitSource, cfg, m: dict, gate_src: GitSource | None = None,
           content: GitSource | None = None) -> BuildResult:
+    """See _build. Always reaps the regex worker (T-6856), also on an exception."""
+    try:
+        return _build(src, cfg, m, gate_src, content)
+    finally:
+        _shutdown_worker()
+
+
+def _build(src: GitSource, cfg, m: dict, gate_src: GitSource | None = None,
+           content: GitSource | None = None) -> BuildResult:
     """Build the payload, then run the leak gate over ALL of it (never optional).
     gate_src: where pattern sources b-e are read; default the source commit. Only
     the frozen-input acceptance tests pass another (their source sha predates the
@@ -1448,7 +1611,8 @@ def build(src: GitSource, cfg, m: dict, gate_src: GitSource | None = None,
         text = apply_rules(text, f.get("rules"), path, res.errors)
         if len(res.errors) != n_err:
             continue
-        text = apply_subs(text, m.get("protect"), m.get("subs"), m.get("regex_subs"), hits)
+        text = apply_subs(text, m.get("protect"), m.get("subs"), m.get("regex_subs"), hits,
+                          path=spath)
         if ext and not _unchanged(spath, raw, text.encode("utf-8"), audio, recipes, res):
             continue
         res.entries.append(Entry(path, sentry[0], text.encode("utf-8"), cls, spath))
@@ -1517,7 +1681,7 @@ def _include_blob(csrc, m: dict, p: str, rel: str, audio, nonutf, res, recipes=(
         res.entries.append(Entry(rel, mode, data, "include", p))
         return
     text = apply_subs(data.decode("utf-8"), m.get("protect"), m.get("subs"),
-                      m.get("regex_subs"), hits)
+                      m.get("regex_subs"), hits, path=p)
     if not _unchanged(p, data, text.encode("utf-8"), audio, recipes, res):
         return
     res.entries.append(Entry(rel, mode, text.encode("utf-8"), "include", p))

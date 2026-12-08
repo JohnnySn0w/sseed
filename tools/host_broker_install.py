@@ -145,8 +145,14 @@ CLOSURE_DATA_FILES: Final = (
     ("registry/systems.yaml", "load_repo_op_registry (runtime_table.load_checkout_op_registry)"),
     ("instance.yaml", "agent_role_map import-time read; executor direct-fire --manifest"),
     ("tools/mcp_allowlist.yaml", "persona_installer and host-broker MCP admission gate"),
+    # T-6809: the seat-side standing reader (engine/standing_bridge) recomputes the host-substrate manifest digest
+    # from this file plus instance.yaml inside the rev-pinned copy; absent, every published read is stale forever
+    ("tools/germinate/components/host-substrate.manifest.yaml", "standing_bridge host_substrate_manifest_sha256 (published-standing reader)"),
     # T-5961: the fleet-usage periodic timer instance of a codex seat is its appserver seat name
-    ("harness/codex/appserver_seats.json", "persona_installer _fleet_usage_seat (codex fleet-usage timer instance)"),
+    # T-7833: the seat-side standing reader also reads it (manifest_merge.codex_seats via tools.appserver_seats) to
+    # recompute a managed codex seat's merged digest; absent, every such published read refuses
+    ("harness/codex/appserver_seats.json",
+     "persona_installer _fleet_usage_seat (codex fleet-usage timer instance); standing_bridge host_substrate_manifest_sha256 (codex seat names)"),
 )
 CLOSURE_DATA_DIRS: Final = (
     # (dir, file suffix filter or "", reader). Top-level files only.

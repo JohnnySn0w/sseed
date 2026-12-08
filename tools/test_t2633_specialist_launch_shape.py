@@ -78,10 +78,10 @@ class SpecialistLaunchShapeTest(unittest.TestCase):
         )
         codex = self.specialist["codex"]
         self.assertEqual(codex["profile"], "interactive-chatgpt")
-        self.assertEqual(codex["model"], "gpt-5.6-sol")
+        self.assertEqual(codex["model"], "gpt-6.2-sol")
         overrides = codex["native"]["config_overrides"]
         self.assertEqual(overrides["approval_policy"], "never")
-        self.assertEqual(overrides["model_reasoning_effort"], "high")
+        self.assertEqual(overrides["model_reasoning_effort"], "medium")
 
     def test_persona_binding_unchanged(self) -> None:
         # Deliverable 1 touches ONLY harness_runtime.roles.specialist -- the

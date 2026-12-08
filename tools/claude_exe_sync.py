@@ -35,6 +35,9 @@ Usage (root):  claude_exe_sync.py --account agent-recovery --dest /opt/pantheon/
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -65,6 +68,10 @@ MANIFEST_PATH = Path("/etc/codex-recovery/manifest.json")
 BROKER_PATH = Path("/usr/local/sbin/codex-recovery")
 STATE_DIR = Path("/var/lib/pantheon-claude-exe-sync")
 SHADOW_NAME = "manifest.last.json"   # the bytes this tool last wrote (or an operator baselined)
+LOCK_NAME = "manifest.lock"          # T-6786: serialises every manifest+shadow read-modify-write
+# T-6786: flock has no native timeout, so poll LOCK_NB up to this bound. It sits under the
+# unit's TimeoutStartSec=300s so a stuck waiter fails with a journaled SyncError, not a SIGTERM.
+LOCK_TIMEOUT_S = 240.0
 AUDIT_NAME = "audit.jsonl"           # sibling root log; the broker's audit log has one writer
 MANIFEST_MODE = 0o644
 MAX_MANIFEST_BYTES = 1 << 20
@@ -242,15 +249,46 @@ def sync(
     target_key: str | None = None,
     state_dir: Path = STATE_DIR,
     validate: Validator | None = None,
+    lock_timeout: float = LOCK_TIMEOUT_S,
 ) -> dict:
-    """Copy, repoint, prune, then (if `manifest`) regenerate the unstick
-    allowlist. The manifest baseline is checked FIRST, so a drifted manifest
-    fails closed before anything on disk changes."""
+    """Read the seat's version and payload (no lock), then under the manifest
+    lock (T-6786): check the baseline, install, list the new exe, repoint, prune
+    and relist. The seat-controlled reads change nothing on disk and run BEFORE
+    the lock (a stalled seat read must not block other seats); the manifest
+    baseline is still checked before anything on disk changes, so a drifted
+    manifest fails closed before any install or repoint."""
     check_dest_safe(dest, owner_uid=owner_uid, trusted_uids=trusted_uids)
-    is_target = True
-    if manifest is not None:
+    # T-6786 F1: read_version and the payload read run the seat's npm tree through
+    # `runuser cat` with no read timeout; keep them outside manifest.lock.
+    package_dir = account_home / PACKAGE_REL
+    version = read_version(account, package_dir, reader)
+    payload = None
+    if not (dest / version / EXE_NAME).exists():
+        payload = reader(account, package_dir / "bin" / EXE_NAME)
+        if not payload.startswith(b"\x7fELF"):
+            raise SyncError("refusing a non-ELF claude.exe")
+    pre = (version, payload)
+    if manifest is None:
+        # T-6786: no manifest or shadow is touched, and <dest> is per seat (one systemd
+        # instance never overlaps itself), so there is nothing shared to lock.
+        lock = contextlib.nullcontext()
+    else:
         if validate is None or not target_key:
             raise SyncError("manifest regeneration needs a validator and a target key")
+        # T-6786: held from the baseline check to the final allowlist write, even for a
+        # non-target account (its baseline check still races a writer's manifest/shadow pair).
+        lock = _manifest_lock(state_dir, owner_uid=owner_uid, owner_gid=owner_gid, timeout=lock_timeout)
+    with lock:
+        return _sync_locked(account, dest, account_home=account_home, reader=reader, owner_uid=owner_uid,
+                            owner_gid=owner_gid, keep=keep, live=live, trusted_uids=trusted_uids,
+                            manifest=manifest, target_key=target_key, state_dir=state_dir, validate=validate, pre=pre)
+
+
+def _sync_locked(account, dest, *, account_home, reader, owner_uid, owner_gid, keep, live,
+                 trusted_uids, manifest, target_key, state_dir, validate, pre) -> dict:
+    version, payload = pre
+    is_target = True
+    if manifest is not None:
         raw = check_manifest_baseline(manifest, state_dir, manifest_owner_uid=owner_uid)
         # T-5114: an account can be synced before it is a broker target (B14 S5
         # adds the target after the seat relaunches onto the copy). Keep the copy
@@ -258,14 +296,37 @@ def sync(
         # still fails closed on a drifted manifest.
         targets = json.loads(raw).get("targets")
         is_target = isinstance(targets, dict) and target_key in targets
-    package_dir = account_home / PACKAGE_REL
-    version = read_version(account, package_dir, reader)
-    existed = (dest / version / EXE_NAME).exists()
+    do_allowlist = manifest is not None and is_target
+
+    def allowlist() -> tuple[dict | None, list[str]]:
+        paths = eligible_exe_paths(dest, owner_uid=owner_uid, trusted_uids=trusted_uids)
+        return regenerate_allowlist(
+            manifest, target_key, paths,
+            state_dir=state_dir, validate=validate, manifest_owner_uid=owner_uid,
+            manifest_owner_gid=owner_gid, account=account,
+        ), paths
+
+    existed = (dest / version / EXE_NAME).exists()  # re-checked under the lock
     if not existed:
-        payload = reader(account, package_dir / "bin" / EXE_NAME)
-        if not payload.startswith(b"\x7fELF"):
-            raise SyncError("refusing a non-ELF claude.exe")
+        if payload is None:  # installed-then-gone between pre-read and lock: stay correct
+            package_dir = account_home / PACKAGE_REL
+            payload = reader(account, package_dir / "bin" / EXE_NAME)
+            if not payload.startswith(b"\x7fELF"):
+                raise SyncError("refusing a non-ELF claude.exe")
         install_version(dest, version, payload, owner_uid=owner_uid, owner_gid=owner_gid)
+    # T-6786 ordering: list the new exe BEFORE `current` points at it. This first
+    # list is a superset (every eligible version on disk, the old current included,
+    # prune candidates too) because the old current must stay allowlisted until it
+    # moves; pruning is only known afterwards. A failure here leaves `current`
+    # untouched, and any later failure leaves it on an allowlisted exe.
+    event = None
+    if do_allowlist:
+        event, listed = allowlist()
+        # T-6786 F2: enforce, not just order. `current` must never move onto an exe
+        # the allowlist step did not list (e.g. an existing dir failing the trust checks).
+        if str(dest / version / EXE_NAME) not in listed:
+            raise SyncError(f"{dest / version / EXE_NAME} is not an eligible allowlist path; "
+                            "refusing to point current at it")
     changed = point_current(dest, version)
     # Constraint 5: prune keeps current, the newest `keep` and every version a
     # live process runs, and the allowlist is regenerated from what survives.
@@ -276,12 +337,8 @@ def sync(
         print(f"claude_exe_sync: {target_key!r} is not a broker target yet; "
               "copy kept, allowlist step skipped", file=sys.stderr)
     elif manifest is not None:
-        event = regenerate_allowlist(
-            manifest, target_key, eligible_exe_paths(dest, owner_uid=owner_uid, trusted_uids=trusted_uids),
-            state_dir=state_dir, validate=validate, manifest_owner_uid=owner_uid,
-            manifest_owner_gid=owner_gid, account=account,
-        )
-        result["allowlist_changed"] = event is not None
+        second, _ = allowlist()  # T-6786: drop pruned paths; a no-op when unchanged
+        result["allowlist_changed"] = event is not None or second is not None
     return result
 
 
@@ -355,6 +412,42 @@ def _state_dir(state_dir: Path, *, owner_uid: int) -> Path:
     return state_dir
 
 
+@contextlib.contextmanager
+def _manifest_lock(state_dir: Path, *, owner_uid: int, owner_gid: int, timeout: float = LOCK_TIMEOUT_S):
+    """T-6786: exclusive flock on <state_dir>/manifest.lock, root 0600, one link,
+    O_CLOEXEC. Yields the fd. Fails closed (SyncError) on any problem or timeout;
+    the caller never proceeds unlocked."""
+    state_dir = _state_dir(state_dir, owner_uid=owner_uid)
+    path = state_dir / LOCK_NAME
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise SyncError(f"cannot open lock {path}: {exc}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid or st.st_nlink != 1:
+                raise SyncError(f"lock {path} must be a single-link regular file owned by uid {owner_uid}")
+            os.fchown(fd, owner_uid, owner_gid)
+            os.fchmod(fd, 0o600)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise SyncError(f"could not take lock {path} within {timeout:g}s") from exc
+                    time.sleep(0.1)
+        except OSError as exc:
+            raise SyncError(f"cannot take lock {path}: {exc}") from exc
+        yield fd
+    finally:
+        os.close(fd)  # closing the fd releases the flock
+
+
 def _audit(state_dir: Path, event: dict) -> None:
     """Constraint 4: one JSON line per change, in a sibling root log."""
     fd = os.open(state_dir / AUDIT_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -387,7 +480,8 @@ def regenerate_allowlist(
     manifest_owner_uid: int = 0, manifest_owner_gid: int = 0, account: str = "",
 ) -> dict | None:
     """Rewrite ONLY targets[target_key].foreground_exe_allowlist (constraints
-    1-4). Returns the audit event, or None when the list is already right."""
+    1-4). Returns the audit event, or None when the list is already right.
+    The CALLER must hold _manifest_lock (T-6786); this does not lock itself."""
     state_dir = _state_dir(state_dir, owner_uid=manifest_owner_uid)
     raw = check_manifest_baseline(manifest, state_dir, manifest_owner_uid=manifest_owner_uid)
     obj = json.loads(raw)
@@ -419,11 +513,18 @@ def regenerate_allowlist(
 
 def rebaseline(
     manifest: Path, *, state_dir: Path, validate: Validator,
-    manifest_owner_uid: int = 0, manifest_owner_gid: int = 0,
+    manifest_owner_uid: int = 0, manifest_owner_gid: int = 0, lock_timeout: float = LOCK_TIMEOUT_S,
 ) -> dict:
     """Operator action (never the timer): accept the manifest as it is now.
     It is validated, rewritten in canonical form (same JSON, normalised
     whitespace) and recorded as the baseline."""
+    with _manifest_lock(state_dir, owner_uid=manifest_owner_uid, owner_gid=manifest_owner_gid,
+                        timeout=lock_timeout):  # T-6786
+        return _rebaseline_locked(manifest, state_dir=state_dir, validate=validate,
+                                  manifest_owner_uid=manifest_owner_uid, manifest_owner_gid=manifest_owner_gid)
+
+
+def _rebaseline_locked(manifest, *, state_dir, validate, manifest_owner_uid, manifest_owner_gid) -> dict:
     state_dir = _state_dir(state_dir, owner_uid=manifest_owner_uid)
     raw = _read_manifest(manifest, owner_uid=manifest_owner_uid)
     validate(manifest)

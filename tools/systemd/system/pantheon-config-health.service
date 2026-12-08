@@ -1,0 +1,8 @@
+[Unit]
+Description=Pantheon pantheon-config Health1 exporter (dark T-6096 resource)
+ConditionPathExists=/run/pantheon/health1/pantheon-config-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/false
+NoNewPrivileges=yes

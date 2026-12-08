@@ -39,6 +39,10 @@ from tools import repo_reconciler as RR
 REPO_ROOT = Path(__file__).resolve().parents[4]
 COMPONENTS = REPO_ROOT / "tools" / "germinate" / "components"
 FILES = ("pantheon-config.yaml", "pantheon-config.py", "pantheon-config_handlers.py", "pantheon-config.invariants.yaml")
+FIXTURE_SOURCES = (
+    "tools/systemd/system/pantheon-config-health.service",
+    "tools/dbus/system.d/org.pantheon.PantheonConfig1.conf",
+)
 CID = "pantheon-config"
 CK = "pantheon-config-test"
 SIM_URL = "sim://pantheon-config"
@@ -658,6 +662,10 @@ def _repo(tmp_path: Path, target: str) -> Path:
     (repo / "tools" / "germinate" / "components").mkdir(parents=True)
     for name in FILES:
         shutil.copy(COMPONENTS / name, repo / "tools" / "germinate" / "components" / name)
+    for source in FIXTURE_SOURCES:
+        destination = repo / source
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO_ROOT / source, destination)
     (repo / "checkouts").mkdir()
     doc = {
         "schema_version": 1,

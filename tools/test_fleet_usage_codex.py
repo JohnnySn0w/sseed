@@ -66,7 +66,7 @@ class MappingTests(unittest.TestCase):
         r = rows()
         self.assertEqual((r[T1]["model"], r[T1]["model_source"]), ("gpt-5.6-sol", "turn_context"))
         # turn_context without a model -> the seat's appserver_seats.json model
-        self.assertEqual((r[T2]["model"], r[T2]["model_source"]), ("gpt-5.6-sol", "seat_config"))
+        self.assertEqual((r[T2]["model"], r[T2]["model_source"]), ("gpt-6.2-sol", "seat_config"))
         # a model failing the safe pattern is not trusted
         self.assertEqual(r[T3]["model_source"], "seat_config")
 
@@ -83,8 +83,8 @@ class MappingTests(unittest.TestCase):
         self.assertIsNone(fuc.ROLLOUT_RE.match(f"rollout-2026-10-28T01-58-16-{ROOT}.jsonl\n"))
 
     def test_seat_config_reads_the_repo_file(self):
-        self.assertEqual(fuc.seat_config_model("consultant"), "gpt-5.6-sol")
-        self.assertEqual(fuc.seat_config_model("watchman"), "gpt-5.6-sol")
+        self.assertEqual(fuc.seat_config_model("consultant"), "gpt-6.2-sol")
+        self.assertEqual(fuc.seat_config_model("watchman"), "gpt-6.2-sol")
         self.assertIsNone(fuc.seat_config_model("orchestrator"))
 
     def test_root_and_subagent_attribution(self):
@@ -136,18 +136,29 @@ class ExportTests(unittest.TestCase):
         self.dir = Path(self._tmp.name) / "fleet-usage"
         self.dir.mkdir()
 
+    def provision(self, turns_mode=0o2755, seat_mode=0o2755):
+        """What persona_installer lays down (T-5986/T-7743): turns/ 2755, turns/consultant 2755."""
+        turns = self.dir / "turns"
+        turns.mkdir()
+        os.chmod(turns, turns_mode)
+        seat = turns / "consultant"
+        seat.mkdir()
+        os.chmod(seat, seat_mode)
+        return seat
+
     def test_dry_run_by_default_writes_nothing(self):
         out = fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, env=CONSULTANT)
         self.assertEqual(out["days"], {"2026-10-28": 3, "2026-10-29": 0})
         self.assertFalse((self.dir / "turns").exists())
 
     def test_commit_writes_day_files_the_ledger_reads(self):
+        self.provision()
         fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
         target = self.dir / "turns" / "consultant" / "2026-10-28.jsonl"
         self.assertEqual(len(target.read_text().splitlines()), 3)
         self.assertEqual(oct(target.stat().st_mode & 0o777), "0o644")
-        # review N2: turns/ setgid + sticky, as the mod creates it
-        self.assertEqual(oct((self.dir / "turns").stat().st_mode & 0o7777), "0o3775")
+        # T-7743: the existing provisioned modes are left unchanged (2755 turns/, never widened)
+        self.assertEqual(oct((self.dir / "turns").stat().st_mode & 0o7777), "0o2755")
         self.assertEqual(oct((self.dir / "turns" / "consultant").stat().st_mode & 0o7777), "0o2755")
         res = ful.read_rows(self.dir)
         self.assertEqual(len(res.rows), 3)
@@ -155,12 +166,34 @@ class ExportTests(unittest.TestCase):
         self.assertFalse((self.dir / "turns" / "consultant" / "2026-10-29.jsonl").exists())
 
     def test_export_is_idempotent(self):
+        self.provision()
         fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
         target = self.dir / "turns" / "consultant" / "2026-10-28.jsonl"
         first = target.read_bytes()
         fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
         self.assertEqual(target.read_bytes(), first)
         self.assertEqual([p.name for p in target.parent.iterdir()], ["2026-10-28.jsonl"])
+
+    def test_missing_turns_dir_is_refused_not_created(self):
+        with self.assertRaisesRegex(ValueError, r"fleet-usage\.turns.*persona_installer|persona_installer.*fleet-usage\.turns"):
+            fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
+        self.assertFalse((self.dir / "turns").exists())
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_missing_seat_dir_is_refused_not_created(self):
+        (self.dir / "turns").mkdir()
+        os.chmod(self.dir / "turns", 0o2755)
+        with self.assertRaisesRegex(ValueError, r"fleet-usage\.seat.*persona_installer|persona_installer.*fleet-usage\.seat"):
+            fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
+        self.assertFalse((self.dir / "turns" / "consultant").exists())
+        self.assertEqual(list((self.dir / "turns").iterdir()), [])
+
+    def test_existing_2755_seat_dir_under_2755_turns_is_written_unchanged(self):
+        seat = self.provision()
+        out = fuc.export(SESSIONS, "consultant", self.dir, days=2, now=NOW, commit=True, env=CONSULTANT)
+        self.assertEqual(out["written"], [str(seat / "2026-10-28.jsonl")])
+        self.assertEqual(oct((self.dir / "turns").stat().st_mode & 0o7777), "0o2755")
+        self.assertEqual(oct(seat.stat().st_mode & 0o7777), "0o2755")
 
     def test_never_creates_the_top_dir(self):
         with self.assertRaises(ValueError):

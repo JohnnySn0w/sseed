@@ -37,7 +37,7 @@ claude -p "..." --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
 
 **Trap:** do NOT reach for `--bare` — it skips OAuth/keychain entirely (auth strictly `ANTHROPIC_API_KEY`), which breaks the keyless-seat sub-billing model that headless-under-Max depends on.
 
-**Blast radius:** any bulk headless executor (GEPA Phase 2 rollouts, future eval loops) repeats the collision per call if unflagged. Recovery from a dropped binding historically required a session restart; the Bot-API curl fallback (`reference_telegram_botapi_sendmessage_fallback`) covers outbound in the meantime.
+**Blast radius:** any bulk headless executor (GEPA Phase 2 rollouts, future eval loops) repeats the collision per call if unflagged. Recovery from a dropped binding historically required a session restart; a direct Bot API `sendMessage` call (curl, token from the seat's channels/telegram/.env) covers outbound in the meantime.
 
 The third shape is for a probe that needs user-scope agents, skills or hooks and therefore can't use `--safe-mode` or `--setting-sources ""`. The plugin is now more aggressive than a 409: `server.ts` (0.0.7) SIGTERMs whichever process holds `~/.claude/channels/telegram/bot.pid`, so the live seat's poller process dies outright (it does not just lose the binding). Recovery is `/mcp` → reconnect in the live pane, or a controller cycle. `tools/persona_orientation_live_probe.py` carries the third shape as `ISOLATION_ARGS`.
 

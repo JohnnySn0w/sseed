@@ -57,6 +57,10 @@ SHOW_ARGV = (
 )
 PS_ARGV = ("ps", "-u", "codex", "-o", "pid=,ppid=,args=")
 OLD_EXECSTART = "/usr/bin/python3 /home/codex/codex-telegram/run_poller.py"
+OLD_UNIT_EXECSTARTS = (
+    OLD_EXECSTART,
+    "/usr/bin/python3 %h/codex-telegram/run_poller.py",
+)
 
 
 class HandoverError(RuntimeError):
@@ -513,7 +517,7 @@ def _preflight_owner(
         for line in live.read_text(encoding="utf-8").splitlines()
         if line.startswith("ExecStart=")
     ]
-    if exec_lines != [OLD_EXECSTART]:
+    if len(exec_lines) != 1 or exec_lines[0] not in OLD_UNIT_EXECSTARTS:
         raise HandoverError("old-unit", "installed old unit ExecStart is not the reviewed home-local poller")
     if _journal_has_conflict(runtime, binding, state["ActiveEnterTimestamp"]):
         raise HandoverError("telegram-conflict", "old receiver already has an exact conflict marker")

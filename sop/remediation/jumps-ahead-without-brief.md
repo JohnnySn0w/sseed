@@ -58,7 +58,7 @@ Ranked by precedent + cost.
 
 - **Paths A, B, C: HO-autonomous.** Stay-idle-rule reaffirmation (Path A) is core orchestrator discipline; worker-only redispatch (Path B) and whole-team redispatch with persona-audit (Path C) are in `trust-posture.md` auto-approve scope. Persona-amendment tickets are file-level (filing tickets with `parent_ticket` linkage is below the bar per trust-posture); ratification of the persona-amendment itself is above the bar. **D3 wait-time-bound: REBOUND fires immediately on detection of pre-brief emission; brief-delivery same-turn.**
 - **D3 calibration check.** Jumps-ahead-without-brief sits in the high-severity tier because it pre-conditions other discipline failures (b33's cascade). **Threshold: two Path-A applications within a week across any cycles warrants a persona-amendment ticket filed for the relevant worker type** (not just the specific worker instance — implementer-persona, reviewer-persona, etc.). The pattern is worker-class-conditioning rather than single-instance variance.
-- **Cross-cycle pattern observation.** Track Path-A applications across cycles for the same worker type — recurrence is the signal that persona-tier amendment is overdue. Per `feedback_active_team_worker_check.md` and the cycle-stats augmentation work (`sop/standard/cycle-stats-augmentation.md`), the cycle-stats roll-up is where this tracking belongs structurally.
+- **Cross-cycle pattern observation.** Track Path-A applications across cycles for the same worker type — recurrence is the signal that persona-tier amendment is overdue. Per the cycle-stats augmentation work (`sop/standard/cycle-stats-augmentation.md`), the cycle-stats roll-up is where this tracking belongs structurally.
 
 ## Upstream prevention
 

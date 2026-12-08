@@ -131,6 +131,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -139,30 +140,25 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    # APPEND, never insert(0): verify-hook-integrity.sh appends tools/ so the clone's
+    # mailbox.py cannot shadow the stdlib `mailbox` (T-4473).
+    sys.path.append(_TOOLS_DIR)
+import agent_role_map as _arm  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 CANON_DIR = REPO / "tools" / "hooks"
-# Every Claude Code persona account on the VPS, per README.md §Topology (six as of
-# ORG-042 + ORG-043) — NOT just the original three.
+# Every Claude Code persona account on the VPS, DERIVED from instance.yaml (T-7604).
 #
-# WHY THIS LIST IS DANGEROUS TO GET WRONG, and it was wrong from 2026-07-20 to 2026-07-28:
-# it read ("claude", "agent-specialist", "agent-recovery") — the pre-ORG-042 topology.
-# Archivist (agent_secondhead), Mason (agent_sub1) and Artisan (agent_sub2) were simply absent, so a
-# deploy of ANY hook reported success while silently covering three of six accounts. The
-# missing entries cannot announce themselves: a skipped account produces no error, no
-# warning, and no row in the plan — its absence is indistinguishable from it being fine.
-# Same defect class as the hook this was first used to deploy: a check whose blind spot
-# reads as a pass. Verified 2026-07-28: `id agent_secondhead/agent_sub1/agent_sub2` all resolve.
-#
-# When a persona is added, THIS LIST IS PART OF BRINGUP. An account absent here is an
-# account that silently stops receiving hook updates.
-DEFAULT_ACCOUNTS = (
-    "claude",            # Orchestrator — HO
-    "agent-specialist",   # Specialist — specialist
-    "agent-recovery",   # Recovery — recovery
-    "agent_secondhead",         # Archivist — second head (ORG-042)
-    "agent_sub1",          # Mason — sub-orchestrator seat (ORG-043)
-    "agent_sub2",          # Artisan — sub-orchestrator seat (ORG-043)
-)
+# This was a hand list (2026-07-20 to 2026-12-04) and failed twice the same silent way: a
+# seat absent here silently stops receiving hook updates — no error, no warning, no plan
+# row (first agent_secondhead/agent_sub1/agent_sub2, then bridge/Herald). A skipped account is
+# indistinguishable from a healthy one, so the list is now agent_role_map's
+# claude_fleet_accounts(): every instance.yaml role with harness claude-code. Codex-harness
+# accounts (codex, codex-fallback) are excluded on purpose: that harness never reads
+# ~/.claude/hooks. Order is sorted (nothing depends on it). --accounts still overrides.
+DEFAULT_ACCOUNTS = tuple(_arm.claude_fleet_accounts())
 
 ACTION_PULL = "pull"      # symlinked deployment — cp would write through
 ACTION_COPY = "copy"      # regular-file deployment — cp is correct
@@ -783,13 +779,248 @@ def _print_report_block(hook: str, rows: list, *, run=subprocess.run) -> None:
     print("--- end ---")
 
 
-def main(argv=None) -> int:
+# ------------------------------------------------------------------ audit (T-7604)
+def _today():
+    """Clock seam (T-7685): tests patch this; read at call time, never as a default arg."""
+    import datetime
+    return datetime.date.today()
+
+
+def _allowlist_first_names(today=None) -> dict[str, dict[str, dict[str, str]]]:
+    """persona -> {hook basename -> {"until", "ticket"}} for UNEXPIRED allowlist-first
+    markers (T-7685), the T-1947 ordering where the allowlist lands before the seat wires the
+    hook. Delegates to context_fill_monitor.allowlist_first_live (T-7838: the one reading of the
+    markers, shared with the weekly staleness check); the clock is read here at call time."""
+    from context_fill_monitor import allowlist_first_live
+    return allowlist_first_live(today or _today())
+
+
+def audit_account(account: str, settings_text: str | None, allow, *, allowlist_first=(),
+                  read_note: str = "") -> dict:
+    """Pure: allowlisted hook basenames that account's settings.json does not wire.
+
+    Reuses context_fill_monitor's tokenizer so this and the weekly hook-allowlist-stale
+    alert cannot disagree. Unreadable/unparseable settings -> UNKNOWN, never clean."""
+    from context_fill_monitor import _extract_hook_commands, _script_basenames
+    def _unknown(why):
+        return {"account": account, "status": STATUS_UNKNOWN, "unwired": [],
+                "expected_noise": [], "reason": why}
+    if settings_text is None:
+        return _unknown(read_note or "read failed")
+    if not settings_text.strip() or settings_text.strip() in (_SETTINGS_ABSENT, _SETTINGS_UNREADABLE):
+        return _unknown("settings.json absent or empty")
+    try:
+        settings = json.loads(settings_text)
+    except ValueError:
+        return _unknown("settings.json unparseable")
+    wired: set[str] = set()
+    for cmd in _extract_hook_commands(settings):
+        try:
+            wired |= _script_basenames(cmd)
+        except ValueError:
+            continue
+    unwired = sorted(set(allow) - wired)
+    env = settings.get("env")
+    return {"account": account, "status": "OK" if not unwired else "UNWIRED",
+            "unwired": unwired,
+            "expected_noise": [n for n in unwired if n in set(allowlist_first)],
+            "wired_allowed": sorted(set(allow) & wired),
+            "settings_env": {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}}
+
+
+# ------------------------------------------------------------------ required env (T-7684)
+def effective_env(settings_env: dict, live_env: dict) -> dict:
+    """Live process env is what Claude Code inherited; its settings.json `env` map is applied
+    on top inside the process (and is invisible in /proc/<pid>/environ), so settings win."""
+    return {**live_env, **settings_env}
+
+
+def _pane_pid_script(pane_target: str) -> str:
+    """Shell run AS the seat account (only its tmux socket can answer): the pane's root process is
+    the interactive claude (context_fill_monitor._pane_process_start_epoch, verified live
+    2026-09-28). It prints a pid and nothing else; it never touches /proc/<pid>/environ."""
+    return (f'XDG_RUNTIME_DIR=/run/user/$(id -u) tmux display-message -t {shlex.quote(pane_target)} '
+            f'-p "#{{pane_pid}}"')
+
+
+def _proc_starttime(proc: str, pid: str) -> str:
+    """Field 22 of /proc/<pid>/stat (process start, in clock ticks). Raises OSError/ValueError."""
+    with open(f"{proc}/{pid}/stat", "rb") as f:
+        raw = f.read().decode("ascii", "replace")
+    return raw[raw.rindex(")") + 2:].split()[19]
+
+
+def read_live_environ(proc: str, pid: str, wanted) -> tuple[dict[str, str], str]:
+    """(env, unknown_reason): the `wanted` names from /proc/<pid>/environ, read IN THIS process.
+
+    The claude process is non-dumpable, so its environ is 0400 root: not even the account itself
+    can read it, which is why this runs here (as root, under --audit) and not in an account shell.
+    Every failure (EACCES when not root, ENOENT, empty file, comm not claude*, pid reused between
+    the first and second look) is UNKNOWN. ABSENCE is only ever concluded from a read that
+    succeeded and returned a non-empty environ. Other variables' values are discarded at once."""
+    try:
+        comm = open(f"{proc}/{pid}/comm", "rb").read().decode("utf-8", "replace").strip()
+        if not comm.startswith("claude"):
+            return {}, f"pane pid {pid} is not a claude process"
+        start = _proc_starttime(proc, pid)
+        data = open(f"{proc}/{pid}/environ", "rb").read()
+        if (open(f"{proc}/{pid}/comm", "rb").read().decode("utf-8", "replace").strip() != comm
+                or _proc_starttime(proc, pid) != start):
+            return {}, "process changed during read (pid reused?)"
+    except (OSError, ValueError, IndexError) as exc:
+        return {}, f"process env unreadable ({type(exc).__name__}; the env check needs root)"
+    if not data:
+        return {}, "process env unreadable (empty environ)"
+    env: dict[str, str] = {}
+    for item in data.split(b"\0"):
+        name, sep, val = item.decode("utf-8", "replace").partition("=")
+        if sep and name in wanted:
+            env[name] = val
+    return env, ""
+
+
+def resolve_live_env(account: str, persona: str, wanted, *, run=subprocess.run,
+                     proc_root: str = "/proc"):
+    """(live_env, unknown_reason): the table's names as set in the seat's RUNNING claude process.
+
+    No unit file is ever read (T-7684 REBOUND 1): the retired restart_service of a control-plane
+    seat and the consume runner's drop-ins say nothing about the claude process. The pane pid comes
+    from the account's tmux; the environ is read as root (REBOUND 2). No pane binding, no live
+    claude, or an unreadable environ -> unknown, never an empty pass and never 'missing'."""
+    from tmux_target import pane_target_lenient
+    pane = _arm.instance_binding(persona).get("restart_pane")
+    if not pane:
+        return {}, "no restart_pane binding to find the live session"
+    try:
+        r = _as_user(account, _pane_pid_script(pane_target_lenient(pane)), run=run)
+    except (OSError, subprocess.SubprocessError):
+        return {}, "live process read failed"
+    pid = (getattr(r, "stdout", None) or "").strip() if isinstance(getattr(r, "stdout", None), str) else ""
+    if getattr(r, "returncode", 1) != 0 or not pid.isdigit():
+        return {}, "seat not running"
+    return read_live_environ(proc_root, pid, wanted)
+
+
+def _flag_ok(want: str, got: str) -> bool:
+    """want == REQUIRED_ENV_TRUTHY -> the hook's own truthy set (case/space as the hook parses it,
+    pinned to the hook by a test); want == '' -> any; else exact."""
+    from context_fill_monitor import FLAG_TRUTHY_VALUES, REQUIRED_ENV_TRUTHY
+    if want == REQUIRED_ENV_TRUTHY:
+        return got.strip().lower() in FLAG_TRUTHY_VALUES
+    return not want or got == want
+
+
+def required_env_findings(account: str, persona: str, hooks, settings_env: dict, required,
+                          *, run=subprocess.run, proc_root: str = "/proc") -> list[str]:
+    """Report lines for each hook in `hooks` (allowlisted AND wired) whose required env is
+    missing, wrong, or unknowable on this seat. Never prints a value; a wrong-value line names
+    the requirement only. The live process is read lazily, only when settings.json leaves some
+    requirement unsatisfied."""
+    from context_fill_monitor import FLAG_TRUTHY_VALUES, REQUIRED_ENV_TRUTHY
+    todo = [(h, n, want) for h in sorted(hooks) for n, want in required.get(h, {}).items()]
+    lines: list[str] = []
+    live_cache: list = []
+
+    def live():
+        if not live_cache:
+            live_cache.append(resolve_live_env(account, persona, {n for _, n, _ in todo}, run=run,
+                                                    proc_root=proc_root))
+        return live_cache[0]
+
+    for hook, name, want in todo:
+        if name in settings_env:
+            got = settings_env[name]
+        else:
+            l_env, why = live()
+            if why:
+                lines.append(f"{hook}: required env {name} unknown ({why}; settings.json env lacks it)")
+                continue
+            if name not in l_env:
+                lines.append(f"{hook}: required env {name} missing (settings.json env / live process env)")
+                continue
+            got = l_env[name]
+        if not _flag_ok(want, got):
+            need = (f"a truthy flag ({'/'.join(FLAG_TRUTHY_VALUES)})" if want == REQUIRED_ENV_TRUTHY
+                    else repr(want))
+            lines.append(f"{hook}: required env {name} wrong value, want {need} (settings.json env / live process env)")
+    return lines
+
+
+AUDIT_RC_OK = 0
+AUDIT_RC_GAP = 1      # real gap, UNKNOWN, or persona with no HOOK_ALLOWLIST entry
+AUDIT_RC_PENDING = 2  # ONLY hooks with an unexpired HOOK_ALLOWLIST_FIRST marker
+
+
+def audit(accounts, *, run=subprocess.run) -> int:
+    """Report-only. Prints per-account allowlisted-but-unwired hooks; changes nothing.
+
+    Exit-code precedence (worst wins): 1 > 2 > 0.
+      1  a real gap (unwired, with no marker or an expired one), an UNKNOWN account
+         (settings.json unreadable/unparseable/read failed), or a persona with no
+         HOOK_ALLOWLIST entry.
+      2  nothing worse than unwired hooks with an unexpired allowlist-first marker.
+         'Pending' never reads as clean (rc 0); the marker expires into a real gap.
+      0  every allowlisted hook is wired on every audited account.
+
+    T-7684: also, for each allowlisted AND wired hook with a context_fill_monitor.
+    HOOK_REQUIRED_ENV entry, the env must be present (and equal the pinned value) in the seat's
+    settings.json `env` or the seat's LIVE claude process environ (never unit files; read as ROOT, so a non-root run reports unknown). Missing/wrong/unknowable env
+    folds into rc 1: the hook is wired but inert, which is a real gap, and 'unknown' is
+    never a pass (same policy as an UNKNOWN settings.json)."""
+    from context_fill_monitor import HOOK_ALLOWLIST, HOOK_REQUIRED_ENV
+    first = _allowlist_first_names()
+    worst = AUDIT_RC_OK
+    for a in accounts:
+        persona = _arm.account_persona(a)
+        allow = HOOK_ALLOWLIST.get(persona or "")
+        if allow is None:
+            print(f"  {a:<16} NO-ALLOWLIST persona={persona} — no HOOK_ALLOWLIST entry (config drift)")
+            worst = AUDIT_RC_GAP
+            continue
+        r = _as_user(a, 'cat "$HOME/.claude/settings.json" 2>/dev/null', run=run)
+        rc = getattr(r, "returncode", 1)
+        text = getattr(r, "stdout", None) if rc == 0 else None
+        res = audit_account(a, text, allow, allowlist_first=first.get(persona or "", {}),
+                            read_note=f"read rc={rc}")
+        real = [n for n in res["unwired"] if n not in res["expected_noise"]]
+        env_lines = ([] if res["status"] == STATUS_UNKNOWN else
+                     required_env_findings(a, persona, res["wired_allowed"], res["settings_env"],
+                                           HOOK_REQUIRED_ENV, run=run))
+        if env_lines:
+            worst = AUDIT_RC_GAP  # a wired hook that cannot fire is a real gap (same class as unwired)
+        if res["status"] == STATUS_UNKNOWN:
+            print(f"  {a:<16} UNKNOWN ({res['reason']})")
+            worst = AUDIT_RC_GAP
+        elif not res["unwired"]:
+            print(f"  {a:<16} OK all {len(allow)} allowlisted hooks wired")
+        else:
+            pend = [f"{n}: expected (allowlist-first until "
+                    f"{first[persona][n]['until']}, {first[persona][n]['ticket']})"
+                    for n in res["expected_noise"]]
+            print(f"  {a:<16} UNWIRED gap={real or '-'} "
+                  f"allowlist-first-pending={pend or '-'}")
+            if real:
+                worst = AUDIT_RC_GAP
+            elif worst != AUDIT_RC_GAP:
+                worst = AUDIT_RC_PENDING
+        for line in env_lines:
+            print(f"  {a:<16}   {line}")
+    return worst
+
+
+def main(argv=None, *, run=subprocess.run) -> int:
     ap = argparse.ArgumentParser(description="Deploy a hook without writing through symlinks.")
-    ap.add_argument("--hook", required=True, help="basename under tools/hooks/")
+    ap.add_argument("--hook", help="basename under tools/hooks/ (required unless --audit)")
+    ap.add_argument("--audit", action="store_true",
+                    help="report-only: list allowlisted-but-unwired hooks per account; deploys nothing")
     ap.add_argument("--accounts", default=",".join(DEFAULT_ACCOUNTS))
     ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     args = ap.parse_args(argv)
 
+    if args.audit:
+        return audit([a.strip() for a in args.accounts.split(",") if a.strip()], run=run)
+    if not args.hook:
+        ap.error("--hook is required unless --audit")
     if not (CANON_DIR / args.hook).is_file():
         print(f"no canonical at {CANON_DIR / args.hook}", file=sys.stderr)
         return 64

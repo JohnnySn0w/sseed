@@ -76,8 +76,8 @@ Counter-signal: amendments that **eliminate** edge cases (substrate getting stru
 ## Cross-references
 
 - T-0383 / T-0439 / T-0440 / T-0452 / T-0453 — the amendment chain + the retirement.
-- `feedback_cheap_action_just_try.md` — P7 cost-asymmetry applies to surfacing the substrate question, not just to filing the next amendment.
-- `feedback_d1_is_operator_only_not_team_bandwidth.md` — sibling Recovery-discipline lesson from msg_1560 same day; both about calibrating my framing to the operator's actual intent.
+- P7 cost-asymmetry applies to surfacing the substrate question, not just to filing the next amendment.
+- D1 covers the operator's bandwidth only, not the team's: a sibling Recovery-discipline lesson from msg_1560 same day; both about calibrating my framing to the operator's actual intent.
 - `lessons/structural-enforcement-retires-the-prose-rule.md` — related pattern (architecture > policy = retire the prose rule when structure can absorb it).
 - **Second instance:** T-0766 + `sop/standard/venerating-ancestors.md` (the headless `--print` substrate) + `tools/veneration.py` (commit `524aed73`, the substrate switch that dissolved five TUI amendments).
 

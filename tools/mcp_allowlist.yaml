@@ -1,17 +1,23 @@
 schema: pantheon-mcp-allowlist/v1
 servers:
   mailbox:
-    seats: [specialist, artisan, mason, archivist, orchestrator]
+    seats: [specialist, artisan, herald, mason, archivist, orchestrator]   # T-7517: herald (the Bridge seat, self-named)
     profiles: [claude-mailbox]
+    tools: {allow: [mailbox_send, mailbox_consume]}   # T-7651: mirrors the entries every mailbox seat already carries live; no new grant
   pantheon-mcp-codex:
     seats: [orchestrator]
     profiles: [claude-codex-review]
+    tools: {allow: [codex_second_opinion]}   # T-7651: orchestrator's live entry, re-expressed only
   telegram:
-    seats: [specialist, codex, archivist, orchestrator, recovery]
+    seats: [specialist, codex, herald, archivist, orchestrator, recovery]   # T-7577: herald (the operator TG 15432-15434)
     profiles: [agent-telegram-plugin, codex-telegram-bridge]
   sticker:
     seats: [specialist, archivist, orchestrator, recovery]
     profiles: [claude-sticker, codex-sticker]
+    tools: {allow: [send_sticker]}   # T-7651: live entry on every sticker seat, re-expressed only
+  portal:
+    seats: [herald]   # T-7597: a third-party chat MCP; standing (the operator's ruling)
+    profiles: [claude-portal-herald]
   pantheon-host:
     seats: []
     profiles: [internal-host-adapter]
@@ -55,6 +61,13 @@ fingerprints:
     repo_script: tools/sticker_mcp.py
     env_pins:
       USER: "${SEAT_ACCOUNT}"
+  claude-portal-herald:
+    # T-7597: built from source, root-owned; the launcher carries the
+    # safety env (file roots = /home/agent_herald/portal-outbox only (the operator TG 46), URL files off, identity switching off), so the seat entry has none.
+    category: claude
+    transport: stdio
+    command: /opt/pantheon/portal/7774ec0716/bin/portal-herald
+    argv_shapes: [[]]
   internal-host-adapter:
     category: claude
     transport: stdio

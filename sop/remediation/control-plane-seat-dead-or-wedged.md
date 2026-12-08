@@ -17,6 +17,7 @@ Shapes, each with its tell:
 | S3 | **Held runtime selected** | The seat comes up on (or keeps reaching for) a runtime you did not expect. `overrides/holds.json` or a cooldown in `runtimes/<ref>/last-attempt.json` explains it. |
 | S4 | **Mailbox-first seat dark** | Mail piles up (`mail_staleness`, `wake-stuck`), the pane is missing or reads UNKNOWN, and there is no Telegram path to notice it by. |
 | S5 | **Churn** | A new tmux scope every consume cycle, torn down each time (`runtime_viability_candidate_teardown`). Usually a stale or empty `runtime.json`. |
+| S6 | **Live but stuck on a usage-capped runtime** *(interim until T-7350)* | The seat sits on `codex/interactive-chatgpt` and its pane answers every input with `You've hit your usage limit`; usually after a `controller-usability` alert `planned quota-reset swap to claude/interactive-subscription ABANDONED -- the outgoing runtime never wrote the requested handoff`. Mail and DMs land in the pane and get no turn. **`verify_startup.sh --no-dewedge` still returns rc 0**, so it reads healthy. |
 
 **First, rule out a deliberate hold.** A seat in seat-maintenance (`python3 tools/notify_policy.py list-maintenance` or `in-maintenance <p>`), or one HANDOFF.md records as held (mason since T-5222), is down **on purpose**. Do nothing except confirm the hold is still wanted. Since T-5277, mailbox_wake skips held seats, so a held seat should not raise wake-stuck any more.
 
@@ -80,6 +81,8 @@ A reason not in this table is a **new** fault. Stop at diagnosis and file a tick
 - **Mason and Artisan: do not kill the session.** On those seats it takes the seat down instead of re-seating it (T-3819), until the difference from Specialist is understood. Use Path B first, and Path C only via `harness.py restart` with the evidence open.
 - **Held seats: never** `pantheon-seat-relaunch.sh --recover`. It relaunches outside the controller and ignores holds.
 
+**S6 — operator-swap the seat back to Claude** *(interim until T-7350 makes the planned swap skip the model-authored handoff when the outgoing runtime is usage-capped)*. A capped runtime accepts input but runs no turn, so the planned swap can never complete and Path C relaunches onto the same capped runtime. Use HC's operator swap, which does not need the outgoing runtime to run a turn: follow the initiation, completion-gate and recovery-evidence steps in `sop/remediation/agent-oauth-relogin.md` (§"After an `authentication_loss` failover", the operator-swap recipe), with destination `claude/interactive-subscription` and the reason naming the cap. Do not copy it here; that recipe is the one source. Swap only once the Claude quota has actually reset (the ABANDONED alert fires at the reset; if Claude is still capped the swap gains nothing). Stop before the `/login` step (no re-login is needed for a quota cap). Then confirm health by the successor (a claude pane answering a mail or DM), not by `verify_startup` rc alone. Autonomous for Recovery and Watchman (reversible, single-seat, controller-mediated); report each use. Root cause and instances: `bugs/runtime-controller-quota-reset-swap-abandons-onto-usage-capped-codex.md` (T-7122 orchestrator dark 2h40m 11-23/24; 11-29 orchestrator+specialist+archivist).
+
 **Path D — hand-move or re-onboard.** The record and the pane can't be reconciled, or the seat has never been cut over cleanly. Follow `sop/standard/hand-moving-an-established-seat-onto-the-control-plane.md` (Telegram seats) or `sop/standard/onboarding-a-mailbox-first-seat-onto-the-control-plane.md` (Mason, Artisan, Watchman). This is a planned maneuver with a don't-touch window: arm seat-maintenance first.
 
 **After any path, confirm health** per `sop/standard/confirm-health-after-touching-a-live-session.md` (`verify_startup.sh --agent <p> --no-dewedge` where supported). The terminating action is proven by the **successor**: a fresh `runtime_started` evidence line, a pane at an idle prompt, and one mail delivered and consumed. Silence is not proof.
@@ -87,6 +90,7 @@ A reason not in this table is a **new** fault. Stop at diagnosis and file a tick
 ## Autonomous-vs-bubble-up D3 placement
 
 - **Diagnose:** always autonomous.
+- **S6 operator swap (interim until T-7350):** autonomous for Recovery and Watchman. Report each use, with the evidence line, to the seat's owner and on the ticket.
 - **Path A, Path B, Path C via `harness.py restart`:** autonomous for Recovery and Watchman (ratified 2026-10-22; reversible, single-seat, controller-mediated). Report each use, with the evidence line, to the seat's owner and on the ticket.
 - **Path C via kill-session:** autonomous on Specialist only.
 - **Path D, and any fix to runtime_controller itself:** bubble-up. Hand-moves go to the operator (they are planned maneuvers). Controller code goes to orchestrator.

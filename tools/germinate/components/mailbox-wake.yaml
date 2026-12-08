@@ -1,0 +1,40 @@
+# mailbox-wake component contract (ORG-080 §2; T-6743; parent T-6735, nearest intent T-6167).
+#
+# The SEAT half of the mailbox lifecycle. `mailbox` is system-scope only (the hub owner's maildir and
+# ACL legs); the sole-wake unit is the seat account's own act in its own `systemctl --user` manager,
+# so it is planned here, in scope seat-<account>, and served by the seat's own backend. The engine
+# takes ONE backend per run and a backend never changes identity, so a plan holding both a hub-owner
+# op and a seat-owned op could never run; the split is by scope, as harness-manager's system and seat
+# halves are. A seat scope on `mailbox` itself was rejected: Engine._dependency_scope resolves a seat
+# dependent (harness-manager depends on mailbox) onto the dependency's seat scope whenever it declares
+# one, which would move every seat flow off the mailbox system install.
+#
+# * install / configure: for the one persona bound to the scope's account, one
+#   mailbox.wake-unit-install op unless its managed unit is already enabled. Refuses when the hub
+#   maildir is not provisioned yet (run the mailbox hub leg first), when the persona is not a
+#   sole-wake persona, or when a foreign wake unit file is in place.
+# * remove: one gated mailbox.wake-unit-retire for that persona's managed unit only.
+# * update and repair are not declared (leg-not-declared).
+# * No verify leg or emitter: the unit is covered by the mailbox verify invariant M5 (system scope).
+# * Both kinds are owned by `mailbox` (its OP_KINDS); this contract only lists them under privilege.seat.
+#   There is no handlers module: the simulated organ handler is mailbox's. The live handler is
+#   seat_backend/mailbox_handlers.LiveSeatWakeUnitHandler (literal-dark, injected only by tests).
+component:
+  id: mailbox-wake
+  steward: orchestrator
+  version: 1
+  planner_kind: python
+  contract_digest: sha256:fb6e9dc7f117109b20a618a2a25a28b57e2a2312a36cdb30495f04685715892c
+  planner_digest: sha256:79d8651355fda5821015fbbcd05a331dd71592f05edfde8a6e9d04b9cbc21ab1
+  depends_on: [mailbox]
+  scopes: [seat]
+  privilege:
+    seat: [mailbox.wake-unit-install, mailbox.wake-unit-retire]
+  legs:
+    install: plan_install
+    configure: plan_configure
+    remove: plan_remove
+  gates:
+    - {id: mailbox-retire, irreversible: false, note: "retires this seat's own managed sole-path wake unit; never a maildir or the hub (ORG-052 gate 34)", approval: {class: operator}}
+  receipts:
+    schema: pantheon-receipt/v1

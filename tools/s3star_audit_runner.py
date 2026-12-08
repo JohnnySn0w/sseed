@@ -126,7 +126,7 @@ from tools import ticket as _ticket_mod  # noqa: E402 — T-2613: reuse ticket.p
 # _invoke_ticket_file above) for record_retest_verdict's in-place frontmatter
 # edit. Imported as a module object (not `from tools.ticket import X`) so test
 # patches on `tools.ticket.<name>` are visible through this reference too.
-from tools._git_utils import git_mutation_lock  # noqa: E402
+from tools._git_utils import git_mutation_lock, push_with_retry  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROPOSAL_PATH = (
@@ -351,6 +351,8 @@ def _loud_sudo_failure(prefix: str, result) -> str:
     return msg
 
 
+ASSIGNED_RETESTS_NAME = "assigned-retests.json"
+
 _LAUNCH_READ_INSTRUCTION = (
     "Read ./brief.md in your current directory and execute the audit brief "
     "it contains. Begin."
@@ -395,12 +397,23 @@ def launch_audit_session(
     findings_path = run_dir / "findings.md"
     snapshot_path = run_dir / "runtime-snapshot-at-launch.md"
     capture_runtime_snapshot(snapshot_path)
+    retests = find_open_retest_tickets(REPO_ROOT / "tickets")
     brief = compose_audit_brief(
         slot, today, findings_path, snapshot_path=snapshot_path,
-        tickets_root=REPO_ROOT / "tickets",
+        tickets_root=REPO_ROOT / "tickets", retests=retests,
     )
     brief_path = run_dir / "brief.md"
     _write_immutable_evidence(brief_path, brief)
+    # T-7431: immutable record of exactly the re-tests the brief assigned
+    # (visible, non-authorship-flagged), for land_verdicts to reconcile against.
+    _write_immutable_evidence(
+        run_dir / ASSIGNED_RETESTS_NAME,
+        json.dumps(
+            {"run": run_dir.name,
+             "assigned": [r.ticket_id for r in retests if not r.authorship_flagged]},
+            indent=2,
+        ) + "\n",
+    )
 
     session = codex_audit_session_name(slot.slug, today)
 
@@ -1323,8 +1336,12 @@ def compose_audit_brief(
     proposal_text: str | None = None,
     snapshot_path: Path | None = None,
     tickets_root: Path | None = None,
+    retests: list[OpenRetest] | None = None,
 ) -> str:
     """Build the full dispatch-brief text for `slot` on `today`.
+
+    `retests` (T-7431): a pre-enumerated open-retest list, so the launcher can
+    record EXACTLY the set the brief shows. Default: enumerate from `tickets_root`.
 
     `findings_path` is embedded so the brief tells Codex exactly where to
     write its findings (same discipline as watch_runner.build_brief's
@@ -1412,7 +1429,8 @@ not absence-of-thing.
     if tickets_root is not None:
         verdicts_path = run_workspace_dir(slot.slug, today) / "verdicts.jsonl"
         open_retests_section = render_open_retests_section(
-            find_open_retest_tickets(tickets_root), verdicts_path
+            retests if retests is not None else find_open_retest_tickets(tickets_root),
+            verdicts_path,
         )
 
     return f"""You are Codex, dispatched as Pantheon's System-3* Assurance Auditor (ORG-038).
@@ -1948,7 +1966,11 @@ def build_dispatch_ticket_bodies(
         f"Either way, do not close the dispatch ticket as a clean cycle. "
         f"Then, if the brief carries an Open re-tests section, land the "
         f"retest verdicts by running: `python3 tools/s3star_audit_runner.py "
-        f"--land-verdicts --slot {slot.slug} --verdicts-file {verdicts_path}`. Finally tear "
+        f"--land-verdicts --slot {slot.slug} --verdicts-file {verdicts_path}`. "
+        f"A nonzero landing means the verdict batch is INCOMPLETE (omitted, "
+        f"malformed, duplicate, unexpected or refused rows, named in the output): "
+        f"do NOT tear down; fix the artifact and re-land (retry is idempotent). "
+        f"Only after land-verdicts returns 0, finally tear "
         f"the session down with `python3 tools/s3star_audit_runner.py --teardown-audit "
         f"--slot {slot.slug} --date {today.isoformat()}`."
     )
@@ -2522,6 +2544,18 @@ _RETEST_VERDICT_CHOICES = ("pass", "fail", "partial")
 _ELIGIBLE_AUTHORSHIP_VERIFIERS = {"orchestrator", "recovery"}
 
 
+def _head_sha() -> str | None:
+    """Current HEAD of the ticket repo, or None if unavailable."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(_ticket_mod.REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def record_retest_verdict(
     ticket_id: str,
     *,
@@ -2530,6 +2564,7 @@ def record_retest_verdict(
     note: str,
     no_push: bool = False,
     principal: str | None = None,
+    run_tag: str | None = None,
 ) -> str:
     """Flip a finding ticket's `retest_status` frontmatter field and append a
     transition-log entry recording the independent re-test verdict. Returns
@@ -2675,6 +2710,10 @@ def record_retest_verdict(
     fields["retest_status"] = new_status
     actor = _ticket_mod._actor()
     detail = f"{verdict_label}: {note}"
+    if run_tag:
+        # T-7431: durable per-run marker so a retried landing can tell this
+        # run already recorded the ticket (see _verdict_recorded_for_run).
+        detail = f"{_run_marker(run_tag)} {detail}"
     body = _ticket_mod.append_transition(body, actor, "retest-verdict-recorded", detail)
     new_text = _ticket_mod._build_ticket_text(fields, body, old_fields=old_fields)
 
@@ -2683,13 +2722,22 @@ def record_retest_verdict(
         # note, no ID allocation, no state move — pull-then-write is safe at
         # the default strict=True (T-1770 Part b).
         _ticket_mod._pull_if_needed(no_push)
+        head_before = _head_sha()
         path.write_text(new_text, encoding="utf-8")
         subject = f"tickets: {ticket_id} retest-verdict — {verdict_label}"
         short = note if len(note) <= 60 else note[:57] + "..."
         commit_message = f"{subject}: {short}\n"
         if len(note) > 60:
             commit_message += f"\n{note}\n"
-        _ticket_mod._commit_and_push([path], commit_message, no_push=no_push)
+        try:
+            _ticket_mod._commit_and_push([path], commit_message, no_push=no_push)
+        except BaseException:
+            # T-7431: a failed commit must not leave the verdict (and its run
+            # marker) in the working tree looking durably recorded. If HEAD
+            # moved the commit landed (push-side failure): keep the file.
+            if _head_sha() == head_before:
+                path.write_text(text, encoding="utf-8")
+            raise
 
     return new_status
 
@@ -2937,7 +2985,18 @@ class VerdictEntry:
 
 
 def parse_verdicts_artifact(text: str) -> list[VerdictEntry]:
-    """Parse a workspace verdicts.jsonl artifact: one JSON object per
+    """Entries-only view of `parse_verdicts_artifact_detailed`."""
+    return parse_verdicts_artifact_detailed(text)[0]
+
+
+def parse_verdicts_artifact_detailed(
+    text: str,
+) -> tuple[list[VerdictEntry], list[int]]:
+    """T-7431: like the entries-only parser but also returns the 1-based
+    line numbers of every malformed/truncated line, so the landing result
+    can name them instead of silently dropping them.
+
+    Parse a workspace verdicts.jsonl artifact: one JSON object per
     non-blank line, `{"ticket": "T-NNNN", "verdict": "pass"|"fail"|
     "partial", "evidence_note": "..."}`.
 
@@ -2950,6 +3009,7 @@ def parse_verdicts_artifact(text: str) -> list[VerdictEntry]:
     `--record-retest-verdict --override`.
     """
     entries: list[VerdictEntry] = []
+    malformed: list[int] = []
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -2958,12 +3018,14 @@ def parse_verdicts_artifact(text: str) -> list[VerdictEntry]:
             obj = json.loads(line)
         except json.JSONDecodeError as e:
             print(f"[s3star] skip malformed verdict line {lineno}: {e}", file=sys.stderr)
+            malformed.append(lineno)
             continue
         if not isinstance(obj, dict):
             print(
                 f"[s3star] skip malformed verdict line {lineno}: not a JSON object",
                 file=sys.stderr,
             )
+            malformed.append(lineno)
             continue
         ticket_id = str(obj.get("ticket", "")).strip()
         verdict = str(obj.get("verdict", "")).strip().lower()
@@ -2980,11 +3042,75 @@ def parse_verdicts_artifact(text: str) -> list[VerdictEntry]:
                 f"[s3star] skip malformed verdict line {lineno}: invalid/missing {missing}",
                 file=sys.stderr,
             )
+            malformed.append(lineno)
             continue
         entries.append(
             VerdictEntry(ticket_id=ticket_id, verdict=verdict, evidence_note=evidence_note)
         )
-    return entries
+    return entries, malformed
+
+
+def _run_marker(run_tag: str) -> str:
+    return f"[run {run_tag}]"
+
+
+def _verdict_recorded_for_run(ticket_id: str, run_tag: str) -> bool:
+    """True if the ticket's transition log carries a retest-verdict-recorded
+    entry stamped with this run's marker (T-7431 idempotency). The match is
+    anchored on the transition-action token of a log bullet, so the marker
+    text appearing elsewhere (a note, the body) does not count."""
+    try:
+        text = _ticket_mod._find_ticket(ticket_id).read_text(encoding="utf-8")
+    except Exception:
+        return False
+    pat = re.compile(
+        r"^- \S+ \[[^\]]*\] retest-verdict-recorded(?: @\S+)?; "
+        + re.escape(_run_marker(run_tag)) + r" ",
+        re.MULTILINE,
+    )
+    return bool(pat.search(text))
+
+
+def _ticket_closed_status(ticket_id: str) -> str | None:
+    """"verified" / "overridden" if another run already independently closed
+    the ticket's re-test (retest_status), else None. Unreadable/vanished ->
+    None (T-7431)."""
+    try:
+        path = _ticket_mod._find_ticket(ticket_id)
+        fields, _ = _ticket_mod.parse_front_matter(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    st = fields.get("retest_status")
+    return st if st in ("verified", "overridden") else None
+
+
+def _push_if_ahead() -> tuple[bool, str]:
+    """T-7431: before reporting success, make sure recorded verdicts are on
+    origin. If HEAD is ahead of origin/main (or that can't be determined in a
+    real repo), push through ticket.py's own pull-and-push path. Returns
+    (ok, detail). Not a git repo / no origin/main ref configured -> (True, "")
+    only when git itself says there is no repo."""
+    root = _ticket_mod.REPO_ROOT
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+
+    def git(*a):
+        return subprocess.run(
+            ["git", "-C", str(root), *a],
+            capture_output=True, text=True, timeout=30, check=False, env=env,
+        )
+    try:
+        if git("rev-parse", "--git-dir").returncode != 0:
+            return True, ""  # no repository at all (hermetic fixture): nothing to push
+        ahead = git("rev-list", "--count", "origin/main..HEAD")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"git probe failed: {e}"
+    if ahead.returncode == 0 and ahead.stdout.strip() == "0":
+        return True, ""
+    ok, detail = push_with_retry(
+        root, refspec="HEAD:main", attempts=3,
+        conflict_resolver=_ticket_mod._board_conflict_resolver,
+    )
+    return ok, detail
 
 
 def land_verdicts(
@@ -2995,82 +3121,190 @@ def land_verdicts(
     cwd: Path = REPO_ROOT,
 ) -> int:
     """Runner-side (HO-run) landing for the isolated auditor's workspace
-    verdicts artifact. Returns 1 if the artifact is missing/empty or any
-    entry was refused, else 0.
+    verdicts artifact. Returns 0 ONLY when every re-test assigned to this
+    run has a valid durably recorded verdict (T-7431) and nothing was
+    refused; otherwise 1 ("incomplete": do NOT tear down; fix and re-land).
 
-    Validates each entry against the audit's OWN enumerated open-retest
-    set (`find_open_retest_tickets`) before landing — a ticket id absent
-    from that set is treated as forged and refused, never landed.
-    Duplicate ticket ids within the same artifact are ALL refused (an
-    artifact naming the same finding twice cannot be trusted as to which
-    entry is real).
+    The submitted rows are reconciled
+    against it: omitted assigned ids, malformed/truncated lines (named by
+    line number), duplicate ids, unexpected (unassigned) ids and refused or
+    unrecorded rows each make the run incomplete and are named in the
+    printed result. Valid rows are still landed (safe recovery).
 
-    Every entry is landed with `principal="codex"` — this landing mode
-    exists specifically to land the ISOLATED CODEX AUDITOR's own
-    workspace artifact (by construction nothing else legitimately writes
-    this file), so `record_retest_verdict`'s authorship-eligibility gate
-    (T-2796) is always evaluated as Codex's own verdict, regardless of
-    which account happens to run this HO-run CLI. An ineligible-principal
-    refusal on an authorship-flagged finding is NOT a hard stop for the
-    rest of the batch — it's logged and that entry is skipped, exactly
-    like every other per-entry refusal here, and the finding's
-    retest_status is left untouched (still pending, still routed — never
-    dropped from re-test routing).
+    The assigned set is the launch-time `assigned-retests.json` beside the
+    verdicts file (exactly the brief's visible, non-flagged list); missing
+    record fails closed. The run identity is the run dir name, not today's
+    date. Idempotent per ticket per run: every verdict is stamped with a run
+    marker in the transition log; a retry finds the marker and
+    treats the ticket as already recorded instead of recording it again.
+    Duplicate ticket ids within the same artifact are ALL refused.
+
+    Every entry is landed with `principal="codex"` so the authorship gate
+    (T-2796) evaluates the isolated Codex auditor's own verdict; an
+    ineligible refusal is logged, the entry skipped, retest_status left
+    untouched, and the run reported incomplete.
     """
+    run_tag = verdicts_path.parent.name  # run dir = "<date>-<slot>"
     if not verdicts_path.exists():
         msg = f"verdicts file not found: {verdicts_path}"
         print(msg, file=sys.stderr)
         _append_runner_log(f"[s3star] land-verdicts: {msg}")
         return 1
 
-    text = verdicts_path.read_text(encoding="utf-8")
-    entries = parse_verdicts_artifact(text)
-    if not entries:
-        msg = f"no valid verdict entries parsed from {verdicts_path}"
+    record_path = verdicts_path.parent / ASSIGNED_RETESTS_NAME
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        assigned = {str(x) for x in record["assigned"]}
+        if not isinstance(record["assigned"], list):
+            raise ValueError("assigned is not a list")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        msg = (
+            f"INCOMPLETE verdict landing -- do NOT tear down: launch-time "
+            f"assigned re-test record {record_path} is missing or unreadable "
+            f"({e}); cannot reconcile, nothing landed. Remedies: (1) re-launch "
+            f"the audit, or (2) hand-write {ASSIGNED_RETESTS_NAME} with the same "
+            f'schema ({{"run": "<run dir name>", "assigned": ["T-NNNN", ...]}}) '
+            f"from the ticket IDs in that run's brief.md \"Open re-tests\" "
+            f"section -- the brief is the immutable statement of what was "
+            f"asked, and this hand-written record is allowed. Then re-land."
+        )
         print(msg, file=sys.stderr)
         _append_runner_log(f"[s3star] land-verdicts: {msg}")
         return 1
 
-    open_ids = {r.ticket_id for r in find_open_retest_tickets(cwd / "tickets")}
+    text = verdicts_path.read_text(encoding="utf-8")
+    entries, malformed_lines = parse_verdicts_artifact_detailed(text)
+    # Land-time open set: ONLY the "still recordable" gate, never the assigned set.
+    open_now = {r.ticket_id for r in find_open_retest_tickets(cwd / "tickets")}
 
     counts: dict[str, int] = {}
     for e in entries:
         counts[e.ticket_id] = counts.get(e.ticket_id, 0) + 1
-    duplicate_ids = {tid for tid, n in counts.items() if n > 1}
+    duplicate_ids = sorted(tid for tid, n in counts.items() if n > 1)
 
+    recorded: set[str] = set()  # durable for this run (landed now or earlier)
+    unexpected: list[str] = []
+    closed: list[str] = []
+    refused: list[str] = []
+    resolved: set[str] = set()  # closed by another run since launch
+    dropped: dict[str, str] = {}  # overridden tickets: verdict not recorded
     landed = 0
-    refused = 0
     for entry in entries:
-        if entry.ticket_id in duplicate_ids:
+        tid = entry.ticket_id
+        if tid in duplicate_ids:
             _append_runner_log(
-                f"[s3star] land-verdicts: refused {entry.ticket_id} "
-                f"(duplicate entry in artifact)"
+                f"[s3star] land-verdicts: refused {tid} (duplicate entry in artifact)"
             )
-            refused += 1
             continue
-        if entry.ticket_id not in open_ids:
+        if tid not in assigned:
             _append_runner_log(
-                f"[s3star] land-verdicts: refused {entry.ticket_id} "
-                f"(not in enumerated open-retest set -- forged or already closed)"
+                f"[s3star] land-verdicts: refused {tid} (not assigned to this run)"
             )
-            refused += 1
+            unexpected.append(tid)
+            continue
+        if _verdict_recorded_for_run(tid, run_tag):
+            recorded.add(tid)  # retry after a partial landing: already durable
+            continue
+        status = _ticket_closed_status(tid)
+        if status == "overridden":
+            # terminal administrative closure: any verdict is dropped, loudly
+            resolved.add(tid)
+            dropped[tid] = entry.verdict
+            continue
+        if status == "verified" and entry.verdict == "pass":
+            resolved.add(tid)  # verified by another run: resolved, not re-recorded
+            continue
+        # verified + fail/partial falls through and is RECORDED: a next-cycle
+        # fail re-opens a prior pass (T-3849); a verified ticket is not in
+        # open_now, so it bypasses the closed-since-launch gate.
+        if tid not in open_now and status != "verified":
+            _append_runner_log(
+                f"[s3star] land-verdicts: refused {tid} (no longer open for re-test "
+                f"-- closed since launch)"
+            )
+            closed.append(tid)
             continue
         try:
             record_retest_verdict(
-                entry.ticket_id, verdict=entry.verdict, note=entry.evidence_note,
-                principal="codex",
+                tid, verdict=entry.verdict, note=entry.evidence_note,
+                principal="codex", run_tag=run_tag,
             )
-        except _ticket_mod.TicketError as e:
-            _append_runner_log(f"[s3star] land-verdicts: refused {entry.ticket_id}: {e}")
-            refused += 1
+        except Exception as e:  # TicketError refusals and git/IO failures alike
+            _append_runner_log(f"[s3star] land-verdicts: refused {tid}: {e}")
+            refused.append(tid)
             continue
+        recorded.add(tid)
         landed += 1
 
-    _append_runner_log(
-        f"[s3star] land-verdicts {slot_slug}:{today.isoformat()}: "
-        f"landed {landed}, refused {refused}"
+    # An assigned id already durably recorded this run counts as done even if
+    # the retry artifact omits it.
+    for tid in assigned - recorded:
+        if tid in counts:
+            continue
+        if _verdict_recorded_for_run(tid, run_tag):
+            recorded.add(tid)
+        elif _ticket_closed_status(tid):
+            resolved.add(tid)
+    omitted = sorted(
+        assigned - recorded - resolved - set(duplicate_ids) - set(refused) - set(closed)
     )
-    return 1 if refused else 0
+    problems = []
+    if omitted:
+        problems.append(f"omitted assigned re-tests (no valid row): {', '.join(omitted)}")
+    if malformed_lines:
+        problems.append(
+            "malformed/truncated lines: " + ", ".join(f"line {n}" for n in malformed_lines)
+        )
+    if duplicate_ids:
+        problems.append(f"duplicate rows (none landed): {', '.join(duplicate_ids)}")
+    if unexpected:
+        problems.append(f"unexpected (unassigned) ids: {', '.join(sorted(set(unexpected)))}")
+    if closed:
+        problems.append(
+            f"no longer open for re-test (closed since launch): {', '.join(sorted(set(closed)))}"
+        )
+    if refused:
+        problems.append(f"refused/unrecorded: {', '.join(sorted(set(refused)))}")
+
+    summary = (
+        f"[s3star] land-verdicts {run_tag}: "
+        f"landed {landed}, already-recorded {len(recorded) - landed}, "
+        f"problems {len(problems)}"
+    )
+    _append_runner_log(summary)
+    infos = []
+    plain = sorted(resolved - set(dropped))
+    if plain:
+        infos.append(
+            "info: resolved by another run (already verified/overridden, not "
+            f"re-recorded): {', '.join(plain)}"
+        )
+    for tid in sorted(dropped):
+        infos.append(
+            f"info: resolved by override (verdict {dropped[tid]} not recorded): {tid}"
+        )
+    for info in infos:
+        print(info, file=sys.stderr)
+        _append_runner_log(f"[s3star] land-verdicts: {info}")
+    if not problems:
+        pushed, detail = _push_if_ahead()
+        if not pushed:
+            problems.append(
+                f"recorded locally, push pending: {', '.join(sorted(recorded)) or '(none)'} "
+                f"({detail})"
+            )
+    if problems:
+        head = (
+            "INCOMPLETE verdict landing -- do NOT tear down; fix the artifact "
+            "and re-land (valid rows were landed; retry is idempotent):"
+        )
+        print(head, file=sys.stderr)
+        _append_runner_log(f"[s3star] land-verdicts: {head}")
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+            _append_runner_log(f"[s3star] land-verdicts: {p}")
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------

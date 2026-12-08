@@ -12,6 +12,7 @@ Right before any `Agent(...)` call that spawns an implementer, reviewer or proje
 - Name the branch `agent/<ticket>` in the brief.
 - Open the brief with its intent line (what the work is FOR), and carry the chain-of-justification rule explicitly: a DECISIONS section citing intent first, then P/D ids; required recursively of anyone the worker dispatches; the bubble-up list partitioned.
 - Brief the `HERMES\.md` byte-sequence rule when the output could touch it.
+- **Keep as-built behavioral prose on the code branch.** When a worker changes behavior described by a hand-curated ADR, SOP, notes file, README, or other D2-protected prose, brief the worker to return exact proposed prose with code and test references in its report; the worker does not edit the guarded path. The dispatching orchestrator or seat authors and commits that prose on the SAME `agent/<ticket>` branch before staging the reviewer. The reviewer receives the combined head and checks every behavioral claim against the code and tests. Do not defer this prose to a separate follow-up.
 - Pick the worker through a typed agent definition: the shape is seat → `project-orchestrator` → typed workers (`implementer`, `reviewer`, `researcher`, `Explore`, `Plan`), never untyped `claude`/`general-purpose` workers. For a typed reviewer, select an available model that is capable for the review under the current provider/runtime, is independent of the implementation, and preserves the reviewer's read-only role. Use the reviewer's provider-neutral inherited model when it meets that bar; otherwise pass an explicit dispatch-time model override. Record the actual resolved model used in the review artifact/report. A security-boundary review requires a stronger capability and independence bar: select a model that satisfies the current provider/runtime's stronger review capability requirement and use a reviewer with no implementation role or responsibility for the change. If both conditions cannot be met, escalate rather than downgrading the review. Other typed workers continue to use their agent definitions unless their brief explicitly requires a supported override. Judgment, rebound calls, and synthesis remain at the project-orchestrator tier. A seat may still do small jobs directly with no subagent.
 
 ### 1. Implementer (code-writing): pantheon-config, pantheon-pwa, other non-echo repos
@@ -24,7 +25,7 @@ Right before any `Agent(...)` call that spawns an implementer, reviewer or proje
 - **Plan-first:** the plan turn must `touch .plan-first-keepalive` (untracked, deleted before the final commit). Otherwise the harness auto-cleans an unchanged worktree at the turn boundary.
 - Don't pre-stage a `/tmp` worktree on `agent/<ticket>` for this shape. The rename collides with it.
 - Afterwards: `cd /home/claude` so the next dispatch doesn't inherit a repo cwd.
-- This supersedes `pantheon-dispatch` skill §6 rules (a)-(c) ("HO pre-stages always; `isolation: "worktree"` not trusted"), which predate the per-dispatch-type shapes. Rule (e), cwd out of the main path before every spawn, still stands.
+- This supersedes `pantheon-dispatch` skill §6 rules (a)-(c) ("HO pre-stages always; `isolation: "worktree"` not trusted"), which predate the per-dispatch-type shapes. Rule (e), cwd out of the main path before every spawn, still stands for implementers and orchestrators; for reviewers T-6881 replaced it with the brief-named worktree check (§3).
 
 ### 2. Implementer on echo-prismatic
 
@@ -39,11 +40,11 @@ Right before any `Agent(...)` call that spawns an implementer, reviewer or proje
 
 ### 3. Reviewer (read-only), any repo
 
-- `pwd` then `cd /home/claude` IMMEDIATELY before the Agent call, in the same tool cell. A prior `cd /home/claude/<repo> && …` persists and the reviewer bails.
+- Name the review worktree in the brief. The reviewer's cwd guard checks THAT path (`git -C <worktree> rev-parse --show-toplevel`), not its shell cwd, and it runs everything through the worktree path (T-6881). The harness resets the shell cwd to the session's primary directory after every Bash call, often a main path, so a `cd /home/claude` before the Agent call doesn't reach the reviewer. When the brief names no worktree, the old rule still applies: the reviewer's own cwd must not be a main path.
 - Pre-stage: `git -C /home/claude/<repo> worktree add --detach /tmp/<repo>-<ticket>-review agent/<ticket>`. `--detach` is required when the branch is checked out in the implementer's worktree (git refuses otherwise); don't use `-b`.
 - Dispatch WITHOUT `isolation: "worktree"`. That would create a fresh branch that fights the read-only shape.
 - Brief:
-  - the first action is `cd /tmp/<repo>-<ticket>-review`, then verify with `pwd` and `git rev-parse --show-toplevel`;
+  - the review worktree path, with "run every command against it (`git -C <path>`, absolute paths, or `cd <path> && …` inside each command); your shell cwd may sit on a main path, which is expected";
   - "the worktree is DETACHED at the tip of `agent/<ticket>`: `git branch --show-current` is empty by design. Verify `git rev-parse HEAD` equals `git rev-parse agent/<ticket>` instead";
   - read-only (no rename, no commit, no push);
   - diff against `origin/main` after a fetch;
@@ -63,12 +64,12 @@ Right before any `Agent(...)` call that spawns an implementer, reviewer or proje
 
 ## Common failure modes
 
-- A reviewer spawned from a main-checkout cwd bails with "main-path discipline violation" (T-3289/T-3290 v1).
+- A reviewer whose brief names no worktree, spawned from a main-checkout cwd, bails with "main-path discipline violation" (T-3289/T-3290 v1). Since T-6881 a named /tmp worktree is the review target and the shell cwd no longer matters.
 - A reviewer bails on an empty `git branch --show-current` in a detached review worktree, because the brief didn't say it's detached by design.
 - A plan-first worktree vanishes between the plan turn and approval (no keepalive).
 - The harness worktree lands in the wrong repo because cwd was in another repo.
 - Parallel Bash calls share one cwd. Use `git -C <abs>` for staging commands issued in parallel.
-- A worker told to write a guarded canonical path (`rulebook/`, `sop/`, `architecture/adr/`, `ledger/`, `notes/`, README…) refuses, and the deliverable is lost. Brief "return it in your report" and the orchestrator commits it. The worker-guard can also block a Bash heredoc whose prose merely mentions guarded operations, so ask for long reports inline.
+- A worker told to write a guarded canonical path (`rulebook/`, `sop/`, `architecture/adr/`, `ledger/`, `notes/`, README…) refuses, and the deliverable is lost. Brief the worker to return exact proposed text with code/test grounding in its report; the dispatching orchestrator or seat authors and commits it on the same agent branch before reviewer staging. The worker-guard can also block a Bash heredoc whose prose merely mentions guarded operations, so ask for long proposals inline.
 - Forgetting the orphan worktree: after the arc, remove any leftover `.claude/worktrees/agent-<id>/` dir.
 - Tearing a worktree down before its commits are confirmed on the branch (`git log <branch> --oneline | grep <sha>`).
 

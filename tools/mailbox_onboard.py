@@ -608,7 +608,9 @@ ACL_WANT = "rwx"
 
 
 _ACL_PERMS_RE = re.compile(r"^[r-][w-][x-]$")
-_ACL_ENTRY_RE = re.compile(r"^(?P<body>[^#]*?)\s*(?:#effective:(?P<eff>[r-][w-][x-]))?\s*$")
+# T-6849: the entry split is linear (partition on the first '#', then fullmatch this one-shot tail); a single regex with
+# overlapping whitespace quantifiers backtracked catastrophically on a long whitespace run before a stray '#'.
+_ACL_EFFECTIVE_TAIL_RE = re.compile(r"effective:(?P<eff>[r-][w-][x-])\s*")
 # `getfacl -p` prints these comment kinds on a legitimate maildir (`# flags: -s-` on a setgid dir); any other
 # `#` line is unmodelled.
 _ACL_KNOWN_COMMENTS = ("# file:", "# owner:", "# group:", "# flags:")
@@ -706,11 +708,12 @@ def parse_getfacl(text: str) -> dict[str, dict]:
             elif not line.startswith(_ACL_KNOWN_COMMENTS):
                 entry.setdefault("unmodelled", []).append(line)
             continue
-        m = _ACL_ENTRY_RE.match(line)
-        if m is None:  # any trailing `#...` other than one exact `#effective:<perms>` is not positively recognised
+        head, sep, tail = line.partition("#")
+        eff_m = _ACL_EFFECTIVE_TAIL_RE.fullmatch(tail) if sep else None
+        if sep and eff_m is None:  # any trailing `#...` other than one exact `#effective:<perms>` is not positively recognised
             entry.setdefault("unmodelled", []).append(line)
             continue
-        body = m["body"]
+        body = head.rstrip()
         kind = "default" if body.startswith("default:") else "access"
         fields = body.removeprefix("default:").split(":")
         if len(fields) != 3:
@@ -727,7 +730,7 @@ def parse_getfacl(text: str) -> dict[str, dict]:
         if not valid:
             entry.setdefault("unmodelled", []).append(line)
             continue
-        eff = m["eff"]
+        eff = eff_m["eff"] if eff_m is not None else None
         if eff is not None and (tag in ("mask", "other") or (tag == "user" and not qualifier)):
             entry.setdefault("unmodelled", []).append(line)  # getfacl prints #effective only where a mask applies
             continue

@@ -51,11 +51,22 @@ UNMAPPED_KINDS = (
     "seat-service-decommission",
     # T-5454: shell-box containment wiring in the seat's own settings.json, seat-local too
     "seat-claude-settings-env",
+    "seat-claude-settings-merge",  # T-7651
+    "seat-claude-hook-install",  # T-7651 S2
     # T-5480: shell-box PreToolUse hook + trust in the seat's ~/.codex/config.toml, seat-local too
     "seat-codex-hook-config",
     # T-5474: first-launch workspace trust, seat-local too (T-5473's residue
     # quarantine is admitted as files.seat_root since T-5608)
     "seat-claude-workspace-trust",
+    # T-7650: seat bootstrap ops (npm / pip / venv / git / mask / manifest pin as the seat)
+    "seat-npm-global-install",
+    "seat-profile-line",
+    "seat-git-identity",
+    "seat-claude-onboarding",
+    "seat-pip-user-install",
+    "seat-user-unit-mask",
+    "seat-venv",
+    "seat-manifest-pin-bootstrap",
 )
 
 

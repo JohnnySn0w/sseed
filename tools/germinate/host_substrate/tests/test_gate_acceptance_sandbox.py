@@ -45,8 +45,9 @@ MANIFEST = {
     "schema": F.MANIFEST_SCHEMA,
     "groups": {"pmail": {"gid": 3001}},
     "accounts": {"alice": {"uid": 3101, "home": "/home/alice", "shell": "/bin/bash", "linger": True, "groups": ["pmail"]}},
-    "installer_roots": ["/srv/pantheon"],
-    "paths": {"/srv/pantheon/shared": {"owner": "alice", "group": "pmail", "mode": "0750", "acl": ACL}},
+    "installer_roots": ["/srv/pantheon", "/home/alice"],
+    "paths": {"/home/alice": {"owner": "alice", "group": "alice", "mode": "0750"},  # T-7730: useradd's home mode is pinned to this
+              "/srv/pantheon/shared": {"owner": "alice", "group": "pmail", "mode": "0750", "acl": ACL}},
     "mailbox_dirs": {"alice": {"path": "/srv/pantheon/mbox-alice", "owner": "alice", "group": "pmail", "mode": "2770"}},
     "units": {"t2918.service": {"path": "/etc/systemd/system/t2918.service", "source": "fixture/t2918.service",
                                 "sha256": UNIT_SHA, "enable": True}},
@@ -208,7 +209,8 @@ def test_mailbox_and_group_removal_have_no_argv(sb):
     done = converge(helper, BOOTSTRAP_OPS[:6])
     for step, before in done:
         if step.resolved.family in ("mailbox_dir.ensure", "group.ensure"):
-            with pytest.raises(ArgvGap):
+            # T-6842: RootHelper refuses the None put itself (ports.ArgvGap), before the sandbox port's own gap
+            with pytest.raises(P.ArgvGap):
                 helper.restore(step, before)
 
 

@@ -14,6 +14,8 @@ is neither in the manifest nor a .bak*/__pycache__/python3.x leftover ("unmapped
 by hand with no tracked source).
 
 Alerting is transition-only (cadence SOP). One alert covers every finding that is NEW since
+the last run, routed by route_failure_alert (T-4399) to the seat that can
+reinstall. A finding that persists stays silent, and one that clears re-arms. An
 alert that fails to send is not recorded, so the next run retries it. Exit 0 always: the alert
 is the output (a non-zero exit would add an OnFailure alert about the monitor itself).
 Long-term home: install via germination (T-5229).
@@ -53,6 +55,8 @@ MANIFEST: tuple[Entry, ...] = (
     Entry("/usr/local/sbin/codex-recovery", "tools/codex_recovery.py"),
     Entry("/usr/local/sbin/pantheon-claude-exe-sync", "tools/claude_exe_sync.py"),
     Entry("/usr/local/sbin/pantheon-vps-state-backup", "tools/vps_state_backup.sh"),
+    Entry("/usr/local/sbin/pantheon-mailer-backup-encrypt", "tools/mailer_backup_encrypt.sh"),  # T-7875
+    Entry("/usr/local/lib/pantheon-mailer-backup/t7875-mailer-backup.pub.asc", "tools/keys/t7875-mailer-backup.pub.asc"),
     Entry("/usr/local/sbin/pantheon_oom_killer.py", "tools/oom/pantheon_oom_killer.py"),
     Entry("/usr/local/sbin/pantheon_oom_shield.sh", "tools/pantheon_oom_shield.sh"),
     Entry("/usr/local/sbin/pantheon-oom-release", "tools/oom/pantheon-oom-release"),  # T-6685

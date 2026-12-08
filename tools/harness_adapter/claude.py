@@ -103,7 +103,9 @@ _EMPTY_PASTED_CONTENTS_RE = re.compile(rb'"pastedContents":\s*\{\}')
 # quoted blocks, tool-output boxes) never count. Each pattern
 # is single-line (no re.S). Real banner: `● Please run /login · API Error: 401
 # Invalid authentication credentials`.
-_AUTH_BANNER_PREFIX = r"^\s*[●⏺⎿]\s+"
+# T-7455: a second message glyph anywhere on the line means a nested/quoted
+# banner (`  ⎿  ● Login reached ...` is grep output of a file holding the banner).
+_AUTH_BANNER_PREFIX = r"^\s*[●⏺⎿]\s+(?![^\n]*[●⏺⎿])"
 _AUTHENTICATION_LOSS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("http-401", re.compile(
         _AUTH_BANNER_PREFIX
@@ -118,12 +120,51 @@ _AUTHENTICATION_LOSS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
     ("login-required", re.compile(
         _AUTH_BANNER_PREFIX
-        + r"(?:(?:Not logged in|Invalid API key|OAuth token (?:has been )?(?:revoked|expired))\s*[·-]\s*)?"
+        # T-7455: `Login reached its time limit` is the enumerated login-timeout banner.
+        + r"(?:(?:Not logged in|Invalid API key|OAuth token (?:has been )?(?:revoked|expired)"
+        r"|Login reached its time limit)\s*[·-]\s*)?"
         r"Please run /login\s*(?:·[^\n]{0,200})?$",
     )),
 )
 #: Only the active prompt/error region is classified, never scrollback.
 AUTH_LOSS_ACTIVE_REGION_LINES = 12
+# T-7455: the boot-time no-credential state is shown only in Claude Code's
+# status line (no message glyph). It counts only in the live layout, read from
+# the unfiltered capture (blank lines significant), bottom-up:
+#   spinner / turn-end line  (`✻ Brewed for 0s · done 20:21`)
+#   status line              (`           Not logged in · Run /login · ...`)
+#   ─── top rule / `❯` composer / ─── bottom rule
+#   (one blank row in the live capture)
+#   footer row               (`  ⏵⏵ ... (shift+tab to cycle)`), the LAST line.
+# A transcript quote, code block, bullet continuation or tool-output line
+# cannot satisfy all of these at once: the line above the status line must be
+# Claude's own spinner/turn-end row, and the real footer must close the pane.
+_AUTH_STATUSLINE_RE = re.compile(r"^ {4,}Not logged in\s*·\s*Run /login\s*(?:·[^\n]{0,200})?$")
+_COMPOSER_RULE_RE = re.compile(r"^\s*─{10,}\s*$")
+_COMPOSER_PROMPT_RE = re.compile(r"^\s*❯")
+_COMPOSER_FOOTER_RE = re.compile(r"^\s*(?:[⏵⏸]+\s.*\(shift\+tab to cycle\)|\? for shortcuts)\s*$")
+_SPINNER_ROW_RE = re.compile(r"^\s*[✻✽✶✳✢✺]\s+\S")
+
+
+def _statusline_auth_hit(text: str) -> bool:
+    """True when the no-credential status line sits in the live footer layout."""
+    raw = text.split("\n")
+    while raw and not raw[-1].strip():
+        raw.pop()
+    if len(raw) >= 2 and not raw[-2].strip():
+        del raw[-2]  # the live capture has one blank row between bottom rule and footer
+    if len(raw) < 5:
+        return False
+    footer, bottom, prompt, top, status, above = (raw[-1], raw[-2], raw[-3], raw[-4], raw[-5],
+                                                 raw[-6] if len(raw) >= 6 else "")
+    return bool(
+        _COMPOSER_FOOTER_RE.match(footer)
+        and _COMPOSER_RULE_RE.match(bottom)
+        and _COMPOSER_PROMPT_RE.match(prompt)
+        and _COMPOSER_RULE_RE.match(top)
+        and _AUTH_STATUSLINE_RE.match(status)
+        and _SPINNER_ROW_RE.match(above)
+    )
 
 
 def classify_claude_authentication_loss(text: str) -> tuple[str, int] | None:
@@ -142,9 +183,11 @@ def classify_claude_authentication_loss(text: str) -> tuple[str, int] | None:
         (pid for line in reversed(lines[-AUTH_LOSS_ACTIVE_REGION_LINES:]) if (pid := match(line))),
         None,
     )
-    if active is None:
+    footer = _statusline_auth_hit(_normalize_provider_pane(text))
+    if active is None and not footer:
         return None
-    return active, sum(1 for line in lines if match(line))
+    count = sum(1 for line in lines if match(line)) + (1 if footer else 0)
+    return active or "not-logged-in-statusline", count
 
 
 def _normalize_provider_pane(text: str) -> str:
@@ -1725,6 +1768,28 @@ class ClaudeHarnessAdapter(PantheonHarnessAdapter):
                     capture_count=len(sample_tuple),
                     changed_capture_indices=changed,
                 )
+        # T-7455: a no-credential Claude can never echo the nonce, so the wait
+        # would end as readiness_timeout. A static no-credential pane is already
+        # unchanged vs the baseline, so classify the baseline AND every sample
+        # (one structural match suffices) rather than a baseline diff.
+        for auth_text in modal_samples:
+            auth = classify_claude_authentication_loss(auth_text)
+            if auth is None:
+                continue
+            return ProviderCompletionAssessment(
+                schema=_COMPLETION_SCHEMA,
+                harness=harness,
+                profile=profile,
+                status="authentication-loss",
+                cause="provider-completion-authentication-loss",
+                pattern_id=auth[0],
+                nonce_sha256=probe.nonce_sha256,
+                prompt_sha256=probe.prompt_sha256,
+                statusline_baseline_sha256=probe.provider_state.get("baseline_statusline_sha256"),
+                statusline_observed_sha256=_sha256_file(probe.provider_state["statusline_path"]),
+                capture_count=len(sample_tuple),
+                changed_capture_indices=changed,
+            )
         statusline_path = probe.provider_state["statusline_path"]
         current_sha = _sha256_file(statusline_path)
         baseline_sha = probe.provider_state.get("baseline_statusline_sha256")

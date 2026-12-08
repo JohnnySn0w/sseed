@@ -196,6 +196,8 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
         role_domain: ORG-027 instance role-key for the target codex agent.
         codex_home: path to the codex user home; defaults to Path.home().
                     Override in tests to avoid reading real home-dir config.
+        controller_route: False skips the controller-owned app-server route
+                    (T-6886: disposable acceptance stand-ins only).
     """
 
     HARNESS_NAME: str = "codex"
@@ -206,11 +208,22 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
         codex_home: Path | None = None,
         mailbox_path: Path | None = None,
         launch: HarnessLaunchConfig | None = None,
+        persona: str | None = None,
+        controller_route: bool = True,
     ) -> None:
         super().__init__(role_domain, launch=launch)
+        # T-6886: False = never consult the controller-owned app-server route
+        # (disposable acceptance stand-ins only; default keeps today's behaviour).
+        self._controller_route = controller_route
         self._codex_home = codex_home if codex_home is not None else Path.home()
         self._mailbox_path = mailbox_path
-        self._appserver_readiness: tuple[Path, str, str, str] | None = None
+        # T-6621 R9: the controller-recorded persona (binding.persona). The app-server
+        # seat name (`consultant`) may differ from it (`codex`); None keeps the pre-R9
+        # behaviour of passing the seat as the persona (Watchman, Specialist: identical).
+        self._persona = persona
+        self._appserver_readiness: tuple[Path, str, str | None, str] | None = None
+        # T-7432: thread ids a fresh-mode readiness receipt must NOT name (retired / abandoned).
+        self._retired_thread_ids: frozenset = frozenset()
 
     # -------------------------------------------------------------------------
     # Typed lifecycle contract
@@ -526,6 +539,8 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
 
     def _controller_appserver_launch(self, target: TmuxTarget, *, cwd: Path) -> CommandSpec | None:
         """Select the controller-owned route only for a valid explicit switch."""
+        if not self._controller_route:
+            return None
         switch_path = self._codex_home / _APP_SERVER_ROUTE_REL
         try:
             switch = json.loads(switch_path.read_text(encoding="utf-8"))
@@ -576,7 +591,8 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
         argv = [
             sys.executable, str(_APP_SERVER_RUNTIME),
             "--controller-owned", "--manage-writer",
-            "--persona", seat,
+            "--persona", self._persona or seat,
+            "--seat", seat,
             "--account", str(binding["account"]),
             "--codex-bin", str(binding["codex_bin"]),
             "--codex-home", str(self._codex_home / ".codex"),
@@ -594,11 +610,17 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
         # option and rejects before either process can publish readiness.
         launch_nonce = "n_" + secrets.token_urlsafe(32)
         receipt_path = Path(state_dir) / "input-ready.json"
+        from tools import codex_launch_rotation as clr
+
+        self._rotate_at_launch(Path(state_dir), seat, socket_path,
+                               pane_target=f"{target.session}:{target.window}.{target.pane}")
         try:
-            thread_doc = json.loads((Path(state_dir) / "thread.json").read_text(encoding="utf-8"))
-            expected_thread = thread_doc["thread_id"]
-            if type(expected_thread) is not str or not expected_thread:
-                raise ValueError("invalid recorded thread")
+            # T-7432: the expectation follows the supervisor's own decide_thread rule, so a
+            # fresh start (rotated, died-before-record, or unmaterialised-no-rollout) never pins
+            # an id the supervisor will not resume.
+            exp = clr.launch_expectation(Path(state_dir), self._codex_home / ".codex")
+            expected_thread = exp.thread_id
+            self._retired_thread_ids = exp.retired
             receipt_path.unlink(missing_ok=True)
         except (OSError, KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"cannot prepare app-server readiness receipt: {exc}") from exc
@@ -614,13 +636,65 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
             },
         )
 
+    def _rotate_at_launch(self, state_dir: Path, seat: str, socket_path: Path, *,
+                          pane_target: str | None = None) -> str | None:
+        """T-7432: bounded thread rotation before the launch. The seat is NOT guaranteed down here
+        (the controller builds the spec before ``respawn-pane -k``), so a live app-server on the
+        seat's public socket declines. Returns the retired thread id when it rotated, else None.
+        FAIL OPEN: any exception leaves thread.json exactly as it was and the old thread resumes."""
+        persona = self._persona or seat
+        try:
+            from tools import codex_launch_rotation as clr
+
+            # T-7639: with the seat's pane, an orphaned wrapper still serving as.sock no longer reads as
+            # alive (it would block rotation forever); every unknown still reads as alive.
+            alive = clr.runtime_alive_reason(socket_path, pane_target=pane_target)
+            # T-7723: once per launch; alerts once per orphan episode, clears only when it is gone.
+            clr.report_orphan_wrapper(state_dir, alive, clr.default_alert(persona), persona)
+            if alive is not None:
+                what = alive if clr.is_orphan_wrapper_reason(alive) else "seat runtime is alive"
+                print(f"[codex_launch_rotation persona={persona}] declined: {what} "
+                      f"({socket_path}); old thread resumes", file=sys.stderr)
+                return None
+            result = clr.maybe_rotate_at_launch(
+                persona=persona, home=self._codex_home, state_dir=state_dir,
+                codex_home=self._codex_home / ".codex")
+            clr.report_decline(state_dir, result, clr.default_alert(persona))
+            if result.status == "rotated":
+                print(f"[codex_launch_rotation persona={persona}] {result.reason}", file=sys.stderr)
+                return result.retired_thread_id
+        except Exception as exc:  # noqa: BLE001
+            print(f"[codex_launch_rotation] failed open (old thread resumes): {exc!r}", file=sys.stderr)
+        return None
+
+    def _current_thread_id(self, state_dir: Path) -> str | None:
+        """The thread id in thread.json NOW, read O_NOFOLLOW from a regular file; else None."""
+        fd = -1
+        try:
+            fd = os.open(state_dir / "thread.json", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            doc = json.loads(os.read(fd, 1 << 20))
+        except (OSError, ValueError, UnicodeError):
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        tid = doc.get("thread_id") if type(doc) is dict else None
+        return tid if type(tid) is str and tid else None
+
     def appserver_input_readiness_enabled(self) -> bool:
         return self._appserver_readiness is not None
 
     def appserver_input_ready(self) -> bool:
         """Validate the exact current-generation writer receipt. Never trusts pixels."""
+        return self.appserver_ready_thread_id() is not None
+
+    def appserver_ready_thread_id(self) -> str | None:
+        """T-7917: the thread id of the exact current-generation writer receipt once it validates (the
+        same checks ``appserver_input_ready`` makes; that method is this one's non-None-ness), else None."""
         if self._appserver_readiness is None:
-            return False
+            return None
         path, persona, expected_thread, nonce = self._appserver_readiness
         fd = -1
         try:
@@ -628,17 +702,17 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 4096):
-                return False
+                return None
             raw = os.read(fd, 4097)
             if len(raw) > 4096 or len(raw) != info.st_size:
-                return False
+                return None
             doc = json.loads(raw)
         except (OSError, ValueError, UnicodeError):
-            return False
+            return None
         finally:
             if fd >= 0:
                 os.close(fd)
-        return (
+        valid = (
             type(doc) is dict
             and frozenset(doc) == _APP_SERVER_READY_KEYS
             and type(doc.get("schema")) is str
@@ -646,10 +720,20 @@ class CodexHarnessAdapter(PantheonHarnessAdapter):
             and type(doc.get("persona")) is str
             and doc["persona"] == persona
             and type(doc.get("thread_id")) is str
-            and doc["thread_id"] == expected_thread
+            and self._thread_matches(doc["thread_id"], expected_thread, path.parent)
             and type(doc.get("launch_nonce")) is str
             and doc["launch_nonce"] == nonce
         )
+        return doc["thread_id"] if valid and doc["thread_id"] else None
+
+    def _thread_matches(self, receipt_thread: str, expected: str | None, state_dir: Path) -> bool:
+        if expected is not None:
+            return receipt_thread == expected
+        # T-7432 fresh-after-rotation: the nonce and persona checks stay strict; the thread must be
+        # non-empty, equal the CURRENT thread.json id, and differ from the retired id.
+        current = self._current_thread_id(state_dir)
+        return (bool(receipt_thread) and current is not None and receipt_thread == current
+                and receipt_thread not in self._retired_thread_ids)
 
     def assess_post_start_readiness(
         self,

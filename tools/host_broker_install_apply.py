@@ -833,7 +833,8 @@ def seeded_port(host: FixtureHost, subjects: Iterable[str], live: Any = None) ->
 def _seeded_from_live(live: Any, subjects: Iterable[str]) -> SimulatedSubstratePort:
     port = SimulatedSubstratePort()
     for subject, value in live.snapshot().items():
-        port.put(subject, {**value, "locked": False} if subject.startswith("passwd:") else value)
+        # T-7731: a managed account's snapshot carries the real ``locked``; default only when absent
+        port.put(subject, {**value, "locked": False} if subject.startswith("passwd:") and "locked" not in value else value)
     for subject in subjects:
         port.put(subject, live.get(subject))  # a real ObservationError propagates (fail closed)
         kind, _, path = subject.partition(":")

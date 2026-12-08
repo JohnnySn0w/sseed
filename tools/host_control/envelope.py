@@ -136,11 +136,25 @@ OUT_OF_ENVELOPE_KINDS: Final[frozenset[str]] = frozenset(
         "seat-service-decommission",
         # T-5454: shell-box containment wiring in the seat's own settings.json.
         "seat-claude-settings-env",
+        # T-7651: declared permissions profile (credential Read deny belt) in the same file.
+        "seat-claude-settings-merge",
+        # T-7651 S2: the declared hook files (copy/symlink under ~/.claude/hooks), seat-local.
+        "seat-claude-hook-install",
         # T-5480: shell-box PreToolUse hook + trust in the seat's ~/.codex/config.toml, seat-local too.
         "seat-codex-hook-config",
         # T-5474: first-launch workspace trust. (T-5473's residue quarantine
         # is admitted above since T-5608.)
         "seat-claude-workspace-trust",
+        # T-7650: seat bootstrap ops (npm / pip / venv / git / mask / pin as the seat). Network
+        # installers and home-dir writes: seat-local, never broker-admitted.
+        "seat-claude-onboarding",
+        "seat-git-identity",
+        "seat-manifest-pin-bootstrap",
+        "seat-npm-global-install",
+        "seat-pip-user-install",
+        "seat-profile-line",
+        "seat-user-unit-mask",
+        "seat-venv",
     )
 )
 
@@ -164,16 +178,36 @@ LAUNCH_KINDS: Final[frozenset[str]] = frozenset(
 #: (``executor.engine.Engine._apply_timer_observe``).
 LAUNCH_DEPENDENT_KINDS: Final[frozenset[str]] = frozenset(("timer-observe",))
 
+#: T-7770: the persona_installer.seat_bootstrap kinds (T-7650/T-7741). The one shared definition: the
+#: planner's bucket tables are asserted equal to it at import, and a test pins it to the producer's
+#: ``persona_installer_bootstrap.BOOTSTRAP_KINDS`` (the broker never imports the producer).
+SEAT_BOOTSTRAP_KINDS: Final[frozenset[str]] = frozenset(
+    (
+        "seat-claude-onboarding",
+        "seat-git-identity",
+        "seat-manifest-pin-bootstrap",
+        "seat-npm-global-install",
+        "seat-pip-user-install",
+        "seat-profile-line",
+        "seat-user-unit-mask",
+        "seat-venv",
+    )
+)
+
 #: Kinds that must run before EVERY launch op present in the plan: the claude
 #: shell-box containment (T-5454), the phase-Q residue quarantine and workspace
 #: trust (T-5473 / T-5474), and the legacy ho-resumer decommission (T-5633;
-#: planned only on a binding that declares legacy_units: [ho-resumer]).
+#: planned only on a binding that declares legacy_units: [ho-resumer]) and the seat_bootstrap kinds
+#: (T-7770: an opted-in codex seat otherwise kept its launches broker-run ahead of that residue).
 MUST_RUN_BEFORE_LAUNCH_KINDS: Final[frozenset[str]] = frozenset(
     (
         "seat-claude-settings-env",
+        "seat-claude-settings-merge",  # T-7651: the deny belt must be in place before the first launch
+        "seat-claude-hook-install",  # T-7651 S2: a registered hook with no file errors every session start
         "seat-runtime-residue-quarantine",
         "seat-claude-workspace-trust",
         "seat-service-decommission",
+        *SEAT_BOOTSTRAP_KINDS,  # T-7770: bootstrap residue (git identity, manifest pin, venv, unit mask, ...)
     )
 )
 

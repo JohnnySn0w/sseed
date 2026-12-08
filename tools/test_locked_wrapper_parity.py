@@ -17,11 +17,13 @@ collected in ``Scan.unresolved`` -- visible, asserted on, never silently dropped
 from __future__ import annotations
 
 import ast
+import re
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
+TICKET_CITE = re.compile(r"(?<![\w.-])T-[0-9]+(?![\w.-])")
 
 # (module stem, wrapper, worker, param, check) -> documented reason. Only deliberate, reasoned
 # exceptions; a drifted wrapper is fixed, not excused.
@@ -37,11 +39,20 @@ ALLOWLIST: dict[tuple[str, str, str, str, str], str] = {
     ("persona_bringup", "operator_target_swap", "_operator_target_swap_locked", "held_lock",
      "wrapper-lacks-worker-kwonly"):
         "T-6519: the wrapper MINTS the HeldOperationLock token by acquiring the lock itself, so only "
-        "the *_locked core accepts one; allowlisted with a reason per the T-4888 ruling",
+        "the *_locked core accepts one",
     ("runtime_controller", "adopt_swap_intent", "_adopt_swap_intent_locked", "held_lock",
      "wrapper-kwonly-not-forwarded"):
         "T-6519: held_lock is a lock-control argument the wrapper consumes to choose a held or "
-        "opportunistic acquire, not a worker argument; allowlisted with a reason per the T-4888 ruling",
+        "opportunistic acquire, not a worker argument",
+    ("claude_exe_sync", "sync", "_sync_locked", "pre", "wrapper-lacks-worker-kwonly"):
+        "T-6786 F1: the worker-only pre-read (version, payload), produced by the wrapper OUTSIDE manifest.lock; "
+        "not a public argument; allowlisted with a reason per the T-4888 ruling",
+    ("claude_exe_sync", "sync", "_sync_locked", "lock_timeout", "wrapper-kwonly-not-forwarded"):
+        "T-6786: lock_timeout is consumed by the wrapper to take manifest.lock, never forwarded; "
+        "allowlisted with a reason per the T-4888 ruling",
+    ("claude_exe_sync", "rebaseline", "_rebaseline_locked", "lock_timeout", "wrapper-kwonly-not-forwarded"):
+        "T-6786: lock_timeout is consumed by the wrapper to take manifest.lock, never forwarded; "
+        "allowlisted with a reason per the T-4888 ruling",
 }
 
 
@@ -241,7 +252,7 @@ class LockedWrapperParityTests(unittest.TestCase):
     def test_allowlisted_gaps_are_the_reasoned_ones(self):
         self.assertEqual(sorted(self.scan.suppressed), sorted(ALLOWLIST))
         for reason in ALLOWLIST.values():
-            self.assertIn("T-4888 ruling", reason)
+            self.assertRegex(reason, TICKET_CITE)
 
     def test_allowlist_has_no_stale_entries(self):
         self.assertEqual(stale_allowlist(self.scan), [])
@@ -254,7 +265,7 @@ class LockedWrapperParityTests(unittest.TestCase):
         for entry in self.scan.unresolved:
             self.assertTrue(entry[3])
         for reason in (*UNRESOLVED_OK.values(), *NOT_WRAPPERS.values()):
-            self.assertIn("T-4888 ruling", reason)
+            self.assertRegex(reason, TICKET_CITE)
         print(f"\n[T-4888] locked-wrapper lint: checked={self.scan.checked} "
               f"unresolved={self.scan.unresolved}")
 
@@ -270,6 +281,23 @@ class CheckerSelfTests(unittest.TestCase):
         "def pub(a, *, x=1, y=2):\n    return _w_locked(a, x=x, y=y)\n"
         "def _w_locked(a, *, x=1, y=2):\n    return a\n"
     )
+
+    def test_reason_ticket_citation_requires_complete_ticket_id(self):
+        for reason in ("T-1: narrow by design", "reasoned under T-6519"):
+            with self.subTest(reason=reason):
+                self.assertRegex(reason, TICKET_CITE)
+        for reason in (
+            "uncited reason",
+            "T-",
+            "T-next",
+            "xT-6519",
+            "T-6519x",
+            "foo-T-6519",
+            "T-6519-extra",
+            "T-6519.2",
+        ):
+            with self.subTest(reason=reason):
+                self.assertIsNone(TICKET_CITE.search(reason))
 
     def test_clean_passes(self):
         s = scan_sources({"m": self.CLEAN})

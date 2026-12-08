@@ -212,7 +212,7 @@ def production_launcher(framework_root: Path) -> Callable[..., RL.LaunchSpec]:
 
     try:
         doc = HMR.load_instance(framework_root / "instance.yaml")
-        identities = HMR.identities(doc) if doc is not None else {}
+        identities = HMR.identities(doc, framework_root) if doc is not None else {}
     except HMR.IdentityRefused as exc:  # a ValueError; typed so the caller maps it, never an untyped crash
         raise LiveRunRefused("identity-refused", f"instance.yaml identities refused: {exc}") from None
 
