@@ -26,16 +26,23 @@ from.
 
 - **Agents hold roles, not jobs-of-the-day.** Each long-lived agent ("seat") runs
   under its own Unix account, with its own permissions, and holds one functional
-  role. The roles the tooling keys on are listed in `persona_roles.yaml`: a head
-  engineering orchestrator, regular engineering orchestrators, a head research
-  orchestrator, a head system orchestrator (recovery and host health), a system
-  orchestrator under it, a head memory orchestrator, and a head auditor.
+  role. `persona_roles.yaml` lists the roles one reference instance runs today: a
+  head engineering orchestrator, regular engineering orchestrators, a head
+  research orchestrator, a head system orchestrator (recovery and host health), a
+  system orchestrator under it, a head memory orchestrator, a head auditor, and
+  the Bridge. That is one instance's roster, not a required set: an instance
+  defines its own seats in `instance.yaml` and `persona_roles.yaml`.
   Short-lived workers (implementer, reviewer, researcher, project orchestrator)
   are spawned per task; their orientation lives in `rulebook/persona-orientation/`.
-- **The Bridge** is a proposed single conversational face over the whole system:
-  one persona the person talks to, which answers directly, delegates depth to the
-  heads, and synthesizes what comes back. Its role is declared in
-  `persona_roles.yaml`; it is not built out.
+- **The Bridge** is the system's single conversational face: one seat over the
+  heads that the person talks to. It answers directly, delegates depth to the
+  heads and synthesizes what comes back; it does not build, merge or deploy. It
+  runs today as a seat in the reference instance (role declared in
+  `persona_roles.yaml`, seat bound in `instance.yaml`). Its interaction contract,
+  the written terms of how it deals with the person and the heads, is still a
+  proposal. Germination cannot produce a Bridge yet: `tools/germinate/` has no
+  Bridge component or contract, and treats the Bridge only as one more seat in
+  the instance manifest.
 - **Work moves through tickets, decisions go into a ledger.** `tools/ticket.py`
   files, claims, gates and resolves tickets, and routes them to role pools rather
   than to individual agents. Material decisions are appended to a week-sharded,
