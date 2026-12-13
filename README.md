@@ -1,101 +1,164 @@
-# Pantheon
+# SSEED
 
-Pantheon is a framework for running a small team of long-lived AI coding agents
-on one Linux server and keeping them working as an organization: roles, a chain
-of command, a shared ticket queue, written rules with an audit trail, and
-automatic recovery when an agent gets stuck or goes down.
+SSEED is a system of artificial life: artificed software systems that germinate,
+replicate, adapt and sustain themselves. Concretely, it is a self-sustaining
+ecosystem of cooperating AI agents that lives on a host alongside the person it
+serves, works for them, and keeps itself running.
 
-This repository is the framework only: the rules, the procedures and the
-tooling. It ships no live data, no history of the instance it comes from, and no
-credentials. Fork it to run your own.
+The whole is meant to become one coherent companion and assistant per person. It
+remembers, learns, communicates and acts through replaceable organs: a
+conversational face, executive and engineering agents, durable memory, voice,
+swappable model harnesses, an installer and recovery and security layer (its
+birth, homeostasis and repair), sensors, and optional presence. The person keeps
+final authority throughout.
 
-> **Status.** Pantheon runs a real fleet every day, but it is one operator's
-> system, published so others can learn from it or adapt it. Expect sharp edges,
-> host-specific assumptions and fast change. It is not a packaged product.
+**This repository is the framework and orchestration part of that whole:** the
+rules the agents work under, the procedures they follow, and the tooling that
+routes their work, watches their health and brings them back when they fail. It
+carries no live data, no history and no credentials from the instance it comes
+from.
 
-## The shape
+> **Status.** This is a working system's framework, published as source to read
+> and adapt. It is not a packaged product, and it does not stand up an instance
+> end to end from this copy (see [What runs today](#what-runs-today)).
 
-- **A few agents, each with one job.** The default roles:
-  - an `orchestrator` plans the work, hands it out, reviews and merges;
-  - a `specialist` does research and watches its sources for news;
-  - a `recovery` agent notices when another agent is stuck or down and brings it
-    back.
+## How the pieces fit
 
-  Each runs as its own Unix account under systemd, with its own permissions.
-  The structure is enforced by the host (accounts, file ownership, sudo rules),
-  not just described in a prompt.
-- **Work moves through tickets.** Agents file, claim, block and resolve tickets
-  with `tools/ticket.py`. Every decision that shaped the work goes into an
-  append-only ledger.
-- **Rules are written down and cited.** `rulebook/` holds the principles and the
-  directives that come from them. An agent justifies a decision by naming the
-  rule it serves, so you can audit why something happened.
-- **Code changes are reviewed.** Workers write on a branch, a separate reviewer
-  checks the change, and only an orchestrator merges.
-- **Agents talk through a mailbox.** A small file-based message hub connects
-  them. Optionally, an agent can talk to you over Telegram.
+- **Agents hold roles, not jobs-of-the-day.** Each long-lived agent ("seat") runs
+  under its own Unix account, with its own permissions, and holds one functional
+  role. The roles the tooling keys on are listed in `persona_roles.yaml`: a head
+  engineering orchestrator, regular engineering orchestrators, a head research
+  orchestrator, a head system orchestrator (recovery and host health), a system
+  orchestrator under it, a head memory orchestrator, and a head auditor.
+  Short-lived workers (implementer, reviewer, researcher, project orchestrator)
+  are spawned per task; their orientation lives in `rulebook/persona-orientation/`.
+- **The Bridge** is a proposed single conversational face over the whole system:
+  one persona the person talks to, which answers directly, delegates depth to the
+  heads, and synthesizes what comes back. Its role is declared in
+  `persona_roles.yaml`; it is not built out.
+- **Work moves through tickets, decisions go into a ledger.** `tools/ticket.py`
+  files, claims, gates and resolves tickets, and routes them to role pools rather
+  than to individual agents. Material decisions are appended to a week-sharded,
+  append-only ledger (`tools/ledger_shard.py`).
+- **Agents talk through a mailbox.** A file-based message hub (`tools/mailbox.py`,
+  a library) carries agent-to-agent mail, with wake timers so a quiet agent picks
+  up new mail.
+- **A runtime controller keeps each seat alive.** It starts a seat's harness,
+  records quota cool-downs, and swaps to a fallback harness when the primary one
+  is capped (`tools/runtime_controller.py`, `harness_runtime` in `instance.yaml`).
+- **Health and recovery close the loop.** A health collector gathers a fleet
+  health export, a recovery watcher classifies incidents from it and pages the
+  person, or mails or wakes the recovery role, and `sop/remediation/` says what to do for each known
+  failure.
+- **Germination installs and maintains the parts.** `germinate` is one command
+  that plans and applies each component's whole lifecycle (install, configure,
+  update, remove, repair, plus verify and rollback) from a system registry. It
+  works in typed operations, shows a reviewable plan digest before anything
+  changes, writes receipts, and can roll back a run. It is a command you run, not
+  a daemon.
+- **Every decision justifies itself.** `rulebook/` holds principles (`P1`-`P7`)
+  and directives (`D1`-`D15`). Agents cite them when they make a call, so a
+  reader can audit why something happened.
 
-## What's in here
+## Map of the tree
 
-| Path | What it is |
+| Path | What it holds |
 |---|---|
-| `rulebook/` | Principles, directives, policies and the goals registry. Start here. |
-| `architecture/adr/` | Design decisions (`ORG-NNN`), each with what was decided and why. |
-| `sop/` | Procedures: `sop/standard/` for how to do things, `sop/remediation/` for what to do when something breaks. |
-| `tools/` | The scripts the agents and the host run: tickets, mailbox, monitors, the runtime controller, the installer. |
-| `skills/` | Agent skills that load the right procedure at the right moment. |
-| `bugs/`, `lessons/` | Technical gotchas and lessons learned. |
-| `knowledge/` | The glossary and infrastructure notes. |
-| `instance.yaml`, `repos.yaml` | **Example** configuration for a small fleet. Replace them with your own. |
-| `pinned-rules/` | Example per-role briefs. Write your own. |
-| `.githooks/` | Commit hooks. Install them with `tools/install_hooks.sh`. |
+| `rulebook/` | Principles, directives, operational policies, per-role orientation sources. Start here. |
+| `architecture/adr/` | About 70 decision records: what was decided, the alternatives, and why. |
+| `sop/standard/` | Procedures for doing things correctly (dispatching workers, ticket flow, ledger entries, reviews). |
+| `sop/remediation/` | Procedures for when something breaks (a wedged agent, a dropped plugin, a stranded install run). |
+| `tools/` | The tooling, about two thousand files, roughly 800 of them tests. Includes `germinate/`, `bringup_acceptance/`, `harness_adapter/`, `hooks/` (agent harness hooks) and `systemd/` (unit templates). |
+| `skills/` | Three agent skills adapted from an open-source collection; each file names its source. |
+| `bugs/`, `lessons/` | Technical gotchas and lessons learned, one file each. |
+| `knowledge/` | A reference map of recurring infrastructure component families. |
+| `instance.yaml`, `repos.yaml`, `persona_roles.yaml` | **Reference-instance examples.** Each says so in its header. Replace them. |
+| `pinned-rules/` | Templates for each seat's always-loaded rules. |
+| `.githooks/` | `pre-commit` and `commit-msg` hooks. |
+| `conftest.py` | Skips the tests that are known to fail in this copy (pytest only). |
 
-## Standing up your own
+Many files keep internal code names, decision-record ids and ticket numbers. The
+ticket numbers point into the source instance's history, which is not published.
 
-You need a Linux host with systemd and an account for each agent's model
-provider (Claude Code, or a compatible harness).
+## What runs today
 
-1. **Read `sop/standard/pantheon-bringup.md`.** It takes a fresh host to a
-   working fleet: accounts, agent installs, services, mailbox, monitors and the
-   checks that prove each step.
-2. **Write your own `instance.yaml` and `repos.yaml`** (roles, accounts,
-   repositories). The shipped files show the shape.
-3. **Name your agents if you like.** The tooling keys on the role names
-   (`orchestrator`, `specialist`, `recovery`). Persona names are optional labels
-   on top; the bring-up guide shows where they plug in.
-4. **Install the commit hooks:** `tools/install_hooks.sh`.
-5. **CI is optional.** No workflow runs by default; `.github/CI.md` has a
-   ready-made template.
+These need Python 3 with PyYAML (and pytest for the tests). Run them from the
+root of your seed checkout.
 
-## Things to know
+```sh
+# The germination engine's command surface
+python3 -m tools.germinate --help
+python3 -m tools.germinate plan --help
 
-- Many documents cite design decisions (`ORG-NNN`, all in `architecture/adr/`)
-  and ticket numbers (`T-NNNN`). The ticket numbers point into the source
-  instance's own history, which is deliberately not published.
-- Some recovery tools ship with service names that match the default layout. If
-  yours differ, check section 6 of the bring-up guide before relying on them.
-- This copy is a framework snapshot, not the complete source. Some modules depend
-  on files that stay private, so they cannot be imported here, and neither can
-  their tests. `bugs/seed-own-suite-expected-failures.manifest.json` lists every
-  known failure, and the root `conftest.py` skips those tests (or does not
-  collect them), so `pytest tools` runs what does work.
+# The ticket CLI's verbs
+python3 tools/ticket.py --help
 
-## Updates
+# Fleet health: what a collector can see on this host (writes nothing)
+python3 -m tools.health_collector --dry-run
 
-This repository is regenerated from the source instance as the framework
-improves. Framework paths never overlap with your fork's own history (tickets,
-ledger, notes), so you can pull updates without touching it. Changes are not
-accepted back upstream. The model is described in
-`architecture/adr/ORG-029-pantheon-distribution-model.md`.
+# Recovery: render the watcher's incident messages for synthetic incidents
+python3 -m tools.recovery_watcher --render-sample
 
-## How this copy is made
+# Resolve a role's supervisor and units from the example instance
+python3 tools/agent_role_map.py restart-target recovery
 
-The repository is generated, not hand-edited. A build script selects only the
-framework paths, maps the live agents to the generic roles, removes personal and
-host-specific detail, and publishes a single fresh commit. Every build must pass
-a leak check before it is published.
+# Install the commit hooks (sets core.hooksPath for this clone)
+bash tools/install_hooks.sh
+```
 
-## License
+Tests: run single modules, or the curated suite under pytest from the seed root.
 
-MIT. See `LICENSE`. Some vendored components keep their own licences; their
-notices travel with them.
+```sh
+python3 -m pytest tools/test_mailbox.py -q   # one module
+python3 -m pytest tools -q                   # whole suite, known failures skipped
+```
+
+`conftest.py` reads `bugs/seed-own-suite-expected-failures.manifest.json` and
+skips the modules that cannot run in this copy, mostly because they import files
+that stay private. Plain `python3 -m unittest discover tools` reads no conftest,
+so it runs those modules too and reports their failures. Even under pytest, a few
+tests outside the manifest still fail.
+
+What does **not** run end to end from this copy:
+
+- **Germination** ships as engine source, component contracts
+  (`tools/germinate/components/`) and tests. Its simulated-host backend depends on
+  modules this copy leaves out, and the default registry file
+  (`registry/systems.yaml`) is not included, so
+  `germinate sim init`, `plan`, `status` and `registry validate` stop with a
+  missing-module or missing-file error.
+- **Seat bring-up and the runtime controller** (`tools/persona_bringup.py`,
+  `tools/bringup_acceptance/`, `tools/runtime_controller.py`) fail to import here
+  for the same reason.
+- **`tools/ticket.py`** works on a `tickets/` tree that this copy does not ship,
+  refuses to run off branch `main`, and commits and pushes its own changes. Use
+  it only in a repository you have set up for that.
+- There is no CI configuration and no step-by-step bring-up guide in this copy.
+
+## Adapting it for your own instance
+
+1. **Read the rulebook and the procedures first.** The method (roles, tickets,
+   justified decisions, reviewed changes, written remediation) is usable without
+   any of the tooling.
+2. **Write your own `instance.yaml`, `repos.yaml` and `persona_roles.yaml`.** The
+   shipped files show the schema. `persona_roles.yaml` is the single source of
+   role membership; its comments explain how to bump its revision and digest and
+   mirror them into `instance.yaml`.
+3. **Write each seat's pinned rules** from the templates in `pinned-rules/`.
+4. **Supply what this copy leaves out** before relying on the installer, the
+   bring-up path or the runtime controller. The import errors name the missing
+   modules; the decision records describe what each one is for.
+5. **Install the commit hooks** with `bash tools/install_hooks.sh`.
+
+## How this copy is produced
+
+This repository is regenerated weekly from a private source. A build script
+selects the framework paths, maps live agents to generic roles, removes
+identifying and host-specific detail, and publishes only if the result passes a
+leak check. This README and `.gitignore` are carried forward unchanged between
+refreshes. Updates arrive as new upstream commits; contributions are not
+accepted upstream.
+
+## Licence
+
+MIT; see `LICENSE`. Vendored components keep their own notices beside them.
