@@ -30,19 +30,32 @@ from.
   head engineering orchestrator, regular engineering orchestrators, a head
   research orchestrator, a head system orchestrator (recovery and host health), a
   system orchestrator under it, a head memory orchestrator, a head auditor, and
-  the Bridge. That is one instance's roster, not a required set: an instance
-  defines its own seats in `instance.yaml` and `persona_roles.yaml`.
+  the Bridge. These are roles, not necessarily one heavyweight seat each, in two
+  tiers:
+  - **Minimum:** the Bridge plus three heads. Engineering does the work. System
+    handles recovery and host health, so the whole survives a wedged seat
+    without a human; that is what makes it self-sustaining. Memory keeps the
+    durable record and continuity across sessions and seats. The Bridge is the
+    single planning face, which keeps planning and doing apart. A research head
+    is the usual fourth role and the first one to add.
+  - **Recommended:** the Bridge plus one head of each type in
+    `persona_roles.yaml` (engineering, research, system, memory and auditor),
+    with regular orchestrators and per-task workers scaling on top.
+
+  An instance binds its own seats in `instance.yaml` and `persona_roles.yaml`.
   Short-lived workers (implementer, reviewer, researcher, project orchestrator)
   are spawned per task; their orientation lives in `rulebook/persona-orientation/`.
 - **The Bridge** is the system's single conversational face: one seat over the
-  heads that the person talks to. It answers directly, delegates depth to the
-  heads and synthesizes what comes back; it does not build, merge or deploy. It
-  runs today as a seat in the reference instance (role declared in
+  heads that the person talks to. It answers directly, plans the work, delegates
+  depth to the heads and synthesizes what comes back; it does not build, merge
+  or deploy. It runs today as a seat in the reference instance (role declared in
   `persona_roles.yaml`, seat bound in `instance.yaml`). Its interaction contract,
   the written terms of how it deals with the person and the heads, is still a
-  proposal. Germination cannot produce a Bridge yet: `tools/germinate/` has no
-  Bridge component or contract, and treats the Bridge only as one more seat in
-  the instance manifest.
+  proposal. Germination does not yet produce a Bridge: `tools/germinate/` has no
+  Bridge component or contract and sees the Bridge only as one more seat in the
+  instance manifest. Nor does it stand up seats on a real host yet: live seat
+  handlers are written but switched off, so its seat install, configure and
+  remove legs run only through simulated handlers.
 - **Work moves through tickets, decisions go into a ledger.** `tools/ticket.py`
   files, claims, gates and resolves tickets, and routes them to role pools rather
   than to individual agents. Material decisions are appended to a week-sharded,
