@@ -1,5 +1,9 @@
 # SSEED
 
+[![Last commit](https://img.shields.io/github/last-commit/JohnnySn0w/sseed)](https://github.com/JohnnySn0w/sseed/commits/main)
+[![License: MIT](https://img.shields.io/github/license/JohnnySn0w/sseed)](LICENSE)
+![Status: active development](https://img.shields.io/badge/status-active%20development-brightgreen)
+
 SSEED is a system of artificial life: artificed software systems that germinate,
 replicate, adapt and sustain themselves. Concretely, it is a self-sustaining
 ecosystem of cooperating AI agents that lives on a host alongside the person it
@@ -169,6 +173,24 @@ What does **not** run end to end from this copy:
    bring-up path or the runtime controller. The import errors name the missing
    modules; the decision records describe what each one is for.
 5. **Install the commit hooks** with `bash tools/install_hooks.sh`.
+
+## Related repositories
+
+Public:
+
+- [echo-prismatic-public](https://github.com/JohnnySn0w/echo-prismatic-public): Echo, the voice organ. A
+  voice-command daemon and the libraries around it.
+- [sseed-presence-public](https://github.com/JohnnySn0w/sseed-presence-public): SSEED Presence, the
+  optional device layer, with its research notes and tools.
+
+Not yet public (listed so the map is complete; no links yet):
+
+- The Echo working repository, where voice development happens before it is
+  published.
+- A companion web app for talking to the system from a phone or browser.
+- Configuration templates for running the agents on different model harnesses.
+- The memory engine that ingests, classifies, indexes and recalls a person's
+  material.
 
 ## How this copy is produced
 
