@@ -201,6 +201,10 @@ leak check. This README is maintained with the build and ships unchanged with
 each refresh. Updates arrive as new upstream commits; contributions are not
 accepted upstream.
 
+## Support
+
+Support is optional. If the project is useful to you and you would like to help sustain its ongoing development, you can do so through [Patreon](https://patreon.com/Sn0wgramming) or [Ko-fi](https://ko-fi.com/michaelmahan).
+
 ## Licence
 
 MIT; see `LICENSE`. Vendored components keep their own notices beside them.
