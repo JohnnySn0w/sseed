@@ -190,15 +190,15 @@ Not yet public (listed so the map is complete; no links yet):
 - A companion web app for talking to the system from a phone or browser.
 - Configuration templates for running the agents on different model harnesses.
 - The memory engine that ingests, classifies, indexes and recalls a person's
-  material.
+  material (in progress).
 
 ## How this copy is produced
 
 This repository is regenerated weekly from a private source. A build script
 selects the framework paths, maps live agents to generic roles, removes
 identifying and host-specific detail, and publishes only if the result passes a
-leak check. This README and `.gitignore` are carried forward unchanged between
-refreshes. Updates arrive as new upstream commits; contributions are not
+leak check. This README is maintained with the build and ships unchanged with
+each refresh. Updates arrive as new upstream commits; contributions are not
 accepted upstream.
 
 ## Licence
